@@ -38,6 +38,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 import uuid
@@ -318,6 +319,13 @@ def _failed(exc: Exception) -> dict:
         detail["total_cost_usd"] = round(float(cost), 4)
     errors = [str(e)[:300] for e in (getattr(exc, "errors", None) or [])][:3]
     result = (getattr(exc, "result", None) or "")[:500]
+    if isinstance(exc, subprocess.CalledProcessError):  # e.g. a git step of the checkout: say which, and why
+        cmd = [str(a) for a in (exc.cmd if isinstance(exc.cmd, (list, tuple)) else [exc.cmd])]
+        step = " ".join(a for a in cmd[:4] if not a.startswith(("/", "http")))  # no paths or URLs
+        err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+        err = re.sub(r"(x-access-token:|gh[pousr]_)[^@\s]+", r"\1***", err).strip()[-400:]
+        detail["exit"] = exc.returncode
+        result = result or f"{step}: {err}" if err else result or step
     if detail or errors or result:
         out["detail"] = {**detail, **({"errors": errors} if errors else {}), **({"result": result} if result else {})}
         out["error"] = f"{out['error']} ({', '.join(f'{k}={v}' for k, v in detail.items())}){': ' + result if result else ''}"
