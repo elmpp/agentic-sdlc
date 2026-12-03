@@ -84,6 +84,12 @@ def session_options(task: AgentTask, role, model: str, *, cwd: str | None, plugi
         # Shell commands run in Claude Code's sandbox, network only to the allowlist; a read-only
         # session has no shell to sandbox.
         **({} if task.read_only or unboxed else {"sandbox": claude_sandbox()}),
+        # Unboxed, nothing approves a write or a compound command: the session runs headless, and the
+        # sandbox's auto-approval is gone with the sandbox. Headless, the default mode refuses them, so a
+        # coder can't edit a file or run `npm ci && npm test` (vx-eval TNOTE-FEAT-3). The container is
+        # the boundary here (gVisor, read-only root, no capabilities, egress allowlist), so skip the
+        # prompts; the deny rules for the tool's own files stay.
+        **({"permission_mode": "bypassPermissions"} if unboxed else {}),
         # Caps: a session that runs away stops here, not at the feature's budget.
         "max_turns": task.max_turns or role.max_turns,
         "max_budget_usd": session_cap(task, role),
