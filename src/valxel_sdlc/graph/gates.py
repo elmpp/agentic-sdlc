@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from langgraph.graph import END
 from langgraph.types import Command, interrupt
 
@@ -15,6 +17,8 @@ from .briefs import hotfix_approvers
 from .infra import _alarms_firing, _apply_capacity, _build_cost, _capacity_change, aws_plan, aws_summary, bind_resource, env_for, oc_target
 from .provision import repo_plans
 from .routing import CROSS_LANE_GATES, DOC_PHASES, ESCALATION_DECISIONS, GATE_DECISIONS, HANDBACK_DECISIONS, _record, after_ci, after_phase, approve_target, correction, correction_history, human_artifact, label_eval_case, normalize, release_store_app, times_sent_back
+
+log = logging.getLogger(__name__)
 
 
 def quality_summary(state: FeatureState) -> dict:
@@ -751,6 +755,10 @@ def make_escalation(phase: str, services):
                    "events": [event(f"escalate_{phase}", "resolved", d["feedback"], approver=d["approver"])] + learned}
         if mine.strip() and (changed or not draft):
             update |= human_artifact(services, state, phase, mine)
+        if phase == "build":  # the build stopped before it recorded its pull requests: find them
+            found = resolved_build(services, state)
+            update["events"] += found.pop("events", [])
+            update |= found
         if phase == "plan":
             ref = update.get("artifacts", {}).get("PLAN") or state.get("artifacts", {}).get("PLAN")
             update["tasks"] = parse_tasks(services.artifacts.load(ref)) if ref else []
@@ -784,6 +792,51 @@ def make_escalation(phase: str, services):
     else:
         targets.add(NEXT_AFTER_PHASE[phase])
     return escalate, tuple(sorted(targets))
+
+
+def resolved_build(services, state: FeatureState) -> dict:
+    """A person resolved the build escalation. An escalated build returns before it records its pull
+    requests and change set, so without this the merge train merges nothing and the release has nothing
+    to deploy. The coders' pull requests are still open on the feature branch of each task's repo:
+    record them, and the change set's merge order, as a passing build would have."""
+    from ..repo_roles import REPO_ORDER
+
+    branch = state.get("fix_branch") or f"feature/{state['feature_id']}"
+    known = dict(state.get("pull_requests") or {})
+    have = {p["repo"] for p in known.values()}
+    roles = {r.name: r.role for r in services.feature_snapshot(state).product.repos}
+    tasks = {}
+    for t in state.get("tasks") or []:
+        if t.get("repo"):
+            tasks.setdefault(t["repo"], t.get("id", ""))
+    found: dict = {}
+    for repo in sorted(set(tasks) - have):
+        try:
+            rows = services.github.open_pull_requests(repo=repo) or []
+        except Exception:
+            log.warning("%s: couldn't list the pull requests of %s", state["feature_id"], repo, exc_info=True)
+            continue
+        for p in rows:
+            if p.get("branch") == branch:
+                found[f"{repo}#{p['number']}"] = {
+                    "repo": repo, "number": p["number"], "branch": branch, "title": p.get("title", ""),
+                    "state": "open", "head_sha": p.get("head_sha", ""),
+                    "url": f"https://github.com/{repo}/pull/{p['number']}",
+                    "task_id": tasks[repo], "role": roles.get(repo)}
+    prs = {**known, **found}
+    if not prs:
+        return {}
+    out: dict = {"pull_requests": found}
+    cs = dict(state.get("change_set") or {})
+    if not cs.get("merge_order"):
+        repos = sorted({(p.get("role"), p["repo"]) for p in prs.values()},
+                       key=lambda x: (REPO_ORDER.get(x[0], 9), x[1]))
+        out["change_set"] = cs | {"id": f"CS-{state['feature_id']}", "branch": branch,
+                                  "merge_order": [r for _, r in repos], "merged": False}
+    if found:
+        out["events"] = [event("build", "pull_requests_recovered",
+                               ", ".join(p["url"] for p in found.values()), count=len(found))]
+    return out
 
 
 def join(state: FeatureState) -> Command:
