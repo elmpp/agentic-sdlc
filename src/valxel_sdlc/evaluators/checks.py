@@ -666,7 +666,7 @@ def _permission_cases(text: str, tasks: list[dict], ctx: dict) -> list[str]:
     if not authz:
         return []
     by_task = {t.get("id"): t.get("repo") for t in tasks}
-    tested = {by_task.get(c["task"]) for c in parse_cases(text) if c["kind"] == "permission"}
+    tested = {by_task.get(c.get("task")) for c in parse_cases(text) if c["kind"] == "permission"}
     return [f"{repo} has an Authorization line in the design but no permission test case "
             f"('- TC-n (AC-x, permission): <who is refused> -> TASK-n <file>::<name>')"
             for repo in sorted(authz) if repo in by_task.values() and repo not in tested]
