@@ -1314,8 +1314,8 @@ def build_build_subgraph(services):
                     "score": 0.0, "status": "escalated", "design_issues": issues,
                     "reason": f"The {first['document']} needs changing ({first['by']} on {first['task']}): "
                               f"{first['problem'][:300]}"}
-        findings = [f"{t['id']}: tests failing in {t['repo']}" for t in s["ctx"]["tasks"]
-                    if not results.get(t["id"], {}).get("tests_passed")]
+        findings = [f"{t['id']}: tests failing in {t['repo']}" + _tests_detail(results.get(t["id"]) or {})
+                    for t in s["ctx"]["tasks"] if not results.get(t["id"], {}).get("tests_passed")]
         findings += [f"{tid}: the review blocks: " + "; ".join(rv.get("blocking") or ["not approved"])
                      for tid, rv in reviews.items() if not rv.get("approve", True)]
         # Every planned test case has its test on the branch, under the planned name.
@@ -1723,3 +1723,17 @@ def _governance_repo(services, state) -> str:
         return services.settings.entry(state["product_id"]).governance.full_name
     except Exception:  # noqa: BLE001 - the catalog entry still names the feature
         return ""
+
+
+def _tests_detail(result: dict) -> str:
+    """What the coder said about its own test run, so the person deciding sees why (bounded)."""
+    tests = result.get("tests") or {}
+    parts = []
+    if tests.get("error"):
+        parts.append(str(tests["error"])[:300])
+    failed = [str(f)[:120] for f in (tests.get("failed") or [])][:5]
+    if failed:
+        parts.append("failed: " + "; ".join(failed))
+    if not parts and result.get("summary"):
+        parts.append(str(result["summary"])[:300])
+    return (" (" + " | ".join(parts) + ")") if parts else " (the coder ran no tests or gave no result)"
