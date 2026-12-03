@@ -62,3 +62,13 @@ def test_authorized_components_need_a_permission_test_and_the_coder_hears_the_ru
     assert _permission_cases(plan, tasks, ctx) == []
     line = security_instruction({"hld_text": HLD}, {"repo": "acme/api", "role": "provider"})
     assert "POST /visits: front-desk staff of the clinic; only their clinic's visits" in line
+
+
+def test_a_permission_case_checked_outside_a_task_does_not_crash_the_plan_check():
+    # TNOTE-FEAT-3 (vx-eval): a permission case run by the acceptance repo or a suite has no task;
+    # the check raised KeyError 'task' and the plan phase died. It counts as no task-level test.
+    tasks = [{"id": "TASK-1", "repo": "acme/api", "role": "provider"}]
+    ctx = {"parent_texts": {"HLD": HLD}}
+    plan = ("## Test cases\n- TC-1 (AC-1, permission): another clinic is refused -> acceptance tests/visits.spec.ts\n"
+            "- TC-2 (AC-1, permission): no token is refused -> suite dast\n")
+    assert "acme/api has an Authorization line" in _permission_cases(plan, tasks, ctx)[0]
