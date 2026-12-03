@@ -225,8 +225,10 @@ def checkout(services, repo: str, sha: str, root: Path) -> str:
         raise RuntimeError("replaying code cases needs the GitHub App, to read the repository")
     org, name = repo.split("/", 1)
     askpass = _askpass(root, scoped(org, [name], {"contents": "read"}))
+    from .sandbox import git_proxy_env
+
     env = {"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(askpass), "GIT_TERMINAL_PROMPT": "0",
-           "HOME": str(root / "home")}
+           "HOME": str(root / "home"), **git_proxy_env()}
     dest = root / "work" / name
     dest.mkdir(parents=True, exist_ok=True)
     for args in (["init", "--quiet"], ["remote", "add", "origin", f"https://github.com/{repo}.git"],

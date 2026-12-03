@@ -209,7 +209,7 @@ def read_clone(repo: str, sha: str, token: str, root: Path) -> str:
     import stat
     import subprocess
 
-    from .sandbox import _askpass
+    from .sandbox import _askpass, git_proxy_env
 
     if not _SHA.fullmatch(str(sha)):
         raise ValueError(f"not a commit sha: {sha!r}")
@@ -218,7 +218,7 @@ def read_clone(repo: str, sha: str, token: str, root: Path) -> str:
     folder = root / ".git-read"
     folder.mkdir(exist_ok=True)
     env = {"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(_askpass(folder, token)),
-           "GIT_TERMINAL_PROMPT": "0", "HOME": str(root / "home")}
+           "GIT_TERMINAL_PROMPT": "0", "HOME": str(root / "home"), **git_proxy_env()}
     for args in (["init", "--quiet"], ["remote", "add", "origin", f"https://github.com/{repo}.git"],
                  ["fetch", "--quiet", "--depth", "1", "origin", sha], ["checkout", "--quiet", sha]):
         subprocess.run(["git", "-C", str(dest), *args], check=True, env=env, capture_output=True, timeout=600)
