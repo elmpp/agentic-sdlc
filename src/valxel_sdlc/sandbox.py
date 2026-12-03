@@ -272,6 +272,15 @@ def _checkout(services, repo: str, branch: str, root: Path) -> tuple[str, dict]:
     return clone(repo, branch, repo_token(services, repo), root), {"repo": repo, "permissions": {"contents": "write"}}
 
 
+PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy")
+
+
+def git_proxy_env() -> dict:
+    """The proxy settings git must keep: a session's container reaches GitHub only through the egress
+    proxy (its network has no DNS for the internet), so a clone without them can't resolve github.com."""
+    return {k: v for k in PROXY_VARS if (v := os.environ.get(k))}
+
+
 def clone(repo: str, branch: str, token: str, root: Path) -> str:
     """A checkout of `repo` on `branch` (new if it doesn't exist yet) under root/work, pushing with
     `token` through an askpass script only root holds. Here, or in a session's sandbox."""
@@ -279,7 +288,7 @@ def clone(repo: str, branch: str, token: str, root: Path) -> str:
     dest = root / "work" / name
     askpass = _askpass(root, token)
     env = {"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(askpass), "GIT_TERMINAL_PROMPT": "0",
-           "HOME": str(root / "home")}
+           "HOME": str(root / "home"), **git_proxy_env()}
     url = f"https://github.com/{repo}.git"
     subprocess.run(["git", "clone", "--quiet", "--depth", "50", url, str(dest)], check=True, env=env,
                    capture_output=True, timeout=300)
