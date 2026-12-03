@@ -445,6 +445,53 @@ def review_evidence(result: dict, weakened: list[str]) -> str:
                   + "; ".join(weakened) + ".")
 
 
+REVIEW_DIFF_CAP = 120_000  # characters of a pull request's patch the in-graph reviewer reads
+
+
+def pr_diff(github, repo: str, number: int, cap: int = REVIEW_DIFF_CAP) -> str:
+    """The pull request's patch, fetched here in the worker so the in-graph reviewer judges the change
+    itself and not only its description: the reviewer's own sandbox can't reach GitHub (fork bug F).
+    Capped like the independent review's diff; anything past the cap is listed by name."""
+    shown, used, skipped = [], 0, []
+    for f in github.pr_patches(repo=repo, number=number) or []:
+        chunk = (f"--- {f['path']} ({f.get('status', 'modified')})\n"
+                 + (f.get("patch") or "(binary or too large to show)") + "\n")
+        if used + len(chunk) > cap:
+            skipped.append(f["path"])
+            continue
+        shown.append(chunk)
+        used += len(chunk)
+    return "".join(shown) + (f"\nNot shown (too large): {', '.join(skipped)}" if skipped else "")
+
+
+def review_change(github, ctx: dict, result: dict, pr: dict) -> str:
+    """What the in-graph reviewer reads besides the plan and the constitution: the operator rulings
+    and retry feedback recorded since the first attempt (the same guidance the coder got), so it
+    judges against the current plan and not a superseded one, and the diff fetched in the worker. The
+    feedback comes first so a stale plan can't decide the verdict (fork bug F)."""
+    parts = []
+    if ctx.get("feedback"):
+        parts.append("An operator or a gate has changed the plan since the first attempt. Review against the "
+                     "current plan and this guidance -- the same the coder was given -- not the original plan "
+                     "or the pull request's own description:\n"
+                     + untrusted.wrap("plan-feedback", str(ctx["feedback"])))
+    parts.append("The change itself (you can't open the pull request from here):\n"
+                 + untrusted.wrap("diff", pr_diff(github, result["repo"], pr["number"]) or "(no diff available)"))
+    return "\n\n".join(parts)
+
+
+def live_test_cases(cases: list[dict], plan_text: str) -> list[dict]:
+    """Planned test cases with any the current plan no longer lists dropped. An operator ruling can
+    remove an e2e test during build; the plan it revised is the current plan, so the build checks
+    tests against that, not the cases cached in state from an earlier plan version (fork bug F). If
+    the current plan lists no test cases (unparsed, or genuinely none), keep what we have rather than
+    drop every case."""
+    current = {c["test"] for c in parse_cases(plan_text or "") if c.get("via") == "test" and c.get("test")}
+    if not current:
+        return list(cases)
+    return [c for c in cases if c.get("via") != "test" or c.get("test") in current]
+
+
 def second_line(review: dict) -> str:
     so = review.get("second_opinion") or {}
     if so.get("skipped"):
@@ -1082,7 +1129,10 @@ def build_build_subgraph(services):
 
     def code_task(payload: dict) -> dict:
         task, ctx, attempt = payload["task"], payload["ctx"], payload["attempt"]
-        mine = [c for c in ctx.get("cases") or [] if c.get("via") == "test" and c.get("task") == task["id"]]
+        # The current plan decides which planned test cases count: one an operator ruling removed
+        # since the plan was first parsed is no longer required of the coder or the review (fork bug F).
+        planned = live_test_cases(ctx.get("cases") or [], (ctx.get("parent_texts") or {}).get("PLAN", ""))
+        mine = [c for c in planned if c.get("via") == "test" and c.get("task") == task["id"]]
         first = ctx["tasks"][0]["id"] if ctx["tasks"] else None
         fail = attempt <= int(ctx["simulate_faults"].get("build", 0)) and task["id"] == first
         with telemetry.labels(task=task["id"], attempt=attempt, repo=task["repo"]):
@@ -1208,7 +1258,8 @@ def build_build_subgraph(services):
             weakened = weakening.findings(services.github, repo=r["repo"], branch=r["branch"], files=r["files"])
             res = call_agent(
                 services, role="reviewer", phase="build", ctx=for_task(ctx, r), skills=spec.critic_skills,
-                tail=(review_tail := f"Review {pr['url']} against the plan and constitution."
+                tail=(review_tail := f"Review {pr['url']} against the current plan and the constitution."
+                      " You can't open the pull request from here; its change and the current plan are below."
                       + (f" Check that what users see changes only when feature flag {ctx['flag']} is on, and that"
                          " the code reads it with default false." if ctx.get("flag") and r.get("role") in FLAGGED_ROLES else "")
                       + (" Check that every read and change of records publishes an audit record with ids only"
@@ -1251,7 +1302,8 @@ def build_build_subgraph(services):
                       + review_evidence(r, weakened)
                       + DESIGN_ISSUE.replace("don't work around it", "don't block the code for it")
                       + f"\n\n{structured.instruction(structured.ReviewReply)}\n\nThe pull request description:\n"
-                      + untrusted.wrap("pull-request-description", r["summary"])),
+                      + untrusted.wrap("pull-request-description", r["summary"])
+                      + "\n\n" + review_change(services.github, ctx, r, pr)),
                 stub_text=json.dumps({"approve": True, "blocking": [], "notes": [], "score": 0.9}), max_tokens=4096,
                 schema=structured.schema(structured.ReviewReply),
             )
