@@ -189,7 +189,9 @@ def test_sandbox_off_allows_bash_without_a_bwrap_sandbox(monkeypatch):
     perms = json.loads(opts["settings"])["permissions"]
     assert "sandbox" not in opts and perms["allow"] == ["Bash"] and "Read(//app/**)" in perms["deny"]
     assert session_runner._allows_bash(opts["settings"]) is True
+    # Headless with no sandbox, nothing would approve an edit or a compound command: skip the prompts.
+    assert opts["permission_mode"] == "bypassPermissions" and "permission_mode" not in boxed
     ro = AgentTask(role="architect", phase="architecture", tags=None, layers=Layers(), stub_text="", cwd="/tmp/c", read_only=True)
     ro_opts = session_options(ro, Role(), "x", cwd=None, plugin_dirs=[], home="/tmp/h")
     assert "sandbox" not in ro_opts and "allow" not in json.loads(ro_opts["settings"])["permissions"]
-    assert "Bash" in ro_opts["disallowed_tools"]
+    assert "Bash" in ro_opts["disallowed_tools"] and "permission_mode" not in ro_opts
