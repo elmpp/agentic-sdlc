@@ -376,6 +376,24 @@ def test_dependabot_waits_for_red_checks_and_leaves_security_updates_to_their_fi
     assert svc.github.prs[f"{API}#{sec['number']}"]["state"] == "open"
 
 
+def test_dependabot_waits_until_github_calls_the_pr_mergeable(tmp_path, gov_root):
+    """A green-so-far checks snapshot is not enough: if GitHub does not yet consider the PR
+    mergeable (a required check is still pending or has not reported), the update must be left
+    open. Otherwise a red Dependabot update can land on main before its CI finishes."""
+    eng, svc = make(tmp_path, gov_root)
+    pr = dependabot_pr(svc, "Bump com.google.guava:guava from 33.2.0 to 33.2.1")
+    # The checks that have reported so far are green, but a required check has not concluded, so
+    # GitHub reports the PR as not yet mergeable.
+    svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "blocked"
+    assert eng.upkeep.dependabot("FARM") == []
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
+    assert not [s for s in svc.github.statuses if s["context"] == "valxel/gates"]
+    # Once every required check has concluded and GitHub reports it clean, it merges.
+    svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "clean"
+    assert eng.upkeep.dependabot("FARM") == [f"{API}#{pr['number']}"]
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "merged"
+
+
 # --------------------------------------------------------------------------- API
 
 

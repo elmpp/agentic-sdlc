@@ -475,7 +475,15 @@ class Upkeep:
                     continue
                 res = gh.checks(repo=name, sha=pr["head_sha"])
                 mine = [c for c in res.get("checks", []) if c.get("name") != "valxel/gates"]
-                if not mine or any(c.get("state") != "success" for c in mine):
+                if not mine or res.get("state") != "success" or any(c.get("state") != "success" for c in mine):
+                    continue
+                # A green-so-far snapshot of the checks we can see is not enough: a required check
+                # may still be pending or not have reported at all. Only merge when GitHub itself
+                # reports the pull request as mergeable (mergeable_state "clean": every required
+                # check concluded success, nothing pending or missing, no conflict). Anything else
+                # leaves it open for the next webhook event, so a red update never lands on main.
+                full = gh.pull_request(repo=name, number=pr["number"]) or {}
+                if full.get("mergeable_state") != "clean":
                     continue
                 try:
                     gh.set_status(repo=name, sha=pr["head_sha"], context="valxel/gates", state="success",

@@ -297,7 +297,8 @@ class StubGitHub:
                 "author": pr.get("author", "valxel[bot]"),
                 "branch": pr["branch"], "head_sha": pr["head_sha"], "base_sha": pr.get("base_sha", "base"),
                 "draft": bool(pr.get("draft")), "state": pr["state"], "fork": bool(pr.get("fork")),
-                "merged": pr["state"] == "merged"}
+                "merged": pr["state"] == "merged",
+                "mergeable": pr.get("mergeable", True), "mergeable_state": pr.get("mergeable_state", "clean")}
 
     def pr_patches(self, *, repo, number):
         pr = self.prs.get(f"{repo}#{number}")
@@ -652,7 +653,8 @@ class GitHubRest:
                 "author": (p.get("user") or {}).get("login", ""), "branch": head.get("ref", ""),
                 "head_sha": head.get("sha", ""), "base_sha": base.get("sha", ""), "draft": bool(p.get("draft")),
                 "state": p.get("state", ""), "merged": bool(p.get("merged_at")),
-                "fork": (head.get("repo") or {}).get("full_name", repo) != repo}
+                "fork": (head.get("repo") or {}).get("full_name", repo) != repo,
+                "mergeable": p.get("mergeable"), "mergeable_state": p.get("mergeable_state") or ""}
 
     def pr_patches(self, *, repo, number):
         out: list[dict] = []
