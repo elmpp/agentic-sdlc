@@ -376,6 +376,78 @@ def test_dependabot_waits_for_red_checks_and_leaves_security_updates_to_their_fi
     assert svc.github.prs[f"{API}#{sec['number']}"]["state"] == "open"
 
 
+# main's real ruleset: the tool must wait on all of these (bar its own gates) before it merges.
+MAIN_REQUIRED = ["unit", "contract", "CodeQL", "valxel/gates"]
+
+
+def npm_dependabot_pr(svc, title, slug, body=""):
+    """A Dependabot PR on a dependabot/npm_and_yarn/... head branch (no rules of its own)."""
+    pr = svc.github.open_pr(repo=API, branch=f"dependabot/npm_and_yarn/{slug}", title=title, body=body,
+                            files=[], labels=[])
+    svc.github.prs[f"{API}#{pr['number']}"]["author"] = "dependabot[bot]"
+    return pr
+
+
+def test_dependabot_merges_once_the_base_branchs_required_checks_pass(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    svc.github.required[(API, "main")] = list(MAIN_REQUIRED)  # keyed by the BASE branch, not the head
+    pr = npm_dependabot_pr(svc, "Bump left-pad from 1.3.0 to 1.3.1", "left-pad-1.3.1")
+    # Every required context bar gates has reported green; valxel/gates is still pending, so GitHub
+    # calls the PR "blocked" -- which the tool ignores (it posts gates only when it decides to merge).
+    svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "blocked"
+    for ctx in ("unit", "contract", "CodeQL"):
+        svc.github.set_status(repo=API, sha=pr["head_sha"], context=ctx, state="success", description="")
+    assert eng.upkeep.dependabot("FARM") == [f"{API}#{pr['number']}"]
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "merged"
+    assert [s for s in svc.github.statuses if s["context"] == "valxel/gates" and s["sha"] == pr["head_sha"]]
+
+
+def test_dependabot_waits_for_a_required_check_that_has_not_reported(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    svc.github.required[(API, "main")] = list(MAIN_REQUIRED)
+    pr = npm_dependabot_pr(svc, "Bump left-pad from 1.3.0 to 1.3.1", "left-pad-1.3.1")
+    # unit and CodeQL are green, but the required 'contract' check has not reported yet. The old
+    # code merged because it only weighed the checks it could see; now the missing one is waited for.
+    for ctx in ("unit", "CodeQL"):
+        svc.github.set_status(repo=API, sha=pr["head_sha"], context=ctx, state="success", description="")
+    assert eng.upkeep.dependabot("FARM") == []
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
+    # It must not have posted its gates status, since it has not decided to merge.
+    assert not [s for s in svc.github.statuses if s["context"] == "valxel/gates" and s["sha"] == pr["head_sha"]]
+
+
+def test_dependabot_waits_for_a_failing_required_check(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    svc.github.required[(API, "main")] = list(MAIN_REQUIRED)
+    pr = npm_dependabot_pr(svc, "Bump left-pad from 1.3.0 to 1.3.1", "left-pad-1.3.1")
+    for ctx, st in (("unit", "failure"), ("contract", "success"), ("CodeQL", "success")):
+        svc.github.set_status(repo=API, sha=pr["head_sha"], context=ctx, state=st, description="")
+    assert eng.upkeep.dependabot("FARM") == []
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
+
+
+def test_dependabot_falls_back_to_visible_checks_when_the_rules_are_unreadable(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    # Nothing registered for (API, "main"), so required_checks returns None (rules unreadable).
+    green = npm_dependabot_pr(svc, "Bump left-pad from 1.3.0 to 1.3.1", "left-pad-1.3.1")
+    waiting = npm_dependabot_pr(svc, "Bump right-pad from 2.0.0 to 2.0.1", "right-pad-2.0.1")
+    svc.github.set_status(repo=API, sha=green["head_sha"], context="unit", state="success", description="")
+    svc.github.ci[(API, waiting["head_sha"])] = "pending"  # a visible check is still running
+    assert eng.upkeep.dependabot("FARM") == [f"{API}#{green['number']}"]
+    assert svc.github.prs[f"{API}#{waiting['number']}"]["state"] == "open"
+
+
+def test_dependabot_skips_a_pr_with_merge_conflicts(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    svc.github.required[(API, "main")] = list(MAIN_REQUIRED)
+    pr = npm_dependabot_pr(svc, "Bump left-pad from 1.3.0 to 1.3.1", "left-pad-1.3.1")
+    for ctx in ("unit", "contract", "CodeQL"):  # everything green, but the branch no longer merges cleanly
+        svc.github.set_status(repo=API, sha=pr["head_sha"], context=ctx, state="success", description="")
+    svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "dirty"
+    assert eng.upkeep.dependabot("FARM") == []
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
+
+
 # --------------------------------------------------------------------------- API
 
 
