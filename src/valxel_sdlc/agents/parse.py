@@ -151,15 +151,21 @@ def parse_audit(hld: str) -> list[dict]:
 
 _ENDPOINT = re.compile(r"^- ([\w.-]+/[\w.-]+)\s*:\s*([a-z, ]+?)\s*(?:;\s*calls\s+(.+?))?\s*$", re.M)
 VISIBILITIES = ("none", "project", "namespace", "internal", "external")
+# A component that calls nothing says so in words; these are not a component named 'none' (VX-17 critic).
+NO_CALLS = ("none", "nothing", "no repos", "no repo", "n/a")
 
 
 def parse_endpoints(hld: str) -> list[dict]:
     """'## Endpoints' bullets: '- acme-clinic/cln-bff: external; calls cln-intake-api, cln-web' ->
-    who may reach each component (OpenChoreo endpoint visibility) and what it calls (VX-17)."""
+    who may reach each component (OpenChoreo endpoint visibility) and what it calls (VX-17). 'calls none'
+    (or 'nothing', 'no repos') means it calls nothing, not a component named 'none'."""
     out = []
     for repo, vis, calls in _ENDPOINT.findall(section(hld, "Endpoints")):
+        names = [c.strip() for c in (calls or "").split(",") if c.strip()]
+        if len(names) == 1 and names[0].lower() in NO_CALLS:
+            names = []
         out.append({"repo": repo, "visibility": [v.strip() for v in vis.split(",") if v.strip()],
-                    "calls": [c.strip() for c in (calls or "").split(",") if c.strip()]})
+                    "calls": names})
     return out
 
 

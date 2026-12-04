@@ -11,6 +11,7 @@ which satisfy the checks.
 from __future__ import annotations
 
 from .. import diary as _diary
+from .parse import CASE_KINDS, NFR_KINDS
 
 _COMMON = ("Write Markdown. Use exactly these '## ' section headings (other sections may be added) and "
            "write the bullet lines in exactly the forms shown; checks read them by machine.")
@@ -35,9 +36,9 @@ Extends: CAP-<id> (<name>)        or        New capability: <why nothing existin
 ## Acceptance criteria
 - AC-1 (G1): Given <context>, when <action>, then <observable result>     (the goal it serves in brackets)
 ## Non-functional requirements
-- NFR-1 (performance, G1): <a measurable target: a number, a percentile, a limit or a named standard>
-                        kinds: performance, availability, reliability, scalability, security, privacy,
-                        accessibility, compliance, usability, maintainability, observability, other
+- NFR-1 (performance, G1): p95 under 300 ms at 50 requests/second
+                        a measurable target (a number, a percentile, a limit or a named standard); the
+                        kind is in brackets before the goal, one of: @NFR_KINDS@
                         (or '- None: <why this feature adds no requirement beyond the product's own>')
 ## Instrumentation             (the events that show whether the feature moves the brief's product goal)
 - <event_name> (GOAL-<id>): fires when <what happened>; properties: <property>, <property>
@@ -176,7 +177,11 @@ customProperties:
 ## Threats                     (every product)
 - Boundary: <org>/<repo>: <where untrusted input enters>        (each project, namespace or external endpoint)
 - Authorization: <org>/<repo> <endpoint or 'all endpoints'>: <who may call it, and which records they may touch>
-- <threat (spoofing, tampering, disclosure, denial of service, privilege escalation...)>: <who could do it>; prevented: <how>; detected: <how>
+- <threat>: <who could do it>; prevented: <how>; detected: <how>
+- Disclosure: another org's user; prevented: queries scoped to the caller's org; detected: alert on cross-org reads
+                               (one threat per line: a colon after the threat name, then the three parts split
+                                by ';', with the words 'prevented:' and 'detected:' spelled exactly. Consider
+                                spoofing, tampering, disclosure, denial of service, privilege escalation.)
 ## Resources                   (AWS services, only when needed; each with an ADR)
 - <name>: <type>; <param>=<value>
   writes: <repo>; reads: <repo>
@@ -207,13 +212,15 @@ customProperties:
 - NFR-1 -> TASK-1
 - AC-2 -> deferred: <why, and when it will be done>   (only a requirement deliberately left out)
 ## Test cases                  (at least one for every requirement not deferred; cover the error paths too)
-- TC-1 (AC-1, happy): <what it checks> -> TASK-1 <test file>::<test name>
-- TC-2 (AC-1, error): <what it checks> -> TASK-1 <test file>::<test name>
-- TC-3 (NFR-1, performance): <what it checks> -> suite performance
-                        kinds: happy, error, edge, permission, dependency, data, or the NFR's kind
-                        test: 'TASK-n <file>::<name>' (that task's coder writes it under exactly that name),
-                        'acceptance <file> "<title>"', 'suite <quality suite>', or 'manual: <why>' (needs
-                        a person to override at release)
+- TC-1 (AC-1, happy): home page returns the heading -> TASK-1 tests/http/routes.test.ts::home_page_returns_200
+- TC-2 (AC-1, error): unknown id returns 404 -> TASK-1 tests/http/routes.test.ts::unknown_id_returns_404
+- TC-3 (NFR-1, performance): sustains the target rate -> suite performance
+                        one line each; exactly one AC-<n> or NFR-<n> before the kind (never two ids).
+                        kind is one of: @CASE_KINDS@
+                        the reference after '->' is 'TASK-n <file>::<name>', where <name> is a snake_case
+                        identifier with no spaces or punctuation (its task's coder writes a test with that
+                        name, in a file that fits the repo's existing test layout); or 'acceptance <file>
+                        "<title>"', 'suite <quality suite>', or 'manual: <why>' (a person overrides at release)
 ## Acceptance tests            (when the product has an acceptance repo and the feature spans repos)
 - AC-1: extend <file> "<test title>"      or      - AC-1: add <file> covers: <component> <route or page>""",
     "release": """# Release: <title>
@@ -233,6 +240,11 @@ customProperties:
 - <the capability this release registered or extended>""",
 }
 
+
+# The kind lists come from the parsers' own constants (agents/parse.py), so the contract an agent
+# reads can never drift from what parse_cases / parse_nfrs and the checks actually accept.
+CONTRACTS["spec"] = CONTRACTS["spec"].replace("@NFR_KINDS@", ", ".join(NFR_KINDS))
+CONTRACTS["plan"] = CONTRACTS["plan"].replace("@CASE_KINDS@", ", ".join(CASE_KINDS))
 
 # Every document ends with the agent's notes for the people at the gate (valxel_sdlc.diary).
 for _phase in CONTRACTS:
