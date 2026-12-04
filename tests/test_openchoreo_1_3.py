@@ -107,6 +107,34 @@ def test_the_build_takes_1_3s_repository_and_ends_in_generate_workload():
     assert "name: workspace" in text and "/mnt/vol/source" in text and "/work/" not in text
 
 
+def test_the_build_triggers_at_the_requested_commit_not_the_branch_head():
+    """Fork bug I: a build must check out the commit the pipeline approved, not the branch's HEAD.
+    OpenChoreo 1.3 reads it at parameters.repository.revision.commit (the repository shape pinned above);
+    the checkout step clones the branch and builds its HEAD when no commit is given, so the adapter must
+    send the commit there, not as a top-level argument the 1.3 trigger tool does not define."""
+    from mcp.server import MCPServer
+
+    from valxel_sdlc.integrations.mcp_client import McpHttp
+
+    got = {}
+    server = MCPServer("openchoreo")
+
+    @server.tool()
+    def trigger_workflow_run(namespace_name: str, project_name: str, component_name: str,
+                             parameters: dict | None = None) -> dict:
+        got.update(namespace=namespace_name, project=project_name, component=component_name, parameters=parameters)
+        return {"name": f"{component_name}-run-1"}
+
+    oc = OpenChoreoMcp(McpHttp("openchoreo", server), default_namespace="valxel")
+    run = oc.run_workflow(component="acme/emr-web", ref="9f3c0de", kind="main", project="emr")
+
+    assert run["run_id"] == "emr-web-run-1" and run["ref"] == "9f3c0de"
+    assert (got["namespace"], got["project"], got["component"]) == ("valxel", "emr", "emr-web")
+    # The exact argument shape: the commit at parameters.repository.revision.commit, and nothing that
+    # would overwrite the branch or url the component already carries as registered parameters.
+    assert got["parameters"] == {"repository": {"revision": {"commit": "9f3c0de"}}}
+
+
 def test_the_tool_registers_each_repo_with_its_role():
     assert component_parameters({}, "general", "bff") == {"role": "bff"}
     agent = {"isolation": {"phi": "gvisor"}}

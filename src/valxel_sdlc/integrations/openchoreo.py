@@ -482,8 +482,18 @@ class OpenChoreoMcp:
 
     # -- builds
     def run_workflow(self, *, component, ref, kind, project=None, namespace=None) -> dict:
-        res = self._call(("trigger_workflow_run",), {
-            **self._scope(component, project, namespace), ("commit", "revision", "git_commit", "ref"): ref})
+        tool = pick_tool(self.server, "trigger_workflow_run")
+        props = set((self.server.tool_schema(tool).get("properties") or {}).keys())
+        scope = self._scope(component, project, namespace)
+        # OpenChoreo 1.3's build workflow reads the commit at parameters.repository.revision.commit; a
+        # top-level commit argument never reaches the checkout step, which then clones the branch and
+        # builds its HEAD. Put the commit where the workflow reads it, and leave the branch and url to the
+        # component (they are registered component parameters). Earlier releases took a flat top-level arg.
+        param = next((n for n in ("parameters", "workflow_parameters", "workflowParameters", "params")
+                      if n in props), None)
+        wanted = ({**scope, (param,): {"repository": {"revision": {"commit": ref}}}} if param
+                  else {**scope, ("commit", "revision", "git_commit", "ref"): ref})
+        res = self.server.call(tool, fit_args(self.server, tool, wanted))
         run_id = _get(res, "name", "metadata.name", "workflow_run", "workflowRun.name") if isinstance(res, dict) else res
         if not run_id:
             raise McpError(f"openchoreo: trigger_workflow_run returned no run name: {str(res)[:200]}")
