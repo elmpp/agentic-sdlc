@@ -129,9 +129,13 @@ class GitHub(Protocol):
     def open_pull_requests(self, *, repo: str) -> list[dict]: ...
     # A pull request's files: {path, status (added|modified|removed|renamed), additions}; None if unknown.
     def pr_files(self, *, repo: str, number: int) -> list[dict] | None: ...
-    # One pull request: {number, title, body, author, branch, head_sha, base_sha, draft, state, merged, fork};
-    # None if there's no such pull request (independent_review.py).
+    # One pull request: {number, title, body, author, branch, base, head_sha, base_sha,
+    # mergeable_state, draft, state, merged, fork}; None if there's no such pull request
+    # (independent_review.py). base is the base branch ref; mergeable_state is GitHub's own.
     def pull_request(self, *, repo: str, number: int) -> dict | None: ...
+    # The base branch's required status-check contexts (its rulesets and branch protection), or
+    # None when they can't be read; [] when the branch is readable but requires no status checks.
+    def required_checks(self, *, repo: str, branch: str) -> list[str] | None: ...
     # Its files with their patches: {path, status, patch} (patch "" for a binary or too-large file).
     def pr_patches(self, *, repo: str, number: int) -> list[dict] | None: ...
     # The pull request's one comment that starts with `marker`: made, or rewritten in place.
@@ -163,6 +167,9 @@ class StubGitHub:
         self.ci: dict[tuple[str, str], str] = {}  # (repo, sha) -> pending | success | failure
         self.ci_default = "success"
         self.statuses: list[dict] = []
+        # (repo, branch) -> that branch's required status-check contexts; unset means the rules
+        # can't be read (required_checks returns None), which exercises the fallback path.
+        self.required: dict[tuple[str, str], list[str] | None] = {}
         self.code_alerts: dict[str, list] = {}  # repo -> code-scanning alerts
         self.dep_diffs: dict[str, list] = {}  # repo -> dependency-review diff
         self.secrets: dict[str, list] = {}  # repo -> secret-scanning alerts
@@ -258,6 +265,9 @@ class StubGitHub:
             state = "pending"
         return {"state": state, "checks": out}
 
+    def required_checks(self, *, repo, branch):
+        return self.required.get((repo, branch))  # None when unset: the rules couldn't be read
+
     def set_status(self, *, repo, sha, context, state, description, url="") -> None:
         with self._lock:
             self.statuses.append({"repo": repo, "sha": sha, "context": context, "state": state,
@@ -295,7 +305,9 @@ class StubGitHub:
             return None
         return {"number": pr["number"], "title": pr["title"], "body": pr["body"],
                 "author": pr.get("author", "valxel[bot]"),
-                "branch": pr["branch"], "head_sha": pr["head_sha"], "base_sha": pr.get("base_sha", "base"),
+                "branch": pr["branch"], "base": pr.get("base", "main"),
+                "head_sha": pr["head_sha"], "base_sha": pr.get("base_sha", "base"),
+                "mergeable_state": pr.get("mergeable_state", "clean"),
                 "draft": bool(pr.get("draft")), "state": pr["state"], "fork": bool(pr.get("fork")),
                 "merged": pr["state"] == "merged"}
 
@@ -597,6 +609,30 @@ class GitHubRest:
             state = "success"  # no CI configured counts as passing; branch protection is the backstop
         return {"state": state, "checks": out}
 
+    def required_checks(self, *, repo, branch):
+        """The branch's required status-check contexts, from every ruleset and the classic branch
+        protection that applies to it (GET /rules/branches/{branch}). None when GitHub won't say
+        (no such branch, or the app can't read the rules); [] when readable with none required."""
+        if not branch:
+            return None
+        try:
+            rules = self._call("GET", repo, f"/rules/branches/{quote(branch, safe='')}", ok404=True)
+        except GitHubError as exc:
+            if exc.status == 403:
+                return None  # the token can't read this repo's rules
+            raise
+        if rules is None:
+            return None
+        out: list[str] = []
+        for rule in rules:
+            if rule.get("type") != "required_status_checks":
+                continue
+            for c in (rule.get("parameters") or {}).get("required_status_checks") or []:
+                ctx = c.get("context")
+                if ctx and ctx not in out:
+                    out.append(ctx)
+        return out
+
     def workflow_runs(self, *, repo, branch=None, head_sha=None, event=None) -> list[dict]:
         """Actions runs (first 100) with their jobs, for the cost ledger."""
         from urllib.parse import urlencode
@@ -650,7 +686,8 @@ class GitHubRest:
         head, base = p.get("head") or {}, p.get("base") or {}
         return {"number": p["number"], "title": p.get("title") or "", "body": p.get("body") or "",
                 "author": (p.get("user") or {}).get("login", ""), "branch": head.get("ref", ""),
-                "head_sha": head.get("sha", ""), "base_sha": base.get("sha", ""), "draft": bool(p.get("draft")),
+                "base": base.get("ref", ""), "head_sha": head.get("sha", ""), "base_sha": base.get("sha", ""),
+                "mergeable_state": p.get("mergeable_state") or "", "draft": bool(p.get("draft")),
                 "state": p.get("state", ""), "merged": bool(p.get("merged_at")),
                 "fork": (head.get("repo") or {}).get("full_name", repo) != repo}
 

@@ -45,6 +45,31 @@ def short(repo: str) -> str:
     return repo.split("/", 1)[-1]
 
 
+def _dependabot_head_to_merge(gh, repo: str, pr: dict) -> str | None:
+    """The head SHA a Dependabot PR may be merged at, or None to wait or skip. The required checks
+    live on the BASE branch (the dependabot/ head branch has no rules of its own), so fetch the
+    full PR for its base and mergeable state. When the base branch's rules are known, every required
+    context bar valxel/gates must have reported success on the head -- pending, failed, or not yet
+    reported all mean wait -- and no other reported check bar gates may be failing or pending. When
+    the rules can't be read, fall back to "at least one reported check, and every one bar gates is
+    green" (never the combined state, which counts the still-pending gates). A conflict
+    (mergeable_state "dirty") waits for a person; "blocked", from the pending gates, is expected."""
+    full = gh.pull_request(repo=repo, number=pr["number"])
+    if not full or full.get("mergeable_state") == "dirty":
+        return None
+    head_sha = full.get("head_sha") or pr["head_sha"]
+    mine = [c for c in gh.checks(repo=repo, sha=head_sha).get("checks", []) if c.get("name") != "valxel/gates"]
+    green = all(c.get("state") == "success" for c in mine)
+    required = gh.required_checks(repo=repo, branch=full.get("base") or "")
+    if required is not None:
+        reported = {c.get("name") for c in mine}
+        if any(rc not in reported for rc in required if rc != "valxel/gates") or not green:
+            return None
+    elif not mine or not green:
+        return None
+    return head_sha
+
+
 class Upkeep:
     def __init__(self, engine) -> None:
         self.engine = engine
@@ -436,9 +461,14 @@ class Upkeep:
 
     def dependabot(self, product_id: str, repo: str | None = None) -> list[str]:
         """Dependabot's version updates merge by themselves when they are patch or minor (the
-        policy's auto_merge) and every check is green: the tool posts the gates status and merges.
-        A pull request for a package with an open finding is a security update: the finding's own
-        fix handles it. Merged updates reach production with the next release."""
+        policy's auto_merge) and the base branch's required checks have passed on the head: every
+        required context bar valxel/gates must be green (gates is still pending, since the tool
+        posts it only once it decides to merge), so a required check that has not reported yet is
+        waited for, not ignored. When the base branch's rules can't be read, it falls back to
+        requiring every reported check bar gates to be green. A conflicted PR (mergeable_state
+        "dirty") is left for a person; "blocked", caused by the pending gates, is expected. A pull
+        request for a package with an open finding is a security update: the finding's own fix
+        handles it. Merged updates reach production with the next release."""
         gh = self.services.github
         pol = self.policy(product_id)
         allowed = set((pol.get("dependabot") or {}).get("auto_merge") or [])
@@ -473,14 +503,15 @@ class Upkeep:
                 kind = max(kinds, key=lambda k: ("patch", "minor", "major").index(k))
                 if kind not in allowed:
                     continue
-                res = gh.checks(repo=name, sha=pr["head_sha"])
-                mine = [c for c in res.get("checks", []) if c.get("name") != "valxel/gates"]
-                if not mine or any(c.get("state") != "success" for c in mine):
+                # Merge only once the base branch's required checks have passed (see the helper);
+                # the dependabot/ head branch has no rules, so the base branch is what matters.
+                head_sha = _dependabot_head_to_merge(gh, name, pr)
+                if not head_sha:
                     continue
                 try:
-                    gh.set_status(repo=name, sha=pr["head_sha"], context="valxel/gates", state="success",
+                    gh.set_status(repo=name, sha=head_sha, context="valxel/gates", state="success",
                                   description=f"Dependabot {kind} update, checks green: merged by the upkeep policy")
-                    gh.merge(repo=name, number=pr["number"], actor=AGENT, sha=pr["head_sha"])
+                    gh.merge(repo=name, number=pr["number"], actor=AGENT, sha=head_sha)
                     merged.append(f"{name}#{pr['number']}")
                     log.info("merged Dependabot %s update %s#%s", kind, name, pr["number"])
                 except Exception as exc:
