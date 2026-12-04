@@ -120,6 +120,9 @@ class GitHub(Protocol):
     def checks(self, *, repo: str, sha: str) -> dict: ...  # {"state": pending|success|failure, "checks": [...]}
     def set_status(self, *, repo: str, sha: str, context: str, state: str, description: str,
                    url: str = "") -> None: ...
+    # The required status-check contexts for a branch, read from its rules/protection
+    # (GET /repos/{repo}/rules/branches/{branch}); None when they can't be read.
+    def required_checks(self, *, repo: str, branch: str) -> list[str] | None: ...
     # Security results; None means the feature is not enabled on the repo.
     def code_scanning_alerts(self, *, repo: str, pr: int | None = None, ref: str | None = None) -> list | None: ...
     def dependency_diff(self, *, repo: str, base: str, head: str) -> list | None: ...
@@ -162,6 +165,10 @@ class StubGitHub:
         self.files: dict[tuple[str, str, str], str] = {}  # (repo, branch, path) -> content
         self.ci: dict[tuple[str, str], str] = {}  # (repo, sha) -> pending | success | failure
         self.ci_default = "success"
+        # Required status-check contexts per (repo, branch), as the branch rules would report them.
+        # Unset -> None (unreadable), so upkeep falls back to the visible-checks rule; a test sets a
+        # list (optionally including valxel/gates) to exercise the required-check path.
+        self.required: dict[tuple[str, str], list[str] | None] = {}
         self.statuses: list[dict] = []
         self.code_alerts: dict[str, list] = {}  # repo -> code-scanning alerts
         self.dep_diffs: dict[str, list] = {}  # repo -> dependency-review diff
@@ -266,6 +273,24 @@ class StubGitHub:
                 # The template's performance job answers the status the tool opened (perf_result).
                 self.statuses.append({"repo": repo, "sha": sha, "context": context, "state": self.perf_result,
                                       "description": "p95 120 ms (budget 500, main 115, +4%), errors 0.0%", "url": ""})
+
+    def required_checks(self, *, repo, branch) -> list[str] | None:
+        if (repo, branch) in self.required:
+            return self.required[(repo, branch)]
+        rulesets = ((self.repos.get(repo) or {}).get("state") or {}).get("rulesets") or {}
+        contexts: list[str] = []
+        seen = False
+        for body in rulesets.values():
+            if body.get("target") != "branch":
+                continue
+            for rule in body.get("rules") or []:
+                if rule.get("type") != "required_status_checks":
+                    continue
+                seen = True
+                for check in (rule.get("parameters") or {}).get("required_status_checks") or []:
+                    if isinstance(check, dict) and check.get("context"):
+                        contexts.append(check["context"])
+        return contexts if seen else None
 
     def code_scanning_alerts(self, *, repo, pr=None, ref=None):
         return list(self.code_alerts.get(repo, []))
@@ -620,6 +645,27 @@ class GitHubRest:
         if url:
             body["target_url"] = url
         self._call("POST", repo, f"/statuses/{sha}", body)
+
+    def required_checks(self, *, repo, branch) -> list[str] | None:
+        """Required status-check contexts for the branch, read from its active rules (rulesets and
+        legacy protection, merged by GitHub). None when GitHub won't say (404/403/transient), so the
+        caller can fall back to the checks it can already see."""
+        try:
+            rules = self._call("GET", repo, f"/rules/branches/{quote(branch, safe='')}", ok404=True)
+        except GitHubError:
+            return None
+        if not isinstance(rules, list):
+            return None
+        contexts: list[str] = []
+        seen = False
+        for rule in rules:
+            if not isinstance(rule, dict) or rule.get("type") != "required_status_checks":
+                continue
+            seen = True
+            for check in (rule.get("parameters") or {}).get("required_status_checks") or []:
+                if isinstance(check, dict) and check.get("context"):
+                    contexts.append(check["context"])
+        return contexts if seen else None
 
     def _maybe(self, repo: str, path: str) -> list | None:
         """GitHub answers 404 or 403 when a security feature is off for the repo."""

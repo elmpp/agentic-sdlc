@@ -376,22 +376,51 @@ def test_dependabot_waits_for_red_checks_and_leaves_security_updates_to_their_fi
     assert svc.github.prs[f"{API}#{sec['number']}"]["state"] == "open"
 
 
-def test_dependabot_waits_until_github_calls_the_pr_mergeable(tmp_path, gov_root):
-    """A green-so-far checks snapshot is not enough: if GitHub does not yet consider the PR
-    mergeable (a required check is still pending or has not reported), the update must be left
-    open. Otherwise a red Dependabot update can land on main before its CI finishes."""
+def test_dependabot_merges_once_required_checks_pass_even_while_gates_is_pending(tmp_path, gov_root):
+    """valxel/gates is itself a required check, and upkeep posts it only *after* this guard, so it
+    is always pending here and GitHub reports the PR mergeable_state "blocked". The update must
+    still merge once every *other* required check on the head SHA is green -- requiring the gate (or
+    GitHub's own "clean" verdict) would turn Dependabot auto-merge off entirely."""
     eng, svc = make(tmp_path, gov_root)
     pr = dependabot_pr(svc, "Bump com.google.guava:guava from 33.2.0 to 33.2.1")
-    # The checks that have reported so far are green, but a required check has not concluded, so
-    # GitHub reports the PR as not yet mergeable.
+    branch = svc.github.prs[f"{API}#{pr['number']}"]["branch"]
+    svc.github.required[(API, branch)] = ["unit", "contract", "CodeQL", "valxel/gates"]
+    for ctx in ("unit", "contract", "CodeQL"):
+        svc.github.set_status(repo=API, sha=pr["head_sha"], context=ctx, state="success", description="green")
+    # GitHub itself blocks the merge because the required gate is still pending; upkeep merges anyway.
     svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "blocked"
+    assert eng.upkeep.dependabot("FARM") == [f"{API}#{pr['number']}"]
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "merged"
+    assert [s for s in svc.github.statuses if s["context"] == "valxel/gates" and s["sha"] == pr["head_sha"]]
+
+
+def test_dependabot_waits_for_a_required_check_that_has_not_reported(tmp_path, gov_root):
+    """A required check that has not reported yet on the head SHA blocks the merge -- a green
+    snapshot of the checks that *have* reported is not enough, which is how the red update slipped
+    through before (an early event where required CI had not posted)."""
+    eng, svc = make(tmp_path, gov_root)
+    pr = dependabot_pr(svc, "Bump com.google.guava:guava from 33.2.0 to 33.2.1")
+    branch = svc.github.prs[f"{API}#{pr['number']}"]["branch"]
+    svc.github.required[(API, branch)] = ["unit", "contract", "CodeQL", "valxel/gates"]
+    for ctx in ("unit", "CodeQL"):  # "contract" has not reported yet
+        svc.github.set_status(repo=API, sha=pr["head_sha"], context=ctx, state="success", description="green")
     assert eng.upkeep.dependabot("FARM") == []
     assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
     assert not [s for s in svc.github.statuses if s["context"] == "valxel/gates"]
-    # Once every required check has concluded and GitHub reports it clean, it merges.
-    svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "clean"
+    # Once the missing required check reports success, it merges.
+    svc.github.set_status(repo=API, sha=pr["head_sha"], context="contract", state="success", description="green")
     assert eng.upkeep.dependabot("FARM") == [f"{API}#{pr['number']}"]
     assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "merged"
+
+
+def test_dependabot_leaves_a_conflicting_pr_open(tmp_path, gov_root):
+    """mergeable_state is now consulted only to rule out a conflict ("dirty"): a Dependabot PR that
+    no longer merges cleanly is left for a rebase even when its checks are green."""
+    eng, svc = make(tmp_path, gov_root)
+    pr = dependabot_pr(svc, "Bump com.google.guava:guava from 33.2.0 to 33.2.1")
+    svc.github.prs[f"{API}#{pr['number']}"]["mergeable_state"] = "dirty"
+    assert eng.upkeep.dependabot("FARM") == []
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
 
 
 # --------------------------------------------------------------------------- API

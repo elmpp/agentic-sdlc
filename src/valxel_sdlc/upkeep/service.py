@@ -474,16 +474,34 @@ class Upkeep:
                 if kind not in allowed:
                     continue
                 res = gh.checks(repo=name, sha=pr["head_sha"])
-                mine = [c for c in res.get("checks", []) if c.get("name") != "valxel/gates"]
-                if not mine or res.get("state") != "success" or any(c.get("state") != "success" for c in mine):
-                    continue
-                # A green-so-far snapshot of the checks we can see is not enough: a required check
-                # may still be pending or not have reported at all. Only merge when GitHub itself
-                # reports the pull request as mergeable (mergeable_state "clean": every required
-                # check concluded success, nothing pending or missing, no conflict). Anything else
-                # leaves it open for the next webhook event, so a red update never lands on main.
+                by_name = {c.get("name"): c.get("state") for c in res.get("checks", [])}
+                # valxel/gates is itself a required check on the product repos, and upkeep posts it
+                # only *after* this guard -- so it is always pending here. Requiring it (directly, or
+                # via GitHub's own mergeable verdict, which stays "blocked" while it is pending) would
+                # mean no Dependabot PR ever merges. So read the branch's required set and require
+                # every OTHER required check to have concluded success on the head SHA (none pending,
+                # failed or missing), with no other reported check failing or pending. If the required
+                # set can't be read, fall back to the visible-checks rule.
+                try:
+                    required = gh.required_checks(repo=name, branch=pr["branch"])
+                except Exception as exc:
+                    log.warning("dependabot: %s: couldn't read required checks: %s", name, exc)
+                    required = None
+                if required:
+                    needed = [c for c in required if c != "valxel/gates"]
+                    if any(by_name.get(c) != "success" for c in needed):
+                        continue  # a required check is pending, failed, or hasn't reported yet
+                    if any(state != "success" for nm, state in by_name.items() if nm != "valxel/gates"):
+                        continue  # some other reported check is failing or pending
+                else:
+                    mine = [c for c in res.get("checks", []) if c.get("name") != "valxel/gates"]
+                    if not mine or res.get("state") != "success" or any(c.get("state") != "success" for c in mine):
+                        continue
+                # A conflicting PR can't be merged; wait for a rebase. Other mergeable_states (blocked,
+                # unstable, behind) are settled by the required-check verdict above -- GitHub reports
+                # "blocked" precisely because valxel/gates is still pending, which is expected here.
                 full = gh.pull_request(repo=name, number=pr["number"]) or {}
-                if full.get("mergeable_state") != "clean":
+                if full.get("mergeable_state") == "dirty":
                     continue
                 try:
                     gh.set_status(repo=name, sha=pr["head_sha"], context="valxel/gates", state="success",
