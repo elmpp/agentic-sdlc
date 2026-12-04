@@ -520,6 +520,13 @@ def document_tail(phase: str, ctx: dict, previous: str = "") -> str:
                         + (f"\nThe feature's initiative serves {ctx['initiative_goal']}." if ctx.get("initiative_goal") else ""))
         else:
             tail.append("The product has no goals in roadmap/goals.yaml yet: write '- None: <why>' under Product goal.")
+    if phase == "release":
+        deployed = "\n".join(f"- {d.get('repo') or d.get('component')}: {d.get('env', '')}, "
+                             f"release {d.get('release') or 'n/a'}"
+                             for d in ctx.get("deployments") or [] if d.get("kind") != "resource")
+        tail.append("The change set is already deployed. Write from these recorded deploy facts; the deploy "
+                    "status and endpoints are provided, so do not call a tool or emit a tool call to fetch "
+                    "them:\n" + (deployed or "- Nothing deployed: this release publishes packages only."))
     if ctx.get("feedback"):
         tail.append(f"Human feedback to address: {ctx['feedback']}")
     if ctx.get("prior_findings"):
@@ -581,6 +588,12 @@ def build_phase_subgraph(phase: str, services):
 
                 workspace.release(co)
         content = merge_sections(previous, res.text) if previous else res.text
+        if phase == "release":
+            # The deploy status and rollback plan are filled from state and the OpenChoreo binding, so
+            # REL carries them whether or not the writer called a tool (fork bug K).
+            from . import release_doc
+
+            content = release_doc.with_facts(services, ctx, content)
         out = {"attempt": attempt, "draft": {"kind": spec.kind, "content": content},
                "usage": {"tokens": res.tokens, "cost_usd": res.cost_usd}}
         if phase == "architecture":

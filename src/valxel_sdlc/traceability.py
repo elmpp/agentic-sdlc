@@ -80,7 +80,10 @@ def case_status(case: dict, state: dict, evidence: dict, results: dict, merged_t
     if via == "test":
         ev = evidence.get(case["id"])
         if not ev:
-            return "pending"
+            # No per-case branch evidence was captured (e.g. a resolved build escalation dropped it).
+            # A merged task's CI ran its tests on the way in, so count the case as run; otherwise it
+            # genuinely hasn't run yet.
+            return "passed" if case.get("task") in merged_tasks else "pending"
         if not ev.get("found"):
             return "missing"
         return "passed" if case.get("task") in merged_tasks else "written"

@@ -25,9 +25,10 @@ _ROLE_TOOLS = {
     "reviewer": [
         {"name": "read_diff", "description": "Read a PR diff", "input_schema": {"type": "object", "properties": {"pr": {"type": "string"}}}},
     ],
-    "release": [
-        {"name": "openchoreo_status", "description": "Workflow run and environment status", "input_schema": {"type": "object", "properties": {"component": {"type": "string"}}}},
-    ],
+    # release: no tools. The gateway runs one text completion, so a tool the model "called" would never
+    # execute; its call used to land in the REL document body (fork bug K). The deploy status it needs is
+    # filled into the document deterministically from state["deployments"] and the OpenChoreo binding
+    # (graph/release_doc.py), and the writer is handed the facts in its prompt (graph/phase.document_tail).
 }
 
 

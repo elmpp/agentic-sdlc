@@ -221,7 +221,9 @@ customProperties:
 - [x] <item>                   (every item checked: '- [ ]' fails)
 - [x] Rollback plan: <ordered steps>
 ## Staging
-- <what was verified in staging>""",
+- <what was verified in staging>
+## Deployment                  (filled in for you from the deploy; the facts are given, don't call a tool)
+- <component>: environment <env>, ComponentRelease <name>, binding <state>, health <word>, endpoint <url>""",
     "operate": """# Operating report: <title>
 ## What shipped
 - <what changed for people, and in which repos>
