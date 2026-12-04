@@ -1600,9 +1600,10 @@ def make_phase_node(phase: str, services):
                                    "merge_order": [r for _, r in repos], "merged": False}
         elif phase == "release":
             # Services deployed in a product runtime promote at G6; shared-lane packages publish instead.
+            from .infra import promotable_components
+
             lanes = snap.lane_of_repo()
-            deployed = sorted(r for r, d in (state.get("deployments") or {}).items()
-                              if d.get("env") != (d.get("pipeline") or ["dev"])[-1])
+            deployed = promotable_components(state.get("deployments") or {}, lanes)
             packages = [c for c in ctx["components"] if c in lanes and lanes[c].kind == "shared"]
             delta["release"] = {"components": deployed, "packages": packages,
                                 "version": f"{state['feature_id']}", "staging": bool(deployed),

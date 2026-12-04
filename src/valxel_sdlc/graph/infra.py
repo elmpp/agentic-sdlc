@@ -176,3 +176,20 @@ def env_for(stage: str, pipeline: tuple[str, ...]) -> str | None:
     if stage == "production":
         return pipeline[-1]
     return pipeline[1] if len(pipeline) > 2 else None
+
+
+def promotable_components(deployments: dict[str, dict], lanes: dict) -> list[str]:
+    """Deployed components not yet at their last (production) environment, to promote at G6.
+
+    A deployment record keeps the pipeline as it stood when the component was deployed, which can be
+    shorter than the component's pipeline now: a plain component deployed to dev before staging and
+    production were provisioned records `env="dev"` with `pipeline=["dev"]`, so a rule that reads
+    only the record counts it as already at its last environment and never promotes it. Decide
+    against the component's current pipeline instead (its lane runtime, which is what G6 promotes
+    against), so such a component still reaches production (fork bug L)."""
+    promote = []
+    for repo, dep in (deployments or {}).items():
+        pipeline = oc_target(lanes.get(repo), repo)["pipeline"]
+        if dep.get("env") != env_for("production", pipeline):
+            promote.append(repo)
+    return sorted(promote)
