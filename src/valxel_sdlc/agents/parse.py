@@ -33,10 +33,15 @@ def section(text: str, heading: str) -> str:
     """Body of a '## heading' section, up to the next '## ' heading, with its lists tidied (tidy).
 
     The heading matches whatever its case, with a number in front ('## 3. Acceptance criteria'),
-    bold, or a colon after it, since models and people write all of these."""
+    bold, or a colon after it, since models and people write all of these. Of a heading written
+    twice this is the first: a reader keyed by id would let the second replace it (see sections)."""
+    return next(iter(sections(text, heading)), "")
+
+
+def sections(text: str, heading: str) -> list[str]:
+    """The body of every section with this heading, for a reader that compares what they say."""
     pattern = rf"^##[ \t]+(?:\d+[.)][ \t]*)?(?:\*\*|__)?{re.escape(heading)}(?:\*\*|__)?[ \t]*:?[ \t]*$(.*?)(?=^##[ \t]|\Z)"
-    m = re.search(pattern, text or "", re.M | re.S | re.I)
-    return tidy(m.group(1).strip()) if m else ""
+    return [tidy(m.group(1).strip()) for m in re.finditer(pattern, text or "", re.M | re.S | re.I)]
 
 
 _MARKER = re.compile(r"^ {0,3}(?:[-*+\u2022]|\d{1,3}[.)])[ \t]+")
@@ -429,15 +434,24 @@ def parse_threats(hld: str) -> dict:
 
 
 def hld_adrs(hld: str) -> list[dict]:
-    """The HLD's own ADR lines as {id, title, supersedes}, with the context, alternatives and
-    consequences written under each."""
+    """The HLD's own ADR lines as {id, title, supersedes}, with the context, alternatives,
+    consequences and owner written under each."""
+    return adr_lines(section(hld, "ADRs"))
+
+
+def adr_lines(body: str) -> list[dict]:
+    """hld_adrs, of one ADRs section."""
     out: list[dict] = []
-    for line in section(hld, "ADRs").splitlines():
+    for line in body.splitlines():
         if m := re.match(r"- (ADR-[A-Za-z0-9-]+):\s*(.*)", line):
             sup = re.search(r"[Ss]upersedes\s+(ADR-[A-Z0-9-]+)", line)
             out.append({"id": m.group(1), "title": m.group(2).strip(), "supersedes": sup.group(1) if sup else ""})
         elif line.startswith("- "):
             out.append({})  # another bullet: what is under it isn't the last ADR's
-        elif out and out[-1] and (f := re.match(r"\s+(?:- )?(context|alternatives|consequences):\s*(.+)", line, re.I)):
-            out[-1][f.group(1).lower()] = f.group(2).strip()
+        elif out and out[-1] and (
+                f := re.match(r"\s+(?:- )?(context|alternatives|consequences|owner):\s*(.+)", line, re.I)):
+            key, said = f.group(1).lower(), f.group(2).strip()
+            if key == "owner" and out[-1].get(key, said) != said:
+                out[-1]["owners"] = [*out[-1].get("owners", [out[-1][key]]), said]  # knowledge/owners.py refuses it
+            out[-1][key] = said
     return [a for a in out if a]
