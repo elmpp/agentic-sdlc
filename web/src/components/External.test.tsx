@@ -8,8 +8,10 @@ import {
   Delivery,
   DesignReviewPanel,
   Diagrams,
+  KnowledgePanel,
   NewRepos,
   RepoPlans,
+  RulesPanel,
   SimilarList,
   WorkItems,
 } from "./External";
@@ -400,7 +402,136 @@ it("falls back to in progress for an unknown status with no stage", () => {
   expect(screen.getByText(/\(in progress\)/)).toBeInTheDocument();
 });
 
+describe("KnowledgePanel", () => {
+  it("names what was left out, shown by title only, and not read", () => {
+    render(
+      <KnowledgePanel
+        knowledge={{
+          shown: 12,
+          titles_only: ["ADR-7"],
+          left_out: [{ kind: "feature", id: "FEAT-3" }],
+          unread: ["incidents"],
+          must_accept: ["incidents"],
+        }}
+      />,
+    );
+    expect(screen.getByText(/shown 12 records from this product; 1 left out/)).toBeInTheDocument();
+    expect(screen.getByText(/By title only: ADR-7/)).toBeInTheDocument();
+    expect(screen.getByText(/FEAT-3/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/worked without: incidents\. Approving needs you to accept that/),
+    ).toBeInTheDocument();
+  });
+
+  it("says when what was shown could not be recorded", () => {
+    render(<KnowledgePanel knowledge={{ shown: null, titles_only: [], left_out: [], unread: [] }} />);
+    expect(screen.getByText(/could not be recorded/)).toBeInTheDocument();
+    expect(screen.queryByText(/left out for space/)).not.toBeInTheDocument();
+  });
+
+  it("warns of nothing when everything was read and fits", () => {
+    render(<KnowledgePanel knowledge={{ shown: 3, titles_only: [], left_out: [], unread: [] }} />);
+    expect(screen.queryByText(/Not read/)).not.toBeInTheDocument();
+  });
+});
+
+describe("RulesPanel", () => {
+  const none = {
+    new: [],
+    relies_on: [],
+    terms: [],
+    none: "",
+    closest: [],
+    more: 0,
+    problems: [],
+    unread: [],
+  };
+
+  it("shows what approving sets and replaces, and the nearest rules it doesn't mention", () => {
+    render(
+      <RulesPanel
+        rules={{
+          ...none,
+          new: [
+            {
+              id: "BR-CLN-FEAT-12-2",
+              statement: "Family plans cover up to three patients",
+              why: "",
+              criteria: ["AC-4"],
+              supersedes: [{ id: "BR-CLN-FEAT-4-1", statement: "Plans cover one patient", note: "in force" }],
+            },
+          ],
+          closest: [{ id: "BR-CLN-2", statement: "Refunds go to the original card", note: "in force" }],
+          more: 3,
+        }}
+      />,
+    );
+    expect(screen.getByText(/Approving this approves these rules/)).toBeInTheDocument();
+    expect(screen.getByText(/shown by AC-4/)).toBeInTheDocument();
+    expect(screen.getByText(/Plans cover one patient/)).toBeInTheDocument();
+    expect(screen.getByText(/Refunds go to the original card/)).toBeInTheDocument();
+    expect(screen.getByText(/And 3 more/)).toBeInTheDocument();
+  });
+
+  it("says when the rules in force couldn't be read, and why a spec sets none", () => {
+    render(
+      <RulesPanel
+        rules={{ ...none, none: "a label changes", unread: ["rules/BR-1.yaml: not valid YAML"] }}
+      />,
+    );
+    expect(screen.getByText(/Check for conflicts yourself: rules\/BR-1\.yaml/)).toBeInTheDocument();
+    expect(screen.getByText("This spec sets no new rules: a label changes.")).toBeInTheDocument();
+  });
+});
+
 describe("DesignReviewPanel", () => {
+  it("shows the decisions the design says don't apply, and why", () => {
+    render(
+      <DesignReviewPanel
+        review={{
+          findings: [],
+          builds_on: [],
+          supersedes: [],
+          contracts: [],
+          related: [],
+          in_flight: [],
+          not_applicable: [{ id: "ADR-4", title: "Exports", why: "no export here" }],
+          record: {},
+          errors: {},
+        }}
+      />,
+    );
+    expect(screen.getByText(/Exports: no export here/)).toBeInTheDocument();
+  });
+
+  it("shows who must keep each rule, and what's wrong or missing", () => {
+    const none = { title: "", owner: "", also: [], problem: "", gap: "", evidence: "" };
+    render(
+      <DesignReviewPanel
+        review={{
+          findings: [],
+          builds_on: [],
+          supersedes: [],
+          contracts: [],
+          related: [],
+          in_flight: [],
+          owners: [
+            { ...none, id: "BR-1", owner: "org/api", also: ["org/bff"], evidence: "changed by this design" },
+            { ...none, id: "BR-2", owner: "product" },
+            { ...none, id: "BR-3", owner: "x/pay", problem: "x/pay isn't one of this product's repos" },
+            { ...none, id: "BR-4", gap: "no owner: it will bind every repo this design changes" },
+          ],
+          record: {},
+          errors: {},
+        }}
+      />,
+    );
+    expect(screen.getByText(/^api, and bff \(changed by this design\)$/)).toBeInTheDocument();
+    expect(screen.getByText("Every component")).toBeInTheDocument();
+    expect(screen.getByText(/isn't one of this product's repos/)).toHaveClass("stop");
+    expect(screen.getByText(/^no owner/)).not.toHaveClass("stop");
+  });
+
   it("renders findings, builds-on, contracts and the record", () => {
     render(
       <DesignReviewPanel
@@ -513,6 +644,29 @@ describe("RepoPlans", () => {
     expect(
       screen.getByText(/From an empty repo, private\. Merges need 1 approval and checks none\./),
     ).toBeInTheDocument();
+  });
+});
+
+describe("RepoPlans for a new kind of component", () => {
+  it("says no template fits, which template it starts from, and why", () => {
+    render(
+      <RepoPlans
+        plans={[
+          {
+            repo: "org/shop-scorer",
+            role: "event-worker",
+            purpose: "Scores orders for fraud",
+            template: "valxel-platform/template-event-worker",
+            new: true,
+            why: "org/shop-scorer runs a Python model on the order stream; no template serves models",
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText("New kind of component")).toBeInTheDocument();
+    expect(screen.getByText(/starts from the event-worker template/)).toHaveTextContent(
+      "Why: org/shop-scorer runs a Python model",
+    );
   });
 });
 

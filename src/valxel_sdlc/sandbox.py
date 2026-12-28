@@ -42,6 +42,8 @@ from pathlib import Path
 
 import yaml
 
+from .integrations.github import CODER
+
 log = logging.getLogger(__name__)
 
 # What a session may see from the tool's environment. Model credentials per runtime are added
@@ -154,10 +156,25 @@ def protect_process() -> bool:
     return _protected
 
 
+def _proxy_env() -> dict[str, str]:
+    """The sandbox's proxy settings, which git needs to reach anything from a sandbox with no route out."""
+    return {k: v for k in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy")
+            if (v := os.environ.get(k))}
+
+
+def allowed_domains() -> list[str]:
+    """The shell sandbox's network allowlist: config/egress.yaml, and the git broker when it's on
+    (the session's own git push goes there)."""
+    from .git_broker import host, url
+
+    b = url()
+    return egress() + ([host(b)] if b and host(b) not in egress() else [])
+
+
 def claude_sandbox() -> dict:
     """Claude Code's sandbox for Bash: every command inside it, network only to the allowlist."""
     return {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
-            "network": {"allowedDomains": egress()},
+            "network": {"allowedDomains": allowed_domains()},
             # Unprivileged containers can't create the user namespaces the full sandbox needs.
             "enableWeakerNestedSandbox": os.environ.get("VALXEL_AGENT_SANDBOX_WEAKER", "") == "1"}
 
@@ -272,24 +289,19 @@ def _checkout(services, repo: str, branch: str, root: Path) -> tuple[str, dict]:
     return clone(repo, branch, repo_token(services, repo), root), {"repo": repo, "permissions": {"contents": "write"}}
 
 
-PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy")
-
-
-def git_proxy_env() -> dict:
-    """The proxy settings git must keep: a session's container reaches GitHub only through the egress
-    proxy (its network has no DNS for the internet), so a clone without them can't resolve github.com."""
-    return {k: v for k in PROXY_VARS if (v := os.environ.get(k))}
-
-
-def clone(repo: str, branch: str, token: str, root: Path) -> str:
+def clone(repo: str, branch: str, token: str, root: Path, via: str = "") -> str:
     """A checkout of `repo` on `branch` (new if it doesn't exist yet) under root/work, pushing with
-    `token` through an askpass script only root holds. Here, or in a session's sandbox."""
+    `token` through an askpass script only root holds. Here, or in a session's sandbox. With `via`
+    (the git broker, valxel_sdlc.git_broker) the remote is the broker and `token` is the session's
+    pass, not a GitHub token."""
+    from .git_broker import remote_url
+
     name = repo.split("/", 1)[1]
     dest = root / "work" / name
     askpass = _askpass(root, token)
     env = {"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(askpass), "GIT_TERMINAL_PROMPT": "0",
-           "HOME": str(root / "home"), **git_proxy_env()}
-    url = f"https://github.com/{repo}.git"
+           "HOME": str(root / "home"), **_proxy_env()}
+    url = remote_url(repo, via)
     subprocess.run(["git", "clone", "--quiet", "--depth", "50", url, str(dest)], check=True, env=env,
                    capture_output=True, timeout=300)
     have = subprocess.run(["git", "-C", str(dest), "ls-remote", "--heads", "origin", branch], env=env,
@@ -303,6 +315,6 @@ def clone(repo: str, branch: str, token: str, root: Path) -> str:
         subprocess.run(["git", "-C", str(dest), "checkout", "--quiet", "-b", branch], check=True, env=env,
                        capture_output=True, timeout=60)
     for k, v in (("credential.helper", ""), ("core.askPass", str(askpass)),
-                 ("user.name", "valxel-coder"), ("user.email", "valxel-coder@users.noreply.github.com")):
+                 ("user.name", CODER[0]), ("user.email", CODER[1])):
         subprocess.run(["git", "-C", str(dest), "config", k, v], check=True, capture_output=True, timeout=30)
     return str(dest)

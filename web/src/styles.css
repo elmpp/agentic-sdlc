@@ -368,17 +368,57 @@ a.lockup:focus-visible {
 .nav::-webkit-scrollbar {
   display: none;
 }
-.nav-group {
+.nav-section:first-child {
   margin-top: 14px;
 }
-.nav-group > span {
-  display: block;
-  padding: 0 10px 4px;
-  font-size: 11px;
+.nav-section > a {
+  justify-content: space-between;
+}
+/* The pages of the section you're in, under its link. */
+.nav-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 8px 12px;
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+}
+.nav .nav-sub a {
+  padding: 6px 10px;
+  font-weight: 400;
+  font-size: var(--fs-0);
+}
+.nav .nav-sub a.active {
+  background: none;
+  color: var(--accent-ink);
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--muted);
+}
+/* The same pages as tabs at the top of each page, so they're reachable without the rail (phones). */
+.section-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: -8px 0 20px;
+  border-bottom: 1px solid var(--line);
+}
+.section-tabs a {
+  padding: 10px 12px;
+  margin-bottom: -1px;
+  border-bottom: 3px solid transparent;
+  color: var(--ink-2);
+  text-decoration: none;
+  font-weight: 500;
+}
+.section-tabs a:hover {
+  color: var(--ink);
+}
+.section-tabs a.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+}
+.section-tabs a:focus-visible {
+  box-shadow: var(--focus);
 }
 .nav a {
   display: flex;
@@ -2945,6 +2985,13 @@ table.quality tfoot td {
   flex-direction: column;
   gap: 4px;
 }
+.path-steps .path-stage {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
 .path-steps li.done {
   background: var(--panel);
   color: var(--ink-3);
@@ -3352,6 +3399,20 @@ table.quality tfoot td {
   flex-direction: column;
   gap: 2px;
 }
+.more-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+.more-group > h2 {
+  padding: 4px 14px;
+  font-size: var(--fs-0);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
 .more-list a,
 .more-list button {
   display: flex;
@@ -3373,56 +3434,17 @@ table.quality tfoot td {
 }
 
 .today-hero {
-  position: relative;
-  border-radius: 14px;
-  overflow: hidden;
   margin-bottom: 24px;
-  background: #0b1a2e; /* the banner's navy, so the greeting has a dark ground even before the image loads */
-}
-.today-hero img {
-  display: block;
-  width: 100%;
-  height: 148px;
-  object-fit: cover;
-}
-/* A scrim that's dark on the left, where the greeting sits, and clears to the right, where the
-   VALXEL wordmark is: white text never lands unreadably on the white wordmark. */
-.today-hero::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    90deg,
-    rgba(11, 26, 46, 0.92) 0%,
-    rgba(11, 26, 46, 0.82) 30%,
-    rgba(11, 26, 46, 0.35) 52%,
-    rgba(11, 26, 46, 0) 70%
-  );
-  pointer-events: none;
-}
-.today-hero .hero-text {
-  position: absolute;
-  inset: 0;
-  z-index: 1; /* above the scrim */
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  padding: 20px 28px;
-  max-width: 62%; /* keep the greeting clear of the wordmark */
-  color: #fff;
 }
 .today-hero h1 {
   font-size: 26px;
-  text-shadow: 0 1px 3px rgba(11, 26, 46, 0.55);
 }
 .today-hero p {
-  color: rgba(255, 255, 255, 0.92);
-  text-shadow: 0 1px 3px rgba(11, 26, 46, 0.5);
+  color: var(--ink-2);
 }
-@media (max-width: 860px) {
-  .today-hero .hero-text {
-    max-width: 100%;
-  }
+.today-hero .waiting {
+  color: var(--wait-ink);
+  font-weight: 600;
 }
 .today-grid {
   display: grid;
@@ -3483,10 +3505,10 @@ table.quality tfoot td {
   font-size: var(--fs-0);
 }
 
-/* Seven-stage stepper, derived from the backend Station[] (see Stepper.tsx). */
+/* Five-stage stepper, derived from the backend Station[] (see Stepper.tsx). */
 .stepper {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 0;
   list-style: none;
   margin: 0;
@@ -3560,9 +3582,37 @@ table.quality tfoot td {
   background: var(--stop);
   border-color: var(--stop);
 }
+.stepper {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
 .stepper.mini li {
-  padding-top: 18px;
+  padding: 18px 0 0;
   font-size: 11px;
+}
+/* On a card the stepper is narrow: name only the stage the feature is in. */
+.stepper.mini li span {
+  visibility: hidden;
+}
+.stepper.mini li.current span,
+.stepper.mini li.waiting span {
+  visibility: visible;
+  white-space: nowrap;
+}
+/* A card's status line: the chip, then cost and age, wrapping instead of overflowing. */
+.card-foot .chip {
+  white-space: normal;
+  max-width: 100%;
+}
+.card-foot .chip::before {
+  flex: none;
+}
+.card-foot {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px 8px;
 }
 .stepper.mini li::before {
   top: 6px;
@@ -3582,16 +3632,16 @@ table.quality tfoot td {
   }
 }
 
-/* Board kanban: 4 columns derived from each feature's current station. */
+/* Board kanban: 5 columns derived from each feature's current station. */
 .kanban {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 14px;
   align-items: start;
 }
 @media (max-width: 1100px) {
   .kanban {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 @media (max-width: 760px) {
@@ -3618,6 +3668,8 @@ table.quality tfoot td {
 }
 .kanban-card {
   display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -3894,4 +3946,185 @@ table.quality tfoot td {
   to {
     opacity: 1;
   }
+}
+
+/* A new product's cloud accounts on the front door's draft (CloudAccounts). */
+.cloud-accounts {
+  border: 0.5px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem 0.75rem;
+  margin: 0.5rem 0;
+}
+.cloud-accounts legend {
+  font-weight: 500;
+  padding: 0 0.25rem;
+}
+.cloud-accounts .row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+}
+.cloud-accounts .guide {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+.cloud-accounts .connect-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.75rem 0 0;
+  display: grid;
+  gap: 0.5rem;
+}
+.cloud-accounts .connect-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.cloud-accounts .connect-list pre {
+  flex-basis: 100%;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+}
+
+/* Support: one line per link, the button then what it opens. */
+.support-links {
+  list-style: none;
+  margin: 0.5rem 0 1rem;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+/* Support: logs and a request's spans, read through the observer. */
+.observe {
+  border-top: 1px solid var(--line);
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  display: grid;
+  gap: 0.6rem;
+}
+.observe .field.inline {
+  display: inline-flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+.observe .log-lines {
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  max-height: 28rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+.observe .spans {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 0.875rem;
+}
+
+/* Decision panel: what needs a look comes first, the clean evidence folds away, and Stop sits
+   behind "More actions" at the end of the row. */
+.decision .attention {
+  margin-top: 16px;
+  padding: 4px 16px 12px;
+  border: 1px solid var(--wait-line, var(--line));
+  border-radius: var(--r-m, 10px);
+  background: var(--wait-bg);
+}
+.decision .attention .decision-sec {
+  border-top: 0;
+  color: var(--wait-ink);
+}
+.decision .attention h4,
+.decision .evidence-fold h4 {
+  margin: 10px 0 4px;
+  font-size: var(--fs-1, 14px);
+}
+.decision .evidence-fold {
+  margin-top: 4px;
+}
+.decision .evidence-fold > summary {
+  cursor: pointer;
+  list-style-position: outside;
+}
+.decision .evidence-fold > summary .decision-sec {
+  display: inline-block;
+  margin: 20px 0 8px;
+}
+.decision .next-step,
+.intent .next-step {
+  margin: 0 0 8px;
+}
+.more-actions {
+  margin-left: auto;
+  position: relative;
+}
+.more-actions > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 8px 10px;
+  border-radius: var(--r-s);
+  color: var(--ink-2);
+  font-size: var(--fs-0);
+}
+.more-actions > summary::-webkit-details-marker {
+  display: none;
+}
+.more-actions > summary:hover {
+  color: var(--ink);
+  background: var(--line-soft);
+}
+.more-actions[open] > .more-actions-body {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  padding: 8px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  box-shadow: 0 6px 20px rgba(11, 26, 46, 0.14);
+  z-index: 3;
+}
+
+/* G4: each component's targets, alerts and dashboard template (ADR 0013). */
+.observability {
+  margin-top: 12px;
+}
+.observability .obs-row {
+  padding: 12px 0;
+  border-top: 1px solid var(--line-soft);
+}
+.observability .obs-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.observability .obs-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px 16px;
+  align-items: end;
+}
+.observability .obs-alerts {
+  margin-top: 6px;
+  color: var(--ink-2);
+}
+
+/* Support: a product's monitoring targets and "Review now" (ADR 0013). */
+.monitoring {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+.monitoring .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
 }

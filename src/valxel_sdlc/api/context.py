@@ -10,10 +10,10 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
+from .. import authz
 from ..engine import FeatureEngine
 from ..intake import IntakeStore
 from ..web.auth import (
-    ESCALATION_GATE,
     SESSION_COOKIE,
     PRIVILEGED_TTL,
     AuthConfig,
@@ -35,10 +35,13 @@ def make_context(engine: FeatureEngine | None, auth: AuthConfig | None, oauth: G
     auth = auth or AuthConfig.from_env()
     signer = SessionSigner(auth.ring())
     oauth = oauth or GitHubOAuth(auth)
+    from ..web.assistant_grants import MemoryGrants
     from ..web.sessions import MemorySessions
 
-    # Postgres once the engine has a database (api/app.py): intake chats, and revoked sessions.
-    stores: dict[str, Any] = {"intakes": IntakeStore(), "sessions": MemorySessions()}
+    # Postgres once the engine has a database (api/app.py): intake chats, revoked sessions, and the
+    # assistants people have connected.
+    stores: dict[str, Any] = {"intakes": IntakeStore(), "sessions": MemorySessions(),
+                              "assistant_grants": MemoryGrants()}
     team_seen: dict[tuple[str, str], float] = {}  # (team, login) -> until when GitHub's "yes" holds
 
     def eng() -> FeatureEngine:
@@ -101,13 +104,18 @@ def make_context(engine: FeatureEngine | None, auth: AuthConfig | None, oauth: G
           cookie, so GitHub is asked now. A "yes" holds for TEAM_RECHECK_S; a "no" isn't kept, so
           being added back works at once. If GitHub can't say, the decision waits (fail closed).
         Deciding through their own login or a workspace group (read on every request) needs no call."""
-        if time.time() - (user.signed_in_at or 0) > PRIVILEGED_TTL:
-            raise HTTPException(401, "Deciding needs a sign-in from the last 4 hours: sign in again")
+        recent = time.time() - (user.signed_in_at or 0) <= PRIVILEGED_TTL
         via = [a.strip().lstrip("@") for a in approvers if user.matches(a)]
+        authz.shadow("feature.decide.signin", authz.Subject.of(user), authz.Resource("gate", ",".join(approvers)[:200]),
+                     {"via_team": any("/" in a and not a.lower().startswith("group:") for a in via)}, recent)
+        if not recent:
+            raise HTTPException(401, "Deciding needs a sign-in from the last 4 hours: sign in again")
         if not via or any(not a.lower().startswith("group:") and "/" not in a for a in via):
             return  # their own login
         if any(a.lower().startswith("group:") for a in via) and user.strong:
             return  # a workspace group, read on every request
+        if any(a.lower().startswith("idp:") for a in via) and user.strong:
+            return  # an identity provider's group, read at a sign-in from the last 4 hours
         gh = eng().services.github
         from ..integrations.github import StubGitHub
 
@@ -145,19 +153,31 @@ def make_context(engine: FeatureEngine | None, auth: AuthConfig | None, oauth: G
     def may_start(user: User, product_id: str) -> None:
         """Viewers see a product but don't start work on it."""
         ws = eng().services.settings.registry[product_id].workspace
-        if role_in(user, ws) == "viewer":
+        today = role_in(user, ws) != "viewer"
+        authz.shadow("product.start", authz.Subject.of(user), authz.Resource("product", product_id, ws), None, today)
+        if not today:
             raise HTTPException(403, "Viewers can't start features; ask an admin for the member role")
 
     def founder_of(user: User, workspace: str) -> None:
         """An admin of a self-serve workspace may start its products: their Product group approves
         the product gate, not the platform's council."""
+        self_serve = bool((wsx().get(workspace) or {}).get("self_serve"))
+        authz.shadow("workspace.found", authz.Subject.of(user), authz.Resource("workspace", workspace, workspace),
+                     {"self_serve": self_serve}, _admin_ok(user, workspace) and self_serve)
         admin_of(user, workspace)
-        if not (wsx().get(workspace) or {}).get("self_serve"):
+        if not self_serve:
             raise HTTPException(403, f"{workspace}'s products are started by the product council")
+
+    def _admin_ok(user: User, workspace: str) -> bool:
+        from ..workspaces import rank
+
+        return rank(role_in(user, workspace)) >= rank("admin") and bool(user.strong)
 
     def admin_of(user: User, workspace: str) -> str:
         from ..workspaces import rank
 
+        authz.shadow("workspace.admin", authz.Subject.of(user), authz.Resource("workspace", workspace, workspace),
+                     None, _admin_ok(user, workspace))
         role = role_in(user, workspace)
         if rank(role) < rank("admin"):
             raise HTTPException(403, f"Only {workspace}'s admins can do that")
@@ -166,28 +186,10 @@ def make_context(engine: FeatureEngine | None, auth: AuthConfig | None, oauth: G
                                      "(add one first from your workspace page), then try again.")
         return role
 
-    def item_approvers(fid: str, item: dict) -> list[str]:
-        """Approvers for an inbox item: the gate's own list, or for an escalation the approvers of
-        the gate that phase leads to."""
-        if item.get("phase") == "fit" and item.get("approvers"):  # the design's and the architecture's approvers
-            return list(item["approvers"])
-        if item["type"] in ("gate", "handback") and item.get("approvers") is not None:
-            return list(item["approvers"])
-        if item["type"] == "handback":  # handback packets carry no approvers: use the lane's gate list
-            lane = item.get("lane") or item.get("product_id")
-        else:
-            lane = item.get("product_id")
-        view = eng().view(fid)
-        snap = eng().services.snapshot(view["product_id"], view["governance"])
-        lanes = snap.lanes()
-        gate = item.get("gate") or ESCALATION_GATE.get(item.get("phase", ""), "g4")
-        approvers = lanes.get(lane or view["product_id"], snap.product).approvers
-        return list(approvers.get(gate) or (approvers.get("g5", []) if gate == "security" else []))
-
     def decorate(fid: str, item: dict, user: User) -> dict:
         if item["type"] == "external":  # CI or OpenChoreo, not a person
             return {**item, "approvers": [], "can_decide": False}
-        approvers = item_approvers(fid, item)
+        approvers = list(item.get("approvers") or [])
         out = {**item, "approvers": approvers, "can_decide": can_decide(user, {"approvers": approvers}),
                "needs_passkey": needs_passkey(user, approvers)}
         if out["can_decide"]:
@@ -203,12 +205,6 @@ def make_context(engine: FeatureEngine | None, auth: AuthConfig | None, oauth: G
         ok = path.startswith("/") and not path.startswith(("//", "/\\", "/api/")) and "\n" not in path and "\r" not in path
         return path[:300] if ok else "/"
 
-    def config_gate():
-        if "config_gate" not in stores:
-            from ..evals import ConfigGate
-
-            stores["config_gate"] = ConfigGate.from_env(eng().services, eng().services.github)
-        return stores["config_gate"]
 
     def independent_review():
         """Reviews every product PR with an agent that has none of its author's context (T-144)."""
@@ -230,4 +226,4 @@ def make_context(engine: FeatureEngine | None, auth: AuthConfig | None, oauth: G
                 raise HTTPException(404, f"Unknown product {product_id}")
             raise HTTPException(403, f"You aren't a member of {product_id}'s organization")
 
-    return SimpleNamespace(state=state, auth=auth, signer=signer, oauth=oauth, stores=stores, eng=eng, with_memberships=with_memberships, signed_in=signed_in, session=session, confirm_decider=confirm_decider, current_user=current_user, lanes_for=lanes_for, role_in=role_in, may_start=may_start, founder_of=founder_of, admin_of=admin_of, item_approvers=item_approvers, decorate=decorate, local_path=local_path, config_gate=config_gate, independent_review=independent_review, wsx=wsx, member_of=member_of)
+    return SimpleNamespace(state=state, auth=auth, signer=signer, oauth=oauth, stores=stores, eng=eng, with_memberships=with_memberships, signed_in=signed_in, session=session, confirm_decider=confirm_decider, current_user=current_user, lanes_for=lanes_for, role_in=role_in, may_start=may_start, founder_of=founder_of, admin_of=admin_of, decorate=decorate, local_path=local_path, independent_review=independent_review, wsx=wsx, member_of=member_of)

@@ -448,6 +448,32 @@ def test_dependabot_skips_a_pr_with_merge_conflicts(tmp_path, gov_root):
     assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
 
 
+def test_dependabot_waits_for_a_required_check_of_the_base_branch_that_has_not_reported(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    pr = dependabot_pr(svc, "Bump com.google.guava:guava from 33.2.0 to 33.2.1")
+    # main requires CodeQL; the Dependabot branch has no rules of its own, so reading its rules would
+    # find nothing and let the PR through on the one visible check.
+    svc.github.required[(API, "main")] = ["ci", "CodeQL", "valxel/gates"]
+    svc.github.required[(API, pr["branch"])] = []
+    assert eng.upkeep.dependabot("FARM") == []
+    assert svc.github.prs[f"{API}#{pr['number']}"]["state"] == "open"
+    assert not [s for s in svc.github.statuses if s["context"] == "valxel/gates"]
+
+    svc.github.set_status(repo=API, sha=pr["head_sha"], context="CodeQL", state="pending", description="")
+    assert eng.upkeep.dependabot("FARM") == []
+    svc.github.set_status(repo=API, sha=pr["head_sha"], context="CodeQL", state="success", description="")
+    # valxel/gates is required too, but it's ours to set: it doesn't hold the merge back.
+    assert eng.upkeep.dependabot("FARM") == [f"{API}#{pr['number']}"]
+
+
+def test_dependabot_reads_the_rules_of_the_pull_requests_base_branch(tmp_path, gov_root):
+    eng, svc = make(tmp_path, gov_root)
+    pr = dependabot_pr(svc, "Bump com.google.guava:guava from 33.2.0 to 33.2.1")
+    svc.github.prs[f"{API}#{pr['number']}"]["base"] = "release"
+    svc.github.required[(API, "main")] = ["CodeQL"]  # not this PR's base
+    assert eng.upkeep.dependabot("FARM") == [f"{API}#{pr['number']}"]
+
+
 # --------------------------------------------------------------------------- API
 
 
@@ -534,5 +560,40 @@ def test_the_platform_policy_registers_semgrep_sonarqube_and_gitleaks(settings):
     assert cq["required"] and cq["min_coverage"] == 80
     assert q.suites["sonarqube"]["source"] == "sonarqube" and not q.suites["sonarqube"]["required"]
     assert q.sources["sonarqube"].endswith(":SonarQube")
-    assert q.suites["secrets-history"]["match"]["checks"] == ["gitleaks*"]
+    assert q.suites["secrets-history"]["match"]["checks"] == ["gitleaks*"] and q.suites["secrets-history"]["required"]
+    assert q.suites["iac"]["required"] and q.suites["iac"]["match"]["categories"] == ["iac"]  # S-04, S-05
     assert q.upkeep["fix_within_days"]["critical"] == 7 and q.upkeep["floors"]["phi"]["fix_within_days"]["high"] == 14
+
+
+# --------------------------------------------------------------------------- gates rule
+
+
+def test_a_lane_repo_that_stops_requiring_the_gates_check_is_raised_and_then_resolved(tmp_path, gov_root, monkeypatch):
+    monkeypatch.setenv("VALXEL_GITHUB_APP_ID", "77")
+    eng, svc = make(tmp_path, gov_root)
+    seen, asked = [], []
+    monkeypatch.setattr(eng, "ingest", lambda signals, background=False: seen.extend(signals) or [])
+    # A drifted repo is also handed to the provisioning side to put the ruleset back (standards_upkeep).
+    monkeypatch.setattr(eng, "ask_standards", lambda repo, **kw: asked.append((repo, kw["trigger"])))
+    assert eng.upkeep.gates_rules() == []  # the stub says nothing about rules: nothing raised
+    assert seen == []
+
+    svc.github.required_apps[(API, "main")] = {"ci": 0, "valxel/gates": 77}
+    assert eng.upkeep.gates_rules() == []
+
+    svc.github.required_apps[(API, "main")] = {"ci": 0}  # someone took it out of the ruleset
+    assert eng.upkeep.gates_rules() == [API]
+    assert [(s["status"], s["severity"], s["category"], s["fingerprint"]) for s in seen] == [
+        ("firing", "sev2", "security", f"upkeep:gates-rule:{API}")]
+    assert "asked for the default-branch ruleset to be put back" in seen[0]["detail"]
+    assert asked == [(API, "gates rule")]
+
+    svc.github.required_apps[(API, "main")] = {"ci": 0, "valxel/gates": 0}  # back, but anyone may set it
+    assert eng.upkeep.gates_rules() == [API]
+    assert "isn't pinned" in seen[-1]["title"]
+
+    svc.github.required_apps[(API, "main")] = {"ci": 0, "valxel/gates": 77}
+    assert eng.upkeep.gates_rules() == []
+    assert seen[-1]["status"] == "resolved"
+    eng.upkeep.gates_rules()
+    assert len(seen) == 3  # resolved once, not every day

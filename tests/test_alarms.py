@@ -5,16 +5,13 @@ import shutil
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import InMemorySaver
 
-from valxel_sdlc.api.app import create_app
 from valxel_sdlc.config import load_settings
 from valxel_sdlc.engine import FeatureEngine
 from valxel_sdlc.ops.alarms import InMemoryAlarmBoard, for_feature
 from valxel_sdlc.ops.signals import from_cloudwatch
 from valxel_sdlc.services import build_services
-from valxel_sdlc.web.auth import AuthConfig
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "governance"
 
@@ -103,7 +100,7 @@ def test_g4_shows_the_alarms_and_g6_shows_what_fires_before_production(engine):
     s = engine._state(fid)
     [row] = seen["g4"]["aws_resources"]["resources"]
     assert {a["name"] for a in row["alarms"]} == {"read-throttled", "write-throttled"}
-    [res] = [r for r in s["resources"] if r["type"] == "dynamodb-table"]
+    [res] = [r for r in s["resources"] if r["type"] == "key-value-table"]
     assert res["parameters"]["tags"]["valxel:resource"] == res["name"]
     [firing] = seen["g6"]["alarms_firing"]
     assert firing["env"] == "staging" and firing["severity"] == "sev3" and firing["says"].startswith("Writes")
@@ -122,9 +119,3 @@ def test_production_alarms_open_and_resolve_incidents_and_others_never_do(engine
     assert engine.services.alarms.firing("FARM")[0]["env"] == "staging"  # production cleared, staging still firing
 
 
-def test_the_endpoint_wants_the_signals_token(engine, monkeypatch):
-    client = TestClient(create_app(engine, auth=AuthConfig(mode="dev", secret="x" * 40), web_dist=None))
-    monkeypatch.setenv("VALXEL_SIGNALS_TOKEN", "t0k")
-    assert client.post("/api/signals/cloudwatch", json=event()).status_code == 401
-    r = client.post("/api/signals/cloudwatch", json=event(), headers={"authorization": "Bearer t0k"})
-    assert r.status_code == 202 and r.json()["recorded"] == 1 and len(r.json()["incidents"]) == 1

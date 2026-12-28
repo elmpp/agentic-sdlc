@@ -61,6 +61,10 @@ class Vendor:
     pkce: bool = False
     json_body: bool = False  # the token endpoint takes JSON rather than a form
     revoke_hint: str = ""
+    # RFC 7009 token revocation, where the vendor publishes it and it's confirmed against their
+    # docs; VALXEL_<TOOL>_OAUTH_REVOKE_URL sets or overrides it. None is set yet: disconnecting
+    # then says to revoke the app at the vendor by hand (fix 7, ADR 0008).
+    revoke: str = ""
 
 
 VENDORS: dict[str, Vendor] = {v.tool: v for v in (
@@ -150,55 +154,28 @@ class FileVault:
         self._file(path).unlink(missing_ok=True)
 
 
-class AwsVault:
-    """AWS Secrets Manager. Credentials come from the process's role; a deleted connection's secret
-    goes after a 7-day recovery window."""
-
-    def __init__(self, client=None, region: str = "") -> None:
-        if client is None:
-            import boto3  # the 'aws' extra
-
-            client = boto3.client("secretsmanager", **({"region_name": region} if region else {}))
-        self.client = client
-
-    @staticmethod
-    def _code(exc: Exception) -> str:
-        return (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
-
-    def get(self, path: str) -> dict | None:
-        try:
-            got = self.client.get_secret_value(SecretId=path)
-        except Exception as exc:
-            if self._code(exc) in ("ResourceNotFoundException", "InvalidRequestException"):
-                return None
-            raise
-        return json.loads(got.get("SecretString") or "null")
-
-    def put(self, path: str, value: dict) -> None:
-        body = json.dumps(value)
-        try:
-            self.client.put_secret_value(SecretId=path, SecretString=body)
-        except Exception as exc:
-            if self._code(exc) != "ResourceNotFoundException":
-                raise
-            self.client.create_secret(Name=path, SecretString=body,
-                                      Tags=[{"Key": "valxel:kind", "Value": "connection-token"}])
-
-    def delete(self, path: str) -> None:
-        try:
-            self.client.delete_secret(SecretId=path, RecoveryWindowInDays=7)
-        except Exception as exc:
-            if self._code(exc) != "ResourceNotFoundException":
-                raise
-
-
 def vault_for(env=None):
     from .secret_ring import store_kind
 
     env = env if env is not None else os.environ
     kind = store_kind(env)
     if kind == "aws":
+        from .cloud.aws.secrets import AwsVault
+
         return AwsVault(region=env.get("AWS_REGION", ""))
+    if kind == "gcp":
+        from .cloud.gcp import project
+        from .cloud.gcp.secrets import GcpVault
+
+        # Comma-separated regions for new secrets, e.g. us-central1, where the organization limits
+        # resource locations; unset replicates automatically.
+        locations = [x.strip() for x in env.get("VALXEL_GCP_SECRET_LOCATIONS", "").split(",") if x.strip()]
+        return GcpVault(project=project(env), locations=locations)
+    if kind == "azure":
+        from .cloud.azure import key_vault
+        from .cloud.azure.secrets import AzureVault
+
+        return AzureVault(vault_url=key_vault(env))
     if kind == "files":
         return FileVault(env.get("VALXEL_SECRETS_DIR", "") or "/run/secrets/valxel")
     log.warning("Tool connection tokens are kept in memory (VALXEL_SECRET_STORE is env): they go when Valxel restarts")
@@ -214,8 +191,9 @@ class OAuthTools:
     """The four vendors' consent, tokens and who-am-I reads."""
 
     def __init__(self, clients: dict[str, Client], *, redirect_uri: str, vault=None, opener=None,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time, env=None) -> None:
         self.clients, self.redirect_uri = clients, redirect_uri
+        self.env = env if env is not None else os.environ
         self.vault = vault if vault is not None else MemoryVault()
         self.opener = opener or build_opener()
         self.clock = clock
@@ -364,6 +342,32 @@ class OAuthTools:
     def forget(self, workspace: str, tool: str, account: str) -> None:
         self.vault.delete(vault_path(workspace, tool, account))
 
+    def revoke_url(self, tool: str) -> str:
+        url = self.env.get(f"VALXEL_{tool.upper()}_OAUTH_REVOKE_URL", "").strip() or VENDORS[tool].revoke
+        return url if url.startswith("https://") else ""
+
+    def revoke_at_vendor(self, workspace: str, tool: str, account: str) -> str:
+        """Revoke Valxel's grant at the vendor before the tokens are deleted (fix 7): the refresh
+        token, or the access token where there is none (RFC 7009). "revoked", "by_hand" (the vendor
+        offers no revocation Valxel can call) or "failed" (logged; the vault entry goes anyway)."""
+        url, held = self.revoke_url(tool), self.vault.get(vault_path(workspace, tool, account)) or {}
+        token = held.get("refresh_token") or held.get("access_token") or ""
+        if not (url and token and tool in self.clients):
+            return "by_hand"
+        c = self.clients[tool]
+        body = {"token": token, "token_type_hint": "refresh_token" if held.get("refresh_token") else "access_token",
+                "client_id": c.client_id, "client_secret": c.client_secret}
+        req = Request(url, data=urlencode(body).encode(), method="POST",  # noqa: S310 - https only (revoke_url)
+                      headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
+                               "User-Agent": "valxel-sdlc"})
+        try:
+            with self.opener.open(req, timeout=15) as resp:
+                return "revoked" if getattr(resp, "status", 200) < 300 else "failed"
+        except Exception as exc:  # noqa: BLE001 - never the token in the log: the vendor's status only
+            log.warning("revoking the %s grant for %s failed: %s", tool, workspace,
+                        getattr(exc, "code", type(exc).__name__))
+            return "failed"
+
     # ---------------------------------------------------------------- who and what
     def _get(self, url: str, token: str, headers: dict | None = None):
         return self._json(Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json",
@@ -406,3 +410,12 @@ class OAuthTools:
             return ""
 
         return check
+
+
+def __getattr__(name: str):
+    """Names that moved to valxel_sdlc.cloud.aws.secrets (ADR 0010), still importable from here."""
+    if name in ("AwsVault",):
+        from .cloud.aws import secrets
+
+        return getattr(secrets, name)
+    raise AttributeError(name)

@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, configure, render, screen } from "@testing-library/react";
+import { cleanup, configure, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import type { IncidentAction, PendingItem, ReleaseReadiness } from "../api";
+import type { IncidentAction, ObservabilityRec, PendingItem, ReleaseReadiness } from "../api";
 import { apiMock, resetApiMock } from "../test/apiMock";
 import { DecisionPanel } from "./Decision";
 
@@ -52,14 +52,51 @@ beforeEach(() => {
 });
 
 describe("DecisionPanel headings and approve flow", () => {
-  it("renders all four panel headings for a simple gate", async () => {
+  it("renders only the sections a simple gate has something for", async () => {
     renderPanel(gateItem());
     expect(await screen.findByRole("heading", { name: "Is this worth building?" })).toBeInTheDocument();
     expect(screen.getByText("What you’re approving")).toBeInTheDocument();
-    expect(screen.getByText("Worth knowing")).toBeInTheDocument();
-    // Renders even when the gate has no check sections beneath it.
-    expect(screen.getByText("Checks that passed")).toBeInTheDocument();
     expect(screen.getByText("What happens next")).toBeInTheDocument();
+    // Nothing to know, nothing to look at, no evidence: no empty headings.
+    expect(screen.queryByText("Worth knowing")).not.toBeInTheDocument();
+    expect(screen.queryByText("Worth a look before you decide")).not.toBeInTheDocument();
+    expect(screen.queryByText("Checks that passed")).not.toBeInTheDocument();
+  });
+
+  it("puts Stop behind More actions, away from Approve", async () => {
+    renderPanel(gateItem());
+    const stop = await screen.findByRole("button", { name: "Stop feature" });
+    const more = stop.closest("details.more-actions");
+    expect(more).not.toBeNull();
+    expect(more).not.toHaveAttribute("open");
+    expect(within(more as HTMLElement).getByText("More actions")).toBeInTheDocument();
+    expect(more).not.toContainElement(screen.getByRole("button", { name: "Approve the idea" }));
+  });
+
+  it("folds clean evidence into one line and opens it when a suite fails", async () => {
+    const suite = (state: string) => ({ suite: "unit", kind: "test" as const, repo: "acme/api", state });
+    const { unmount } = render(
+      <MemoryRouter>
+        <DecisionPanel
+          item={gateItem({
+            gate: "g6",
+            quality: { suites: [suite("passed"), suite("passed")], waivers: [] },
+          })}
+          featureId="CLN-1"
+          onDone={vi.fn()}
+        />
+      </MemoryRouter>,
+    );
+    const fold = (await screen.findByText("Checks that passed")).closest("details");
+    expect(fold).not.toHaveAttribute("open");
+    expect(screen.getByText("2 test and security suites passed")).toBeInTheDocument();
+    unmount();
+    renderPanel(
+      gateItem({ gate: "g6", quality: { suites: [suite("passed"), suite("failed")], waivers: [] } }),
+    );
+    const open = (await screen.findByText("Checks to look at")).closest("details");
+    expect(open).toHaveAttribute("open");
+    expect(screen.getByText("1 of 2 test and security suites need a look")).toBeInTheDocument();
   });
 
   it("shows the gate's approvers and the cost facts", async () => {
@@ -355,6 +392,90 @@ describe("G6 traceability", () => {
     override_approvers: ["trace-team"],
   };
 
+  it("shows at G4 who uses what the design changes, and what isn't known", async () => {
+    apiMock.designImpact.mockResolvedValue({
+      repos: ["acme/api"],
+      affected: [
+        { kind: "repo", id: "farm/api", title: "", because: [], how: "direct", uses: "acme/api" },
+        { kind: "repo", id: "farm/web", title: "", because: [], how: "direct", uses: "acme/pay" },
+        { kind: "repo", id: "farm/web", title: "", because: [], how: "indirect", uses: "acme/api" },
+      ],
+      domains: [{ kind: "domain", id: "farm", title: "Farm", because: [] }],
+      new: ["acme/new"],
+      unknown: ["FARM: no API contract: farm/api"],
+    });
+    renderPanel(gateItem({ gate: "g4" }));
+    expect(await screen.findByText("2 repos the design doesn't name use what it changes.")).toBeVisible();
+    expect(screen.getByText("(uses acme/api)")).toBeVisible();
+    expect(screen.getByText("(uses acme/pay)")).toBeVisible();
+    expect(screen.getByText("(reached through others from acme/api)")).toBeVisible();
+    expect(screen.getByText(/domains depend on it: Farm/)).toBeVisible();
+    expect(screen.getByText(/new or not visible to you: acme\/new/)).toBeVisible();
+    expect(screen.getByText("1 thing not known")).toBeVisible();
+    expect(apiMock.designImpact).toHaveBeenCalledWith("CLN-1");
+  });
+
+  it("never reads an empty or failed impact lookup as safe, and asks only at G4", async () => {
+    apiMock.designImpact.mockResolvedValue({ repos: [], affected: [], domains: [], new: [], unknown: [] });
+    renderPanel(gateItem({ gate: "g4" }));
+    expect(await screen.findByText(/That doesn't mean nothing does/)).toBeVisible();
+    cleanup();
+    apiMock.designImpact.mockRejectedValue(new Error("timeout"));
+    renderPanel(gateItem({ gate: "g4" }));
+    expect(await screen.findByText(/Couldn't look up who uses these repos: timeout/)).toBeVisible();
+    cleanup();
+    apiMock.designImpact.mockClear();
+    renderPanel(gateItem({ gate: "g3" }));
+    expect(apiMock.designImpact).not.toHaveBeenCalled();
+  });
+
+  it("blocks approval until an unread binding source is accepted", async () => {
+    const user = userEvent.setup();
+    const knowledge = {
+      shown: 3,
+      titles_only: [],
+      left_out: [],
+      unread: ["contracts", "incidents"],
+      must_accept: ["contracts"],
+    };
+    renderPanel(gateItem({ gate: "g4", knowledge }));
+    const approve = await screen.findByRole("button", { name: /^Approve/ });
+    expect(approve).toBeDisabled();
+    await user.click(screen.getByLabelText(/I accept that the agents worked without contracts, which/));
+    await user.click(approve);
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-1",
+      "int-1",
+      expect.objectContaining({ decision: "approve", accept_unread: true }),
+    );
+  });
+
+  it("blocks approval until unread business rules are accepted, with no knowledge panel", async () => {
+    const user = userEvent.setup();
+    const source = "architecture record rules/BR-CLN-1.yaml";
+    const rules = {
+      new: [],
+      relies_on: [],
+      terms: [],
+      none: "a label",
+      closest: [],
+      more: 0,
+      problems: [],
+      unread: ["rules/BR-CLN-1.yaml: not valid YAML"],
+      must_accept: [source],
+    };
+    renderPanel(gateItem({ gate: "g2", rules }));
+    const approve = await screen.findByRole("button", { name: /^Approve/ });
+    expect(approve).toBeDisabled();
+    await user.click(screen.getByLabelText(new RegExp(`worked without ${source}`)));
+    await user.click(approve);
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-1",
+      "int-1",
+      expect.objectContaining({ decision: "approve", accept_unread: true }),
+    );
+  });
+
   it("blocks approval until an override reason is given", async () => {
     const user = userEvent.setup();
     renderPanel(gateItem({ gate: "g6", traceability }));
@@ -391,7 +512,13 @@ describe("G6 traceability", () => {
       }),
     );
     expect(await screen.findByText(/Gaps \(a hotfix isn't held for them\):/)).toBeInTheDocument();
-    expect(screen.getByText(/The work tracker differs from the matrix \(a warning\):/)).toBeInTheDocument();
+    // Drift is a warning, under "Worth a look", not among the checks that passed.
+    const look = screen.getByRole("region", { name: "Worth a look before you decide" });
+    expect(
+      within(look).getByText(
+        /The work tracker differs from the matrix in \d+ places?\. It doesn't hold the release\./,
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByText(/The work tracker couldn't be checked: tracker unreachable/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Release to everyone" })).toBeEnabled();
   });
@@ -402,9 +529,24 @@ describe("G6 traceability", () => {
     );
     expect(
       await screen.findByText(
-        /The work tracker differs from the matrix \(this product holds releases for it\):/,
+        /The work tracker differs from the matrix in \d+ places? \(this product holds releases for it\):/,
       ),
     ).toBeInTheDocument();
+  });
+
+  it("lists the first three tracker differences and folds the rest", async () => {
+    const drift = ["D1", "D2", "D3", "D4", "D5"].map((d) => `${d} is missing from the tracker`);
+    renderPanel(
+      gateItem({
+        gate: "g6",
+        traceability: { ...traceability, complete: true, gaps: [], deferred: [], blocks: false, drift },
+      }),
+    );
+    expect(await screen.findByText(/differs from the matrix in 5 places/)).toBeInTheDocument();
+    expect(screen.getByText("D3 is missing from the tracker").closest("details")).toBeNull();
+    const rest = screen.getByText("D4 is missing from the tracker").closest("details");
+    expect(rest).not.toBeNull();
+    expect(within(rest as HTMLElement).getByText("2 more")).toBeInTheDocument();
   });
 
   it("reports a complete matrix", async () => {
@@ -2636,5 +2778,238 @@ describe("reading time", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("G4 observability plan", () => {
+  const http = { title: "HTTP service", version: 1, latency_ms: 500, sli: "http", panels: ["requests"] };
+  const rec = (over: Partial<ObservabilityRec> = {}): ObservabilityRec => ({
+    repo: "acme-farm/farm-field-api",
+    role: "provider",
+    choice: "reuse",
+    template: "http-service",
+    version: 1,
+    title: "HTTP service",
+    options: ["http-service"],
+    templates: { "http-service": http },
+    tier: 2,
+    availability_pct: 99.9,
+    latency_ms: 500,
+    alerts: [
+      { name: "fast-burn", severity: "critical", windows: ["1h", "5m"], says: "", error_share_over: 0.0144 },
+      { name: "at-capacity", severity: "warning", windows: ["15m"], says: "", replicas_at: 6 },
+    ],
+    why: "HTTP service fits provider components.",
+    ...over,
+  });
+
+  it("shows each component's proposal and the alerts its target means", async () => {
+    renderPanel(
+      gateItem({
+        gate: "g4",
+        observability: [
+          rec(),
+          rec({
+            repo: "acme-farm/farm-sandbox",
+            role: "code-sandbox",
+            choice: "new",
+            template: "code-sandbox-draft",
+            options: [],
+            templates: { "code-sandbox-draft": { ...http, title: "code-sandbox (draft)" } },
+            alerts: [],
+            why: "No template in the catalog fits code-sandbox components.",
+          }),
+        ],
+      }),
+    );
+    const plan = await screen.findByRole("region", { name: "Monitoring: targets, alerts and dashboards" });
+    expect(within(plan).getByText("Reuse")).toBeInTheDocument();
+    expect(within(plan).getByText("New dashboard template")).toBeInTheDocument();
+    expect(
+      within(plan).getByText(/Fast burn: errors over 1.44% of requests for 1h and 5m/),
+    ).toBeInTheDocument();
+    expect(within(plan).getByText(/At capacity: 6 replicas/)).toBeInTheDocument();
+  });
+
+  it("sends only what the architect changed, and the alerts follow the edit", async () => {
+    const user = userEvent.setup();
+    renderPanel(gateItem({ gate: "g4", observability: [rec()] }));
+    const target = await screen.findByLabelText("Availability target (%)");
+    await user.clear(target);
+    await user.type(target, "99.95");
+    expect(screen.getByText("Changed")).toBeInTheDocument();
+    expect(screen.getByText(/Fast burn: errors over 0.72% of requests/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /^Approve/ }));
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-1",
+      "int-1",
+      expect.objectContaining({
+        decision: "approve",
+        observability: [{ repo: "acme-farm/farm-field-api", availability_pct: 99.95 }],
+      }),
+    );
+  });
+
+  it("sends no observability field when the proposal is approved as it is", async () => {
+    const user = userEvent.setup();
+    renderPanel(gateItem({ gate: "g4", observability: [rec()] }));
+    await user.click(await screen.findByRole("button", { name: /^Approve/ }));
+    expect(apiMock.decide.mock.calls[0][2]).not.toHaveProperty("observability");
+  });
+});
+
+describe("G6 monitoring evidence", () => {
+  it("puts components staging saw no traffic for under Worth a look", async () => {
+    renderPanel(
+      gateItem({
+        gate: "g6",
+        observability_evidence: {
+          pr: "https://github.com/acme-farm/farm-governance/pull/9",
+          missing_data: ["acme-farm/farm-field-api"],
+          components: [
+            {
+              repo: "acme-farm/farm-field-api",
+              template: "http-service",
+              version: 1,
+              availability_pct: 99.9,
+              latency_ms: 500,
+              draft: false,
+              staging: "none",
+            },
+          ],
+        },
+      }),
+    );
+    const look = await screen.findByRole("region", { name: "Worth a look before you decide" });
+    expect(within(look).getByText(/saw no requests in staging for farm-field-api/)).toBeInTheDocument();
+    // The heading above, and the component's chip in the evidence.
+    expect(screen.getAllByText("No traffic in staging").some((el) => el.classList.contains("chip"))).toBe(
+      true,
+    );
+    expect(screen.getByRole("link", { name: "the governance pull request" })).toHaveAttribute(
+      "href",
+      "https://github.com/acme-farm/farm-governance/pull/9",
+    );
+  });
+});
+
+describe("postmortem alert verdicts", () => {
+  const postmortem = () =>
+    gateItem({
+      gate: "postmortem",
+      feature_id: "CLN-INC-1",
+      title: "Intake failing",
+      alert_review: {
+        fired: [{ component: "cln-intake-api", alert: "fast-burn" }],
+        unalerted: ["cln-intake-worker"],
+      },
+    });
+
+  it("asks whether each alert was useful or noise, and what none caught", async () => {
+    const user = userEvent.setup();
+    renderPanel(postmortem());
+    const review = await screen.findByRole("region", { name: "The alerts" });
+    await user.click(within(review).getByLabelText("Noise: nothing needed doing"));
+    await user.click(
+      within(review).getByRole("checkbox", { name: /cln-intake-worker should have caught this/ }),
+    );
+    await user.click(screen.getByRole("button", { name: /^(Approve|Close)/ }));
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-INC-1",
+      "int-1",
+      expect.objectContaining({
+        alert_verdicts: [
+          { component: "cln-intake-api", alert: "fast-burn", verdict: "noise" },
+          { component: "cln-intake-worker", alert: "", verdict: "missed" },
+        ],
+      }),
+    );
+  });
+
+  it("asks what broke, starting from the tool's guess, and sends a change only", async () => {
+    const user = userEvent.setup();
+    renderPanel({
+      ...postmortem(),
+      product_cause: { guess: "deploy", choices: ["deploy", "dependency", "unknown"] },
+    });
+    const what = await screen.findByLabelText(/What broke/);
+    expect(what).toHaveValue("deploy");
+    expect(screen.getByRole("option", { name: "a deploy (the tool's guess)" })).toBeInTheDocument();
+    await user.selectOptions(what, "dependency");
+    await user.click(screen.getByRole("button", { name: /^(Approve|Close)/ }));
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-INC-1",
+      "int-1",
+      expect.objectContaining({ product_cause: "dependency" }),
+    );
+  });
+
+  it("sends no verdicts when none were given", async () => {
+    const user = userEvent.setup();
+    renderPanel(postmortem());
+    await screen.findByRole("region", { name: "The alerts" });
+    await user.click(screen.getByRole("button", { name: /^(Approve|Close)/ }));
+    expect(apiMock.decide.mock.calls[0][2]).not.toHaveProperty("alert_verdicts");
+    expect(apiMock.decide.mock.calls[0][2]).not.toHaveProperty("product_cause");
+  });
+});
+
+describe("AWS permissions at G4", () => {
+  it("lists the actions each of the design's own services needs, the data-reading ones marked", async () => {
+    renderPanel(
+      gateItem({
+        gate: "g4",
+        aws_access: [
+          {
+            service: "product-search",
+            type: "opensearch",
+            actions: ["es:CreateDomain", "es:ESHttpGet"],
+            careful: ["es:ESHttpGet"],
+          },
+        ],
+      }),
+    );
+    const list = await screen.findByRole("list", { name: "AWS permissions it needs" });
+    expect(list).toHaveTextContent("product-search (opensearch): es:CreateDomain, es:ESHttpGet");
+    expect(screen.getByRole("note")).toHaveTextContent("Reads data or uses keys: es:ESHttpGet");
+    expect(
+      screen.getByText(/a G4 approver for non-production, a G6 approver for production/),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Program removal review", () => {
+  it("offers retry instead of approval during a release hold", async () => {
+    const user = userEvent.setup();
+    renderPanel(gateItem({ gate: "program_release", allowed: ["retry", "abort"] }));
+    await user.click(await screen.findByRole("button", { name: "Retry checks" }));
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-1",
+      "int-1",
+      expect.objectContaining({ decision: "retry" }),
+    );
+  });
+
+  it("requires a reason when architects dismiss a named gap", async () => {
+    const user = userEvent.setup();
+    renderPanel(
+      gateItem({
+        gate: "g1p",
+        allowed: ["approve", "abort"],
+        preview: "GET /prices",
+        impact_questions: ["Unresolved call to purchase-orders"],
+      }),
+    );
+    expect(await screen.findByText("GET /prices")).toBeInTheDocument();
+    const approve = screen.getByRole("button", { name: "Approve at G1-P" });
+    expect(approve).toBeDisabled();
+    await user.type(screen.getByLabelText(/Why do these gaps/), "Different service");
+    await user.click(approve);
+    expect(apiMock.decide).toHaveBeenCalledWith(
+      "CLN-1",
+      "int-1",
+      expect.objectContaining({ decision: "approve", feedback: "Different service" }),
+    );
   });
 });

@@ -23,7 +23,7 @@ from ...web.auth import (
     new_state,
     session_payload,
 )
-from ..models import DevLoginIn
+from ..models import AssistantIn, DevLoginIn
 
 
 def build(ctx: SimpleNamespace) -> APIRouter:
@@ -38,12 +38,14 @@ def build(ctx: SimpleNamespace) -> APIRouter:
 
     # --- auth ---
     cognito = auth.cognito()
+    oidc = auth.oidc()  # the team's own identity provider (T-148)
 
     @api.get("/auth/config")
     def auth_config() -> dict:
         """How to sign in: the buttons the sign-in page shows."""
         providers = ([{"id": "github", "label": "Sign in with GitHub"}] if auth.github_enabled and auth.mode != "dev" else [])
         providers += cognito.options() if cognito and auth.mode != "dev" else []
+        providers += oidc.options() if oidc and auth.mode != "dev" else []
         out: dict = {"mode": auth.mode, "providers": providers}
         if auth.mode == "dev":  # offer the approver identities from governance as quick picks
             teams: set[str] = set()
@@ -69,7 +71,7 @@ def build(ctx: SimpleNamespace) -> APIRouter:
     @api.get("/auth/login")
     def login(next: str = "/", provider: str = "github", step_up: bool = False,  # noqa: A002 - query names
               hint: str = "") -> RedirectResponse:
-        if provider in ("google", "email", "passkey"):
+        if provider in ("google", "email", "passkey", "oidc"):
             return oidc_login(provider, local_path(next), step_up or provider == "passkey", hint)
         if auth.mode == "dev" or not auth.github_enabled:
             raise HTTPException(404, "GitHub sign-in is not enabled")
@@ -102,18 +104,32 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         _set_session(resp, user)
         return resp
 
+    def _provider_for(option: str):
+        """Which provider an option goes to: Cognito's Google, email and passkey; the team's own
+        provider's sign-in, and its step-up when Cognito isn't there to offer a passkey."""
+        if auth.mode == "dev":
+            return None, ""
+        if option == "oidc" or (option == "passkey" and cognito is None):
+            return oidc, "oidc"
+        return cognito, "cognito"
+
     def oidc_login(option: str, next_path: str, step_up: bool, hint: str) -> RedirectResponse:
-        if cognito is None or auth.mode == "dev":
-            raise HTTPException(404, "Google and email sign-in aren't enabled")
-        from ...web.identity import pkce
+        provider, idp = _provider_for(option)
+        if provider is None:
+            raise HTTPException(404, "That sign-in isn't enabled")
+        from ...web.identity import SignInError, pkce
 
         st, nonce = new_state(), new_state()
         verifier, _ = pkce()
-        resp = RedirectResponse(cognito.authorize_url(option="email" if option == "passkey" else option, state=st,
-                                                      nonce=nonce, verifier=verifier, step_up=step_up,
-                                                      hint=hint[:254]), status_code=302)
+        try:
+            url = provider.authorize_url(option="email" if option == "passkey" and idp == "cognito" else option,
+                                         state=st, nonce=nonce, verifier=verifier, step_up=step_up, hint=hint[:254])
+        except (SignInError, OSError) as exc:  # the provider's discovery document can't be read
+            _signin("signin", "failure", idp, reason=str(exc)[:100])
+            raise HTTPException(502, "The identity provider can't be reached; try again shortly") from exc
+        resp = RedirectResponse(url, status_code=302)
         # Signed, so the callback trusts its own values; short-lived, and only sent to /api/auth.
-        resp.set_cookie(OIDC_COOKIE, signer.dumps({"state": st, "nonce": nonce, "verifier": verifier,
+        resp.set_cookie(OIDC_COOKIE, signer.dumps({"state": st, "nonce": nonce, "verifier": verifier, "idp": idp,
                                                    "next": next_path, "exp": int(time.time()) + 600}),
                         max_age=600, httponly=True, samesite="lax", secure=auth.secure_cookies, path="/api/auth")
         return resp
@@ -123,24 +139,30 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         from ...web.identity import SignInError
 
         saved = signer.loads(request.cookies.get(OIDC_COOKIE))
+        idp = "oidc" if (saved or {}).get("idp") == "oidc" else "cognito"
+        provider = oidc if idp == "oidc" else cognito
         if error or not code:
-            _signin("signin", "failure", "cognito", reason=(error or "no code")[:100])
+            _signin("signin", "failure", idp, reason=(error or "no code")[:100])
             return RedirectResponse("/?signin=failed", status_code=302)
-        if cognito is None:
-            raise HTTPException(404, "Google and email sign-in aren't enabled")
+        if provider is None:
+            raise HTTPException(404, "That sign-in isn't enabled")
         if not saved or not state or not secrets.compare_digest(state, str(saved.get("state", ""))):
-            _signin("signin", "denied", "cognito", reason="state mismatch")
+            _signin("signin", "denied", idp, reason="state mismatch")
             raise HTTPException(400, "Sign-in expired or was started elsewhere; try again")
         try:
-            who = cognito.identity(code, verifier=saved["verifier"], nonce=saved["nonce"])
+            who = provider.identity(code, verifier=saved["verifier"], nonce=saved["nonce"])
         except SignInError as exc:
-            _signin("signin", "denied", "cognito", reason="identity refused")
+            _signin("signin", "denied", idp, reason="identity refused")
             raise HTTPException(401, str(exc)) from exc
-        _signin("signin", "success", "cognito", who.email)
+        except OSError as exc:  # the provider's token endpoint can't be reached
+            _signin("signin", "failure", idp, reason=str(exc)[:100])
+            raise HTTPException(502, "The identity provider can't be reached; try again shortly") from exc
+        _signin("signin", "success", idp, who.email)
         # The person is their verified email: invitations, groups and approvals find them by it,
-        # whichever way they signed in (GitHub's verified email links the same way).
+        # whichever way they signed in (GitHub's verified email links the same way). An identity
+        # provider's groups come as idp:<group>, approvers a gate can name.
         user = User(login=who.email, name=who.name or who.email.split("@", 1)[0], avatar_url=who.picture,
-                    email=who.email, idp="cognito", strong=who.strong)
+                    email=who.email, idp=idp, strong=who.strong, teams=[f"idp:{g}" for g in who.groups])
         resp = RedirectResponse(local_path(saved.get("next") or "/"), status_code=302)
         resp.delete_cookie(OIDC_COOKIE, path="/api/auth")
         _set_session(resp, user)
@@ -187,6 +209,48 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         resp.delete_cookie(SESSION_COOKIE, path="/")
         return resp
 
+    def _logins(user: User) -> list[str]:
+        """The names a person's assistants know them by: their email (MCP and A2A sign in by it), and
+        their login."""
+        return sorted({x.lower() for x in (user.email, user.login) if x})
+
+    def _assistant_call(user: User) -> None:
+        if user.idp == "mcp":  # an assistant can't manage assistants, its own grant included
+            raise HTTPException(403, "Manage assistants in the web app, not through an assistant")
+
+    @api.get("/me/assistants")
+    def my_assistants(user: User = Depends(current_user)) -> list[dict]:
+        """The assistants you've connected (MCP and A2A clients): scopes, first and last use, revoked or not."""
+        _assistant_call(user)
+        grants = ctx.stores["assistant_grants"]
+        return [g for login in _logins(user) for g in grants.list(login)]
+
+    @api.post("/me/assistants/revoke")
+    def revoke_my_assistant(body: AssistantIn, user: User = Depends(current_user)) -> dict:
+        """Cut off one assistant within 30 seconds, its unexpired tokens included; your other
+        assistants and your sessions keep working (fix 5)."""
+        _assistant_call(user)
+        done = [login for login in _logins(user)
+                if ctx.stores["assistant_grants"].revoke(login, body.client, by=user.login,
+                                                         reason=body.reason or "revoked by its person")]
+        if not done:
+            raise HTTPException(404, f"No assistant {body.client} has acted for you")
+        eng().services.audit.record("assistant.revoke", actor=user.login, resource=("assistant", [body.client]),
+                                    client=body.client, details={"person": done, "reason": body.reason})
+        return {"revoked": body.client}
+
+    @api.post("/me/assistants/allow")
+    def allow_my_assistant(body: AssistantIn, user: User = Depends(current_user)) -> dict:
+        """Allow a revoked assistant again: deliberately, never on its next sign-in."""
+        _assistant_call(user)
+        done = [login for login in _logins(user)
+                if ctx.stores["assistant_grants"].allow(login, body.client, by=user.login)]
+        if not done:
+            raise HTTPException(404, f"{body.client} isn't revoked for you")
+        eng().services.audit.record("assistant.allow", actor=user.login, resource=("assistant", [body.client]),
+                                    client=body.client, details={"person": done})
+        return {"allowed": body.client}
+
     @api.get("/me")
     def me(user: User = Depends(current_user)) -> dict:
         lanes = lanes_for(user)
@@ -208,7 +272,9 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         from ... import strict
 
         return {"ok": True, "mode": eng().services.settings.mode, "auth": auth.mode,
-                "delivery": os.environ.get("VALXEL_DELIVERY", "stub"), "strict": strict.enabled()}
+                "delivery": os.environ.get("VALXEL_DELIVERY", "stub"), "strict": strict.enabled(),
+                # The image this replica runs, when the deployment says (the post-deploy check).
+                "image": os.environ.get("VALXEL_IMAGE", "")}
 
     @api.get("/healthz/watcher")
     def watcher_health() -> dict:

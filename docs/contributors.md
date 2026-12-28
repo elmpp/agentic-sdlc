@@ -13,6 +13,7 @@ Back to the [README](../README.md).
 - [The pilot: measuring the 85/15 goal](#the-pilot-measuring-the-8515-goal)
 - [How the design maps to code](#how-the-design-maps-to-code)
 - [Decisions](#decisions)
+- [Changing the schema](#changing-the-schema)
 - [Layout](#layout)
 
 ## Prompt practices borrowed from AWS's AI-DLC
@@ -40,7 +41,7 @@ practices are ours too.
   without asking the architect, is every assumption listed. The reviewer is given the coder's test
   run to quote, and a claim about tests with no run behind it is a finding. A task the review
   blocks goes back to its coder with what blocked it.
-- **Every role has a persona** (`agents/personas/<role>.md`): what it owns, its principles and what
+- **Every role has a persona** (`sdlc-config/config/personas/<role>.md`): what it owns, its principles and what
   done means, ahead of the plugin skills in the prompt. Fallback, second-opinion and shadow roles
   use their base role's persona. Roles that run as sessions (architect, coder, reviewer) are told
   to keep the end of their turn budget for the reply: a partial answer beats none.
@@ -78,16 +79,23 @@ for every class. PHI and payments go above `none` only when `content_store_baa: 
 tool sets each content switch explicitly for every session, so nothing inherited from the container
 turns content on.
 
-**Where traces go.** The tool sends OTLP/HTTP to `VALXEL_OTEL_ENDPOINT`, a collector the platform
-runs, which routes them: structure for every lane to OpenChoreo's observability plane (next to the
+**Where traces go.** The tool sends OTLP/HTTP to `VALXEL_OTEL_ENDPOINT`. On a tools cluster from
+platform-foundation, on every cloud, that is a collector the platform runs, which routes them: structure for every lane to OpenChoreo's observability plane (next to the
 product's own traces, in the portal's Traces tab), and to the platform's self-hosted Langfuse for
 session views, eval datasets and people's labels, with content only for the lanes allowed it (the
-collector, Langfuse and the routing live in platform-foundation). `VALXEL_TRACE_URL` is the link
-template, e.g. `https://langfuse.example.com/project/valxel/traces/{trace_id}`. Without an endpoint,
+collector, Langfuse and the routing live in platform-foundation). An install without it can have
+the chart run a simpler collector on Google Cloud or Azure (`agentTelemetry`): structure only, to
+Cloud Trace and Cloud Logging, or to the plane's agents Application Insights. `VALXEL_TRACE_URL` is the link
+template, e.g. `https://langfuse.example.com/project/valxel/traces/{trace_id}`. Every span carries
+`deployment.environment.name`: `production` unless `VALXEL_TRACE_ENVIRONMENT` says otherwise, and
+`test` for eval replays, the platform's staging cluster and dev installs, which the collector sends
+to Langfuse's test project ([ADR 0011](adr/0011-agent-traces-one-langfuse-two-projects.md)). Without an endpoint,
 or without the OpenTelemetry SDK (`pip install '.[telemetry]'`, included in `live`), nothing is
 exported and strict mode warns.
 
 ## Evals of the tool's own agents
+
+[evals.md](evals.md) shows the whole flow in one diagram: where cases come from, how each kind runs, the tiers and the bar. This section is the detail.
 
 A change to the models, prompts or settings the agents run with is checked against past work
 before it merges (`valxel_sdlc/evals.py`).
@@ -143,13 +151,18 @@ on production and write and approve code.
   other phases and leaves these out. Each coder case is a full coding session: size `--limit` and
   `--budget` for it.
 
-- **Pull requests to the config repo** (`VALXEL_CONFIG_REPO`, e.g. `valxel-platform/sdlc-config`): the
-  GitHub App's `pull_request` webhook makes the tool replay the newest labelled cases (5 per phase,
-  `VALXEL_EVAL_CASES_PER_PHASE`; up to `VALXEL_EVAL_BUDGET_USD`, 20 by default, per config) under
-  the PR's config and its base, and post `valxel / evals` on the head commit. Make it a required
-  check. The run happens where the cases and the model keys are, never in the config repo's CI.
-  `GET /api/evals/runs/{id}` has the full comparison; `POST /api/evals/runs` starts one for the
-  teams in `VALXEL_EVAL_APPROVERS`.
+- **At release** (`release_evals.py`): a release that changes anything `sdlc-config/config/evals.yaml` lists as a
+  trigger (models, rubrics, the plugin pin, skills, the agents' prompt code, the corpus) replays cases
+  before it merges, never in the serving tool. The committed corpus (`evals/cases`, sample products)
+  runs in the tools staging plane through staging's gateway; production's newest labelled cases run
+  in the release rehearsal's pod, from its copy of the database, through the eval gateway
+  (`gateway.eval` in the chart: its own provider account and cap). Both images replay the same
+  cases; the release PR shows the score against `bar` and against the running release, or "nothing
+  that steers the models changed". Below the bar, the check fails unless the person merging writes
+  `Eval waiver: <reason>` in the PR's description. The config repo (`VALXEL_CONFIG_REPO`, e.g.
+  `valxel-platform/sdlc-config`) publishes its config as a signed image, pinned like the tool's
+  (`configImage`), so its changes reach production only as a release. Nothing evaluates in the serving
+  tool: the grader runs beside it (ADR 0018).
 - **From the command line:** `valxel eval export --product FARM --out cases.jsonl` and
   `valxel eval run --config path/to/candidate/config [--baseline-config ...] [--pairwise]` (cases
   from the database, `DATABASE_URL`, or `--cases FILE`; exits 1 on a regression).
@@ -157,7 +170,8 @@ on production and write and approve code.
   (`--data-class`, `VALXEL_EVAL_DATA_CLASSES`); a regulated case still reaches only the providers its
   data class allows.
 - **Langfuse.** With `VALXEL_LANGFUSE_URL`, `VALXEL_LANGFUSE_PUBLIC_KEY` and
-  `VALXEL_LANGFUSE_SECRET_KEY`, each run writes one dataset per phase (`valxel/<phase>`), links the
+  `VALXEL_LANGFUSE_SECRET_KEY` (the keys of Langfuse's test project, ADR 0011: replays are
+  trials, traced as `test`), each run writes one dataset per phase (`valxel/<phase>`), links the
   run's traces to the items and scores them; documents go to Langfuse only for `general` cases.
 
 ### Trying a config on some features first: the canary
@@ -180,7 +194,7 @@ The pipeline reads agents' work by machine, so the shapes are fixed and every re
 
 - **Format contracts.** Each phase's agent is told exactly which sections and bullet forms its
   document needs (`agents/formats.py`): the ones the deterministic checks and parsers read.
-  Everything else is free prose. A test keeps each contract in step with the stub documents,
+  Everything else is free prose. A test keeps each contract in step with the offline mode's documents,
   which pass the checks.
 - **Replies in a fixed shape.** The critic, the reviewer and the coder answer in JSON with a fixed
   schema (`agents/structured.py`). Claude Code enforces it as structured output, and every reply
@@ -201,7 +215,7 @@ The pipeline reads agents' work by machine, so the shapes are fixed and every re
   call each with the cached prompt layers. Only work that reads or changes a repo runs as a Claude
   Code session (architect, coder, reviewer).
 - **Session caps.** Every Claude Code session has a turn cap and a dollar cap: the role's
-  (`max_turns`, `max_call_usd` in `config/models.yaml`), and never more than what's left of the
+  (`max_turns`, `max_call_usd` in `sdlc-config/config/models.yaml`), and never more than what's left of the
   feature's budget. A runaway session stops itself, and the phase sees the failure.
 
 ## The pilot: measuring the 85/15 goal
@@ -232,7 +246,7 @@ approvals, rework, escalations) rather than the share alone.
   would have applied, the minutes it would have saved, and how often people sent back something it
   would have passed. G1 and G6 stay with people.
 - **A cheaper critic and reviewer.** The `critic_shadow` and `reviewer_shadow` roles in
-  `config/models.yaml` (Sonnet) judge the same documents and pull requests as the real ones; only
+  `sdlc-config/config/models.yaml` (Sonnet) judge the same documents and pull requests as the real ones; only
   whether they agree is kept. Their cost is tagged and reported apart from the feature's. Remove
   the roles to turn them off.
 - **The old critic score.** Every checklist verdict records what the 0-1 score and
@@ -281,7 +295,7 @@ The report judges the agents by what happened next, using data the pipeline alre
 | Traceability | `traceability.py` | Metrics, goals, criteria, tasks, PRs, acceptance results, deployments and incidents in one view, with gaps; reverse lookup by repo or PR |
 | Pilot | `pilot.py` | People's effort, the shadow automatic-approval rule, and the report against the 15% target |
 | Evaluators | `evaluators/` | Deterministic checks run first; the checklist critic runs in a fresh context (judge independence, tier 1) and its quotes are verified against the document |
-| Model gateway | `gateway/gateway.py` | Role-to-model registry (`config/models.yaml`), data-class allowlist (VX-7), one ledger record per call |
+| Model gateway | `gateway/gateway.py` | Role-to-model registry (`sdlc-config/config/models.yaml`), data-class allowlist (VX-7), one ledger record per call |
 | Cache-first prompt layout | `gateway/prompt.py` | Six layers, breakpoints after L2, L4 and L5, chained prefix hashes recorded on every call |
 | Usage ledger | `gateway/ledger.py` | In-memory or Postgres; `summarize()` gives cache-hit rate, write share, cost by phase and model |
 | Runtimes | `runtime/` | `GatewayRuntime` (generic, any model) and `ClaudeCodeRuntime` (Claude Agent SDK, live mode) |
@@ -322,7 +336,18 @@ rubber-stamping shows against the 85/15 goal.
 **G3 and G4 are decided as a pair.** They wait in the same graph step, so a `revise` at one takes
 effect once the other is also decided. An earlier approval of the other gate still counts.
 
-## Layout
+## Changing the schema
+
+Every release has to run with the database the next one leaves behind, so that reverting an image
+is the whole rollback ([ADR 0012](adr/0012-every-release-rolls-back-one-image.md)). The tool
+brings its schema up to date as it starts, so:
+
+- Add, don't change: new tables, columns that allow NULL or have a default, indexes, all with
+  `IF NOT EXISTS`. New fields in stored JSON are optional, and code reads past ones it doesn't know.
+- Drop, rename, retype or tighten something only in a later release than the one that stopped
+  using it, and list the statement in `config/schema-contractions.yaml` with that release.
+- `tests/test_schema_rollback.py` fails on anything else in `src/`.
+
 
 ```
 config/            knowledge.yaml (design knowledge sources), repos.yaml (golden path for new repos), quality.yaml (test and security suites, floors per data class), tools.yaml (MCP servers, tools allowed per data class), registry.yaml (governance repo per product, platform limits), models.yaml (role registry)
@@ -331,7 +356,7 @@ src/valxel_sdlc/
   governance/      sources (local, GitHub), GitHub App tokens, manifest validation, pinned loader
   graph/           pipeline.py wires the graph; routing, briefs, gates, provision, infra, merge_train,
                    delivery and rollout hold its nodes; phase.py the phase subgraphs
-  agents/          roster, prompt-layer builder, stub templates, section parsers (parse.py: tolerant of
+  agents/          roster, prompt-layer builder, offline templates, section parsers (parse.py: tolerant of
                    '*', '1.', bold ids, typographic arrows and heading variants)
   evaluators/      deterministic checks, rubric critic
   gateway/         gateway, providers, prompt layers, pricing, ledger

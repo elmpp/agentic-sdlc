@@ -37,17 +37,17 @@ PHASE_SPECS: dict[str, PhaseSpec] = {
     "architecture": PhaseSpec(
         "architecture", "architect", "HLD",
         ("engineering:system-design", "engineering:architecture"),
-        ("engineering:tech-debt",), ("PRD",), "g4",
+        ("engineering:tech-debt", "valxel:security-critic"), ("PRD",), "g4",
     ),
     "plan": PhaseSpec(
         "plan", "planner", "PLAN",
         ("product-management:sprint-planning", "engineering:testing-strategy"),
-        ("valxel:coverage-critic",), ("PRD", "HLD", "UX"), None,
+        ("valxel:coverage-critic", "valxel:test-design-critic"), ("PRD", "HLD", "UX"), None,
     ),
     "build": PhaseSpec(
         "build", "coder", "BUILD",
         ("engineering:debug", "engineering:documentation"),
-        ("engineering:code-review",), ("PLAN", "HLD", "UX"), "g5",
+        ("engineering:code-review", "valxel:security-critic"), ("PLAN", "HLD", "UX"), "g5",
         required_capabilities=frozenset({"text"}),  # code_execution in live deployments
     ),
     "release": PhaseSpec(

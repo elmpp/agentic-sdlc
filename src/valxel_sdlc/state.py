@@ -58,6 +58,7 @@ class GateDecision(TypedDict, total=False):
     viewed_s: float  # how long the approver had the decision open and in view, as the web app reported
     batch: bool  # approved with other low-risk decisions at once
     separation: str  # "checked": the rule applied and the decider passed it; "waived": the author approved
+    accepted_unread: list[str]  # approved although these binding sources couldn't be read (ADR 0019)
     waiver_reason: str  # with "waived": why no one else could approve it
     rewritten_by: str  # a second approval: whose rewritten document it approved
 
@@ -73,6 +74,9 @@ class FeatureState(TypedDict, total=False):
     governance: dict  # commit pins of the platform and product governance repos, set at intake
     constitution_version: str
     simulate_faults: dict[str, int]  # stub mode: phase -> number of defective attempts
+    # An eval install only (eval_install.py): start at this phase from a case's saved documents
+    # {"phase", "artifacts": {kind: {"phase", "content"}}, "gates": [...]} (ADR 0018).
+    eval_seed: dict
     related_features: list[dict]  # similar features and capabilities found when it was created
     not_duplicate_reason: str  # why the creator says it isn't a duplicate, when it looked like one
     initiative_id: str  # the approved initiative this feature delivers ('' = unplanned work)
@@ -87,6 +91,7 @@ class FeatureState(TypedDict, total=False):
     pilot: bool  # measured in the pilot report, with the shadow modes on
     attachments: list  # files attached at intake (valxel_sdlc.attachments), under the feature's artifacts
     config_variant: str  # "canary": the feature's agents run with the candidate config (services.default_canary)
+    governance_variant: str  # "canary": the feature pinned its product's canary_ref (ADR 0018)
 
     # Written by single nodes or by parallel branches through reducers
     token_budget_usd: Annotated[float, last]  # an escalation can raise it
@@ -99,6 +104,8 @@ class FeatureState(TypedDict, total=False):
     change_set: Annotated[dict, last]
     lanes_touched: Annotated[list[str], last]  # dependency lanes whose repos the HLD changes
     design: Annotated[dict, last]  # the design review G4 approved: decisions, supersessions, contract changes
+    # The spec's business rules and terms as approved, and what they were judged against (knowledge/rules.py).
+    rules: Annotated[dict, last]
     undo: Annotated[dict, last]  # from the approved HLD: depends_on, flag_off, rollback (ops/undo.py)
     flag: Annotated[str, last]  # the feature's flag key, created when G4 approves ('' = no flag service)
     ci_retries: Annotated[int, last]  # automatic build retries after red CI, since CI was last green
@@ -116,6 +123,9 @@ class FeatureState(TypedDict, total=False):
     sessions: Annotated[dict[str, dict], merge_dict]
     diaries: Annotated[dict[str, list[dict]], merge_dict]  # phase -> the agents' notes for the gate (valxel_sdlc.diary)
     trace_links: Annotated[list[list[str]], operator.add]  # [parent_id, child_id]
+    # phase -> {"runs": the runs whose work stands, "unread": sources they worked without}; {} with the
+    # selector off. The gate asks for acceptance from this, never from the selection log (ADR 0019).
+    knowledge_read: Annotated[dict[str, dict], merge_dict]
     phase_status: Annotated[dict[str, str], merge_dict]  # passed | escalated | resolved
     scores: Annotated[dict[str, float], merge_dict]
     findings: Annotated[dict[str, list[str]], merge_dict]
@@ -135,6 +145,11 @@ class FeatureState(TypedDict, total=False):
     code_read: Annotated[dict, last]  # the repos the architect read, at which commit (valxel_sdlc.workspace)
     fit: Annotated[dict, last]  # whether the approved design and architecture fit together (valxel_sdlc.fit)
     capacity_change: Annotated[list, last]  # the approved maximums G4's design raises (valxel_sdlc.capacity.change)
+    observability_plan: Annotated[dict, last]  # each component's targets and template, approved at G4 (ADR 0013)
+    observability_pr: Annotated[str, last]  # the pull request that records it in the governance repo
+    eval_plan: Annotated[dict, last]  # each agent's eval plan, approved at G4 (ops/evals.py, ADR 0017)
+    eval_pr: Annotated[str, last]  # the pull request that records it in the governance repo
+    observability_dashboard_pr: Annotated[str, last]  # the one that puts its dashboard in the product's Grafana
     pull_requests: Annotated[dict[str, dict], merge_dict]
     # Each planned test case's test on its task's branch: {case id: {req, task, file, test, found}}.
     case_evidence: Annotated[dict[str, dict], merge_dict]
@@ -143,11 +158,14 @@ class FeatureState(TypedDict, total=False):
     new_repos: Annotated[list[dict], last]  # repos created for this feature, with what was applied
     deployments: Annotated[dict[str, dict], merge_dict]  # component -> {"env", "release", "repo", ...}
     resources: Annotated[list[dict], last]  # AWS resources G4 approved, as OpenChoreo Resources (VX-19)
+    template_requests: Annotated[list[dict], last]  # G4: patterns this design repeats often enough to template
+    cloud_access: Annotated[dict, last]  # the design's AWS actions, granted per account (cloud_access_flow)
     cost_plan: Annotated[dict, last]  # what G4 approved it to cost: AWS per environment (valxel_sdlc.ops.cost)
     rollout: Annotated[dict, last]  # store apps' staged rollout: {"step", "at", "attempt", "history"}
     delivery: Annotated[dict[str, dict], merge_dict]  # wait (ci, build, dev, ...) -> latest result
     quality: Annotated[dict[str, dict], merge_dict]  # stage (pr, build, dev, ...) -> suites evaluated
     waivers: Annotated[list[dict], operator.add]  # accepted security findings, each with an expiry
+    triage: Annotated[list[dict], operator.add]  # each pre-production failure's likely cause (ops/test_triage.py)
     diagrams: Annotated[list[dict], operator.add]  # published architecture diagrams, one per HLD version
     events: Annotated[list[dict], operator.add]
     tokens_used: Annotated[int, operator.add]

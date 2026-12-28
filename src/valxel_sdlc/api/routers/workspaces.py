@@ -14,7 +14,8 @@ from ...web.auth import (
     User,
 )
 from ..context import CONNECT_COOKIE
-from ..models import WorkspaceIn, PlanIn, MemberIn, MemberUpdate, GroupIn, GroupMembers, AwsCheckIn, GatesIn
+from ..models import (AssistantIn, PauseIn, WorkspaceIn, PlanIn, MemberIn, MemberUpdate, GroupIn, GroupMembers, AwsCheckIn, GcpCheckIn,
+                      AzureCheckIn, GatesIn, CloudAccountsIn)
 
 
 log = logging.getLogger(__name__)
@@ -54,9 +55,13 @@ def build(ctx: SimpleNamespace) -> APIRouter:
 
     @api.post("/workspaces", status_code=201)
     def create_workspace(body: WorkspaceIn, user: User = Depends(current_user)) -> dict:
-        """A new workspace, with the signed-in person as its owner, in every approver group."""
+        """A new workspace, with the signed-in person as its owner, in every approver group. Made by
+        sign-up, so its tools connect from its connections page (self_serve)."""
         from ... import tenancy
+        from ...billing import offered
 
+        if body.plan not in offered():
+            raise HTTPException(400, f"The {body.plan} plan isn't offered")
         # The request is scoped to the person's EXISTING workspaces (tenant_scope), so under enforced
         # row-level security the new workspace's rows violate the policy (and the "already exists" check
         # could not see another tenant's workspace of the same id). Creating one is platform work.
@@ -64,11 +69,12 @@ def build(ctx: SimpleNamespace) -> APIRouter:
             return ws_call(wsx().create, body.id, name=body.name, actor=user.login, plan=body.plan,
                            owner={"name": user.name or user.login, "email": user.email,
                                   "github_login": user.login if user.idp == "github" else ""},
-                           self_serve=body.plan != "self-hosted")
+                           self_serve=True)
 
     @api.get("/plans")
     def list_plans(user: User = Depends(current_user)) -> dict:
-        """The plans table for sign-up, and where the self-hosted install guide is (valxel_sdlc.billing)."""
+        """The plans sign-up offers (valxel_sdlc.billing: only the free self-hosted plan by default), and
+        where the install guide is."""
 
         from ...billing import INSTALL_GUIDE, TRIAL_DAYS, plans
 
@@ -88,11 +94,91 @@ def build(ctx: SimpleNamespace) -> APIRouter:
 
     @api.put("/workspaces/{workspace}/plan")
     def change_plan(workspace: str, body: PlanIn, user: User = Depends(current_user)) -> dict:
-        """Owners move a hosted workspace between Lite and Full."""
+        """Owners move a workspace between the offered paid plans (none are offered by default)."""
+        from ...billing import offered
+
         if role_in(user, workspace) != "owner":
             raise HTTPException(403, f"Only {workspace}'s owners change its plan")
+        if body.plan not in offered():
+            raise HTTPException(400, f"The {body.plan} plan isn't offered")
         admin_of(user, workspace)  # and from a strong sign-in
         return ws_call(wsx().set_plan, workspace, body.plan, actor=user.login)
+
+    # --- the kill switch (fix 8, valxel_sdlc.pause) --------------------------------------------
+    RESUME_SIGNIN_S = 3600  # resuming needs a sign-in within the last hour
+
+    @api.post("/workspaces/{workspace}/pause")
+    def pause_workspace(workspace: str, body: PauseIn, user: User = Depends(current_user)) -> dict:
+        """Stop the tool's agents in the workspace and keep them stopped: no new session, running
+        ones end within seconds, gate decisions wait. People keep reading. Any admin, from any
+        sign-in (or their assistant with the decide scope): stopping should never be hard."""
+        from ... import authz
+        from ...workspaces import rank
+
+        today = rank(role_in(user, workspace)) >= rank("admin")
+        authz.shadow("workspace.pause", authz.Subject.of(user, frozenset({"decide"}) if user.idp == "mcp" else None),
+                     authz.Resource("workspace", workspace, workspace), None, today)
+        if not today:
+            raise HTTPException(403, f"Only {workspace}'s admins can pause it")
+        ws = ws_call(wsx().pause, workspace, actor=user.login, reason=body.reason)
+        eng().services.audit.record("workspace.pause", actor=user.login, resource=("workspace", [workspace]),
+                                    workspace=workspace, reason=body.reason[:300],
+                                    details={"via": "mcp"} if user.idp == "mcp" else None)
+        _tell_members(workspace, f"{workspace} was paused by {user.login}: {body.reason}")
+        return {"workspace": workspace, "paused": ws.get("paused")}
+
+    @api.post("/workspaces/{workspace}/resume")
+    def resume_workspace(workspace: str, body: PauseIn, user: User = Depends(current_user)) -> dict:
+        """Let the workspace's agents run again: an admin who signed in within the last hour, with a reason."""
+        import time as _time
+
+        from ... import authz
+        from ...workspaces import rank
+
+        recent = user.idp != "mcp" and _time.time() - (user.signed_in_at or 0) <= RESUME_SIGNIN_S
+        authz.shadow("workspace.resume", authz.Subject.of(user), authz.Resource("workspace", workspace, workspace),
+                     None, rank(role_in(user, workspace)) >= rank("admin") and bool(user.strong) and recent)
+        admin_of(user, workspace)
+        if not recent:
+            raise HTTPException(403, "Resuming a paused workspace needs a sign-in within the last hour, in the web app")
+        ws_call(wsx().resume, workspace, actor=user.login, reason=body.reason)
+        eng().services.audit.record("workspace.resume", actor=user.login, resource=("workspace", [workspace]),
+                                    workspace=workspace, reason=body.reason[:300])
+        _tell_members(workspace, f"{workspace} was resumed by {user.login}: {body.reason}")
+        return {"workspace": workspace, "paused": None}
+
+    def _tell_members(workspace: str, text: str) -> None:
+        n = getattr(eng().services, "notifier", None)
+        if n is None:
+            return
+        try:
+            for m in wsx().members(workspace):
+                if m.get("status") == "active" and m.get("email"):
+                    n.workspace_notice(m["email"], workspace=workspace, text=text)
+        except Exception:  # the pause stands whether or not the notice went out
+            log.exception("couldn't tell %s's members about its pause", workspace)
+
+    @api.get("/workspaces/{workspace}/cloud-accounts")
+    def cloud_accounts(workspace: str, user: User = Depends(current_user)) -> dict:
+        """The workspace's two shared accounts: where every product that shares its clusters runs."""
+        from ...cloud import onboarding
+        from ...intake import installation_cloud
+
+        if workspace not in user.roles:
+            raise HTTPException(403, f"You're not a member of {workspace}")
+        cloud = installation_cloud()
+        got = onboarding.shared_accounts(wsx().get(workspace) or {})
+        return {"cloud": cloud, "name": onboarding.name(cloud), "noun": onboarding.noun(cloud), **got,
+                "planes": {k: onboarding.shared_plane(workspace, k) for k in onboarding.PLANES}}
+
+    @api.put("/workspaces/{workspace}/cloud-accounts")
+    def set_cloud_accounts(workspace: str, body: CloudAccountsIn, user: User = Depends(current_user)) -> dict:
+        """Admins set (or clear) the workspace's two shared accounts."""
+        from ...intake import installation_cloud
+
+        admin_of(user, workspace)
+        ws_call(wsx().set_cloud_accounts, workspace, body.accounts, cloud=installation_cloud(), actor=user.login)
+        return cloud_accounts(workspace, user)
 
     @api.get("/workspaces/{workspace}")
     def workspace_view(workspace: str, user: User = Depends(current_user)) -> dict:
@@ -154,6 +240,35 @@ def build(ctx: SimpleNamespace) -> APIRouter:
                                     workspace=workspace, details={"member": member_id})
         return {"signed_out": sorted(logins)}
 
+    @api.get("/workspaces/{workspace}/members/{member_id}/assistants")
+    def member_assistants(workspace: str, member_id: str, user: User = Depends(current_user)) -> list[dict]:
+        """The assistants a member has connected (fix 5), for an admin of the workspace."""
+        admin_of(user, workspace)
+        m = wsx().member(workspace, member_id)
+        if m is None:
+            raise HTTPException(404, f"No member {member_id} in {workspace}")
+        logins = sorted({x.lower() for x in (m.get("github_login"), m.get("email")) if x})
+        return [g for login in logins for g in ctx.stores["assistant_grants"].list(login)]
+
+    @api.post("/workspaces/{workspace}/members/{member_id}/assistants/revoke")
+    def revoke_member_assistant(workspace: str, member_id: str, body: AssistantIn,
+                                user: User = Depends(current_user)) -> dict:
+        """Cut off one of a member's assistants within 30 seconds; their other assistants and their
+        sessions keep working (fix 5). The grant is the person's, so it applies wherever they work."""
+        admin_of(user, workspace)
+        m = wsx().member(workspace, member_id)
+        if m is None:
+            raise HTTPException(404, f"No member {member_id} in {workspace}")
+        logins = {x.lower() for x in (m.get("github_login"), m.get("email")) if x}
+        done = [login for login in sorted(logins) if ctx.stores["assistant_grants"].revoke(
+            login, body.client, by=user.login, reason=body.reason or f"revoked by an admin of {workspace}")]
+        if not done:
+            raise HTTPException(404, f"No assistant {body.client} has acted for {member_id}")
+        eng().services.audit.record("assistant.revoke", actor=user.login, resource=("assistant", [body.client]),
+                                    workspace=workspace, client=body.client,
+                                    details={"member": member_id, "person": done, "reason": body.reason})
+        return {"revoked": body.client, "member": member_id}
+
     @api.post("/workspaces/{workspace}/groups", status_code=201)
     def create_group(workspace: str, body: GroupIn, user: User = Depends(current_user)) -> dict:
         admin_of(user, workspace)
@@ -186,6 +301,57 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         if c is None:
             raise HTTPException(404, "Connections are off")
         return c
+
+    # --- linking a person's own GitHub account (valxel_sdlc.cloud_access: approvals in GitHub count) ---
+    @api.get("/me/github/link")
+    def link_github(request: Request, user: User = Depends(current_user)) -> RedirectResponse:
+        """To GitHub's consent page; back to /me/github/callback with the account GitHub confirms."""
+        import secrets as _secrets
+        import time as _time
+
+        from ...connections import ConnectionError_
+
+        c = conns()
+        if c.github is None:
+            raise HTTPException(409, "Linking GitHub isn't set up on this Valxel")
+        state = signer.dumps({"link": user.login, "n": _secrets.token_urlsafe(8), "exp": int(_time.time()) + 900})
+        back = str(request.url_for("linked_github"))
+        try:
+            return RedirectResponse(c.github.link_url(state, back), status_code=302)
+        except ConnectionError_ as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @api.get("/me/github/callback", name="linked_github")
+    def linked_github(state: str = "", code: str = "", user: User = Depends(current_user)) -> RedirectResponse:
+        """GitHub's redirect: the account must be the one this person just consented with."""
+        import time as _time
+        from urllib.parse import quote as q
+
+        from ...connections import ConnectionError_
+        from ...workspaces import WorkspaceError
+
+        st = signer.loads(state) or {}
+        if st.get("link") != user.login or int(st.get("exp") or 0) < _time.time():
+            return RedirectResponse("/workspaces?error=" + q("That link expired or was started by someone else; "
+                                                           "link GitHub again"), status_code=302)
+        try:
+            got = conns().github.who(code)
+            if user.idp == "github" and got["login"].lower() != user.login.lower():
+                raise WorkspaceError(f"You signed in to Valxel as {user.login} on GitHub: link that account, "
+                                     f"not {got['login']}")
+            wsx().link_github(login=user.login, email=user.email, github_login=got["login"], github_id=got["id"])
+        except (ConnectionError_, WorkspaceError) as exc:
+            return RedirectResponse("/workspaces?error=" + q(str(exc)), status_code=302)
+        return RedirectResponse("/workspaces?note=" + q(f"Linked your GitHub account {got['login']}"), status_code=302)
+
+    @api.get("/cloud/onboarding")
+    def cloud_onboarding(product: str = "", workspace: str = "", user: User = Depends(current_user)) -> dict:
+        """How to get a new product's cloud accounts ready: the installation's cloud, its sign-up and
+        account pages, and the steps (valxel_sdlc.cloud.onboarding)."""
+        from ...cloud import onboarding
+        from ...intake import installation_cloud
+
+        return onboarding.guide(installation_cloud(), product[:120] or "the product", workspace[:64])
 
     @api.get("/workspaces/{workspace}/connections")
     def workspace_connections(workspace: str, user: User = Depends(current_user)) -> list[dict]:
@@ -287,14 +453,20 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         return done(RedirectResponse(back + "&connected=" + q(rec["account"]), status_code=302))
 
     @api.get("/workspaces/{workspace}/connections/aws/launch")
-    def aws_launch(workspace: str, mode: str = "", region: str = "us-east-1", user: User = Depends(current_user)) -> dict:
-        """The AWS console's page that creates the stack, its parameters filled in for this workspace."""
+    def aws_launch(workspace: str, mode: str = "", region: str = "us-east-1", account: str = "",
+                   environment: str = "nonprod", user: User = Depends(current_user)) -> dict:
+        """The AWS console's page that creates the stack, its parameters filled in for this workspace.
+        With `account` (a new product's, from inception) Valxel then checks it by itself (poll)."""
         from ...connections import ConnectionError_
 
         admin_of(user, workspace)
         mode = mode or (wsx().get(workspace) or {}).get("plan", "lite")
         try:
-            return {"url": conns().aws_launch(workspace, mode=mode, region=region, actor=user.login), "mode": mode}
+            url = conns().aws_launch(workspace, mode=mode, region=region, actor=user.login, account=account,
+                                     environment=environment)
+            return {"url": url, "mode": mode,
+                    **({"sign_in": f"Sign in to AWS account {account.strip()} before you create the stack"}
+                       if account.strip() else {})}
         except ConnectionError_ as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -307,6 +479,93 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         mode = body.mode or (wsx().get(workspace) or {}).get("plan", "lite")
         try:
             return conns().aws_check(workspace, account=body.account, mode=mode, actor=user.login)
+        except ConnectionError_ as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.get("/workspaces/{workspace}/connections/gcp/launch")
+    def gcp_launch(workspace: str, mode: str = "", region: str = "us-central1", account: str = "",
+                   user: User = Depends(current_user)) -> dict:
+        """Cloud Shell with the connect template, and the command to run there for this workspace (with
+        `account`, for that project, which Valxel then checks by itself)."""
+        from ...connections import ConnectionError_
+
+        admin_of(user, workspace)
+        mode = mode or (wsx().get(workspace) or {}).get("plan", "lite")
+        try:
+            return {**conns().gcp_launch(workspace, mode=mode, region=region, actor=user.login, account=account),
+                    "mode": mode}
+        except ConnectionError_ as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @api.post("/workspaces/{workspace}/connections/gcp/check")
+    def gcp_check(workspace: str, body: GcpCheckIn, user: User = Depends(current_user)) -> dict:
+        """After the template ran: Valxel acts as its service accounts; the project is connected when both do."""
+        from ...connections import ConnectionError_
+
+        admin_of(user, workspace)
+        mode = body.mode or (wsx().get(workspace) or {}).get("plan", "lite")
+        try:
+            return conns().gcp_check(workspace, project=body.project, mode=mode, actor=user.login)
+        except ConnectionError_ as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.get("/workspaces/{workspace}/connections/azure/launch")
+    def azure_launch(workspace: str, request: Request, mode: str = "", region: str = "eastus", account: str = "",
+                     user: User = Depends(current_user)) -> dict:
+        """Azure Cloud Shell, and the command that deploys the connect template for this workspace. With
+        `account` the command selects that subscription and sends its output back to Valxel through a
+        one-time link, so nothing is pasted."""
+        import os
+
+        from ...connections import ConnectionError_
+
+        admin_of(user, workspace)
+        mode = mode or (wsx().get(workspace) or {}).get("plan", "lite")
+        base = os.environ.get("VALXEL_PUBLIC_URL", "") or str(request.base_url)
+        try:
+            return {**conns().azure_launch(workspace, mode=mode, region=region, actor=user.login, account=account,
+                                           base_url=base), "mode": mode}
+        except ConnectionError_ as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @api.post("/workspaces/{workspace}/connections/azure/check")
+    def azure_check(workspace: str, body: AzureCheckIn, user: User = Depends(current_user)) -> dict:
+        """After the template ran: Valxel signs in as its identities; the subscription is connected when both do."""
+        from ...connections import ConnectionError_
+
+        admin_of(user, workspace)
+        mode = body.mode or (wsx().get(workspace) or {}).get("plan", "lite")
+        try:
+            return conns().azure_check(workspace, subscription=body.subscription,
+                                       deploy_client_id=body.deploy_client_id,
+                                       agents_client_id=body.agents_client_id, tenant=body.tenant,
+                                       grafana_client_id=body.grafana_client_id, mode=mode, actor=user.login)
+        except ConnectionError_ as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.get("/workspaces/{workspace}/connections/{tool}/poll")
+    def connection_poll(workspace: str, tool: str, account: str, user: User = Depends(current_user)) -> dict:
+        """Is this account connected yet? The page asks every few seconds after Connect: on AWS and
+        Google Cloud Valxel tries the check itself; Azure's connects when its command reports back."""
+        admin_of(user, workspace)
+        if tool not in ("aws", "gcp", "azure"):
+            raise HTTPException(404, "Only cloud accounts connect this way")
+        return conns().poll(workspace, tool, account[:64], actor=user.login)
+
+    @api.post("/connect/azure/{code}")
+    async def azure_connected(code: str, request: Request) -> dict:
+        """The Azure connect command's output, sent from Cloud Shell with a one-time code (no sign-in:
+        the code is the credential, it works once, and the check still signs in as both identities)."""
+        from ...connections import ConnectionError_
+
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise HTTPException(400, "Send the template's connection output as JSON") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(400, "Send the template's connection output as JSON")
+        try:
+            return conns().azure_callback(code[:64], body)
         except ConnectionError_ as exc:
             raise HTTPException(422, str(exc)) from exc
 

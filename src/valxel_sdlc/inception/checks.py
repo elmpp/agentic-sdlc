@@ -7,7 +7,7 @@ import re
 
 from ..agents.parse import section
 from ..repo_roles import ROLES
-from ..resources import parse_resources
+from ..resources import cloud_name, resolved
 from . import DATA_CLASSES, ENVIRONMENTS, formats, valid_product_id
 
 _NUMBER = re.compile(r"\d")
@@ -109,7 +109,12 @@ def architecture(text: str, ctx: dict) -> list[str]:
             continue
         names.add(c["name"])
         if c["role"] not in ROLES:
-            out.append(f"{c['name']}: role '{c['role']}' isn't one of {', '.join(ROLES)}")
+            out.append(f"{c['name']}: no template has role '{c['role']}'. If none of {', '.join(ROLES)} fits, "
+                       f"write it as a new kind of component on the nearest: '{c['name']} (new: <role>)', with an "
+                       "ADR that names it, why none fits and what's different")
+        elif c.get("new") and not any(c["name"] in a.get("text", "") for a in formats.adrs(text)):
+            out.append(f"{c['name']} is a new kind of component: add an ADR that names it, why no template fits "
+                       "and what it adds or replaces")
         repo = c["repo"]
         if not repo:
             out.append(f"{c['name']}: name its repo, [repo: {org}/{prefix}{c['name']}]")
@@ -129,13 +134,13 @@ def architecture(text: str, ctx: dict) -> list[str]:
 
     catalog = ctx.get("catalog") or {}
     dc = ctx.get("data_class", "")
-    for r in parse_resources(text):
+    for r in resolved(text, catalog):
         if not r["type"]:
             out.append(f"Resources: '{r['line']}' isn't in the form '- <name>: <type>; key=value'")
             continue
         t = (catalog.get("types") or {}).get(r["type"])
         if t is None or t.get("internal"):
-            out.append(f"{r['name']}: {r['type']} isn't in the platform's AWS catalog")
+            out.append(f"{r['name']}: {r['type']} isn't in the platform's {cloud_name(catalog)} catalog")
             continue
         if dc and dc not in t.get("data_classes", []):
             out.append(f"{r['name']}: {r['type']} may not hold {dc} data")
@@ -158,6 +163,7 @@ def architecture(text: str, ctx: dict) -> list[str]:
         elif not (_NUMBER.search(n["target"]) or _STANDARD.search(n["target"])):
             out.append(f"{n['id']}: needs a number, a percentile, a limit or a named standard")
     pid = ctx.get("product_id", "")
+    used = set(ctx.get("adr_ids") or ())  # an existing product's: setup must not write over a decision
     for a in formats.adrs(text):
         if not a["id"]:
             out.append(f"ADRs: '{a['line']}' isn't in the form '- ADR-{pid}-1: <decision> (alternatives: ...)'")
@@ -165,17 +171,20 @@ def architecture(text: str, ctx: dict) -> list[str]:
             out.append(f"{a['id']}: number it ADR-{pid}-<n>")
         elif "alternatives:" not in a["text"].lower():
             out.append(f"{a['id']}: say which alternatives were weighed (alternatives: ...)")
+        if a["id"] and a["id"] in used:
+            out.append(f"{a['id']} is already used: give this decision the next free number")
+        used.add(a["id"])
     from .. import capacity
 
     named = [c for c in comps if c.get("name")]
-    out += capacity.check_doc(text, named, [r for r in parse_resources(text) if r.get("type")])
+    out += capacity.check_doc(text, named, [r for r in resolved(text, catalog) if r.get("type")])
     if ctx.get("brief"):
         p = capacity.plan(ctx["brief"], text, ctx.get("capacity_platform"), catalog, named,
-                          [r for r in parse_resources(text) if r.get("type")], dc)
+                          [r for r in resolved(text, catalog) if r.get("type")], dc)
         out += p["findings"]
     if dc in ("phi", "payments") and not re.search(r"\baudit", text, re.I):
         out.append(f"{dc} data: say where the audit records go (constitution VX-15)")
-    out += diagrams(text, named, [r["name"] for r in parse_resources(text) if r.get("type")])
+    out += diagrams(text, named, [r["name"] for r in resolved(text, catalog) if r.get("type")])
     return out
 
 

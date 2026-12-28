@@ -19,7 +19,7 @@ PATH = "catalog-info.yaml"
 CAPABILITIES = "valxel.io/capabilities"
 
 # Backstage component types by repo role (free strings in Backstage; these are its conventions).
-TYPES = {"provider": "service", "bff": "service", "event-worker": "service", "mcp-server": "service", "knowledge": "service", "reporting": "service", "job": "job", "connector": "service", "document-intake": "service", "channel": "service", "code-sandbox": "service",
+TYPES = {"provider": "service", "bff": "service", "event-worker": "service", "mcp-server": "service", "knowledge": "service", "reporting": "service", "job": "job", "transform": "job", "workflow": "service", "ledger": "service", "search": "service", "realtime": "service", "api-edge": "service", "site": "website", "sdk": "library", "connector": "service", "document-intake": "service", "channel": "service", "code-sandbox": "service",
          "agent": "service", "consumer": "website", "mobile": "mobile-app", "library": "library",
          "acceptance": "test-suite"}
 
@@ -27,7 +27,7 @@ TYPES = {"provider": "service", "bff": "service", "event-worker": "service", "mc
 def owner_of(product) -> str:
     """The product owners' team as a Backstage group: the first G2 approver that is a team."""
     for who in (product.approvers or {}).get("g2") or []:
-        if "/" in who:
+        if "/" in who and not who.lower().startswith(("group:", "idp:")):  # a GitHub org/team
             return f"group:{who.split('/', 1)[1]}"
     return f"group:{product.product_id.lower()}"
 

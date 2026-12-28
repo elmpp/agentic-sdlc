@@ -9,6 +9,8 @@ creates and invites; a person matches one by their GitHub login or verified emai
     gates      per product, which groups approve each gate: approvers "group:<workspace>/<group>"
                added to the product's own (product.yaml), versioned, and pinned by each feature
                when it starts (pins["groups"]), as governance is pinned by commit
+    support    per product, which groups may open its agent traces in MLflow (valxel_sdlc.support):
+               none until an admin grants it, versioned
     audit      every change: who, when, what
 
 Membership is read on every request, so a member removed from a group can't approve on their next
@@ -22,6 +24,7 @@ import json
 import re
 import secrets
 import threading
+import time
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -31,8 +34,10 @@ from . import append_only
 
 ROLES = ("viewer", "member", "approver", "admin", "owner")
 GATES = ("g0", "g1", "g2", "g3", "g4", "g5", "g6", "security", "oncall")
-DEFAULT_GROUPS = ("Product", "Design", "Architecture", "Security", "Release", "On-call")
+DEFAULT_GROUPS = ("Product", "Design", "Architecture", "Security", "Release", "On-call", "Support")
 STATUSES = ("invited", "active", "suspended")
+PAUSE_CACHE_S = 10  # how long a process trusts its answer to "is this workspace paused?"
+_paused_cache: dict[str, tuple[float, dict | None]] = {}
 
 
 class WorkspaceError(ValueError):
@@ -265,6 +270,48 @@ class Workspaces:
                                actor=actor)
         return ws
 
+    # ------------------------------------------------------------- the kill switch (fix 8)
+    def pause(self, workspace: str, *, actor: str, reason: str) -> dict:
+        """Stop the tool's agents in this workspace and keep them stopped (ADR 0008, fix 8): no new
+        agent session starts, running ones are ended at their next step or keep-alive, and gate
+        decisions are held. People keep reading. Resumed only by resume()."""
+        ws = self.get(workspace)
+        if not ws:
+            raise WorkspaceError(f"No workspace {workspace}")
+        if not reason.strip():
+            raise WorkspaceError("Say why the workspace is paused: the people in it see the reason")
+        if not ws.get("paused"):
+            ws = {**ws, "paused": {"at": now(), "by": actor, "reason": reason.strip()[:300]}}
+            self.store.put("workspace", workspace, "", ws)
+            self.store.audit(workspace, actor, "workspace.pause", {"reason": reason.strip()[:300]})
+        _paused_cache.pop(workspace, None)
+        return ws
+
+    def resume(self, workspace: str, *, actor: str, reason: str) -> dict:
+        ws = self.get(workspace)
+        if not ws:
+            raise WorkspaceError(f"No workspace {workspace}")
+        if not reason.strip():
+            raise WorkspaceError("Say why the workspace is resumed")
+        if ws.get("paused"):
+            ws = {k: v for k, v in ws.items() if k != "paused"}
+            self.store.put("workspace", workspace, "", ws)
+            self.store.audit(workspace, actor, "workspace.resume", {"reason": reason.strip()[:300]})
+        _paused_cache.pop(workspace, None)
+        return ws
+
+    def paused(self, workspace: str) -> dict | None:
+        """{at, by, reason} while the workspace is paused, else None. Read at most every PAUSE_CACHE_S
+        seconds per process: checked on every session step."""
+        if not workspace:
+            return None
+        hit = _paused_cache.get(workspace)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        got = (self.get(workspace) or {}).get("paused") or None
+        _paused_cache[workspace] = (time.monotonic() + PAUSE_CACHE_S, got)
+        return got
+
     def set_plan(self, workspace: str, plan: str, *, actor: str) -> dict:
         """A hosted workspace moves between Lite and Full (valxel_sdlc.billing). Self-hosted isn't a
         hosted workspace's plan: that's installing Valxel yourself."""
@@ -281,10 +328,37 @@ class Workspaces:
             self.store.audit(workspace, actor, "workspace.plan", {"plan": plan})
         return ws
 
+    def set_cloud_accounts(self, workspace: str, value: str, *, cloud: str, actor: str) -> dict:
+        """The workspace's two shared accounts (cloud/onboarding.py), where every product that shares
+        runs: 'non-production: <id>, production: <id>, region: <region>', or '' to clear them."""
+        from .cloud import onboarding
+
+        ws = self.get(workspace)
+        if not ws:
+            raise WorkspaceError(f"No workspace {workspace}")
+        if not value.strip():
+            ws = {k: v for k, v in ws.items() if k != "cloud_accounts"}
+        else:
+            got, why = onboarding.parse(cloud, value)
+            if not got:
+                raise WorkspaceError(why)
+            ws = {**ws, "cloud_accounts": {**got["accounts"], "region": got["region"]}}
+        self.store.put("workspace", workspace, "", ws)
+        self.store.audit(workspace, actor, "workspace.cloud_accounts", {"cloud_accounts": ws.get("cloud_accounts")})
+        return ws
+
     def ensure(self, workspace: str, actor: str = "valxel") -> dict:
         """The workspace, created (no owner) the first time a product names it: existing deployments
         become workspaces with nothing else changed."""
-        return self.get(workspace) or self.create(workspace, name=workspace, actor=actor, plan="self-hosted")
+        ws = self.get(workspace)
+        if ws is None:
+            return self.create(workspace, name=workspace, actor=actor, plan="self-hosted")
+        for g in DEFAULT_GROUPS:  # a default group added since the workspace was made (Support)
+            if self.group(workspace, slug(g)) is None:
+                self.store.put("group", workspace, slug(g), {"workspace": workspace, "slug": slug(g), "name": g,
+                                                             "members": []})
+                self.store.audit(workspace, actor, "group.create", {"group": slug(g), "default": True})
+        return ws
 
     def bootstrap_owner(self, workspace: str, who: dict, *, actor: str = "valxel-cli") -> dict:
         """An owner for a workspace that has none (an existing deployment's): created if missing, in
@@ -420,6 +494,31 @@ class Workspaces:
 
     # ------------------------------------------------------------------ who someone is
 
+    def link_github(self, *, login: str, email: str, github_login: str, github_id: int) -> list[dict]:
+        """The signed-in person's own GitHub account, as GitHub confirmed it (never typed in), on each
+        of their memberships: what lets their approvals in GitHub count (valxel_sdlc.cloud_access).
+        Refused when that GitHub account is already another member's in a workspace."""
+        if not github_login or not github_id:
+            raise WorkspaceError("GitHub didn't say which account this is; link it again")
+        mine = self.memberships(login, email)
+        if not mine:
+            raise WorkspaceError("You aren't a member of a workspace yet")
+        for m in mine:
+            for other in self.store.list("member", m["workspace"]):
+                if other["id"] != m["id"] and (other.get("github_login", "").lower() == github_login.lower()
+                                               or other.get("github_id") == int(github_id)):
+                    raise WorkspaceError(f"{github_login} is already another member's GitHub account in "
+                                         f"{m['workspace']}; ask an admin")
+        out = []
+        for m in mine:
+            cur = self.store.get("member", m["workspace"], m["id"]) or m
+            linked = {**cur, "github_login": github_login, "github_id": int(github_id), "updated": now()}
+            self.store.put("member", m["workspace"], m["id"], linked)
+            self.store.audit(m["workspace"], login, "member.link_github",
+                             {"member": m["id"], "github_login": github_login, "was": cur.get("github_login", "")})
+            out.append(self._public(linked))
+        return out
+
     def memberships(self, login: str, email: str = "") -> list[dict]:
         """The person's active memberships, in every workspace (by GitHub login or verified email)."""
         login, email = login.lower(), email.lower()
@@ -467,6 +566,10 @@ class Workspaces:
                 if any(group in gs for gs in (self.mapping(pid) or {}).get("gates", {}).values())]
         if used:
             raise WorkspaceError(f"{group} approves gates on {', '.join(used)}: change those first")
+        traces = [scope for scope in (workspace, *self.products(workspace))
+                  if group in self.support(scope).get("mlflow_groups", [])]
+        if traces:
+            raise WorkspaceError(f"{group} may open agent traces on {', '.join(traces)}: change that first")
         self.store.delete("group", workspace, group)
         self.store.audit(workspace, actor, "group.delete", {"group": group})
 
@@ -499,6 +602,35 @@ class Workspaces:
                  "gates": {g: sorted(set(v)) for g, v in gates.items() if v}, "by": actor, "at": now()}
             self.store.put("gates", ws, f"{product_id}:{m['version']:06d}", m)
         self.store.audit(ws, actor, "gates.set", {"product": product_id, "version": m["version"], "gates": m["gates"]})
+        return m
+
+    # ------------------------------------------------------------------ support access
+
+    def support(self, scope: str) -> dict:
+        """Who may open an MLflow's agent traces, latest version. An MLflow belongs to clusters: the
+        workspace's shared pair (scope: the workspace id), or a product's own (scope: its id, for
+        products that don't share, as PHI and payments never do). Empty until an admin grants it."""
+        ws = scope if self.get(scope) else self.workspace_of(scope)
+        stored = self.store.list("support", ws) if ws else []
+        versions = [m for m in stored if m.get("scope", m.get("product")) == scope]
+        latest = max(versions, key=lambda m: m["version"]) if versions else {"mlflow_groups": [], "version": 0}
+        return {**latest, "scope": scope}
+
+    def set_support(self, scope: str, *, mlflow_groups: list[str], actor: str) -> dict:
+        ws = scope if self.get(scope) else self.workspace_of(scope)
+        if not ws:
+            raise WorkspaceError(f"Unknown workspace or product {scope}")
+        have = {g["slug"] for g in self.groups(ws)}
+        missing = sorted(set(mlflow_groups) - have)
+        if missing:
+            raise WorkspaceError(f"No such groups: {', '.join(missing)}")
+        with self._lock:
+            cur = self.support(scope)
+            m = {"scope": scope, "version": cur["version"] + 1, "mlflow_groups": sorted(set(mlflow_groups)),
+                 "by": actor, "at": now()}
+            self.store.put("support", ws, f"{scope}:{m['version']:06d}", m)
+        self.store.audit(ws, actor, "support.set", {"scope": scope, "version": m["version"],
+                                                    "mlflow_groups": m["mlflow_groups"]})
         return m
 
     def approvers(self, product_id: str, version: int | None = None) -> dict[str, list[str]]:

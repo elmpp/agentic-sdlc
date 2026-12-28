@@ -5,11 +5,12 @@ existing repo will not do. The evaluator checks the proposal against config/repo
 approves it with the rest of the architecture. After G3 and G4, the provision step creates each
 repo in the product's org and applies the standards, so the rest of the pipeline works on it:
 
-  repo from the role's template -> the component's name in the files the template lists
-  (.valxel/identity) -> merge settings -> security features (dependency graph, Dependabot,
-  secret scanning with push protection, CodeQL default setup) -> CODEOWNERS -> team access from
-  the gate approvers -> topics and custom properties -> branch ruleset with required reviews and
-  checks -> OpenChoreo component -> a governance PR registering the repo.
+  repo from the role's template -> the template's example feature out (.valxel/examples.yaml) ->
+  the component's name in the files the template lists (.valxel/identity) -> merge settings ->
+  security features (dependency graph, Dependabot, secret scanning with push protection, CodeQL
+  default setup) -> CODEOWNERS -> team access from the gate approvers -> topics and custom
+  properties -> branch ruleset with required reviews and checks -> OpenChoreo component -> a
+  governance PR registering the repo.
 
 Every step is safe to repeat. Until the governance PR merges, the feature carries the new repos
 itself (Services.feature_snapshot), so its change set, risk tier and delivery include them.
@@ -18,176 +19,27 @@ itself (Services.feature_snapshot), so its change set, risk tier and delivery in
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from pathlib import Path
 
 import yaml
 
-from .repo_roles import ROLES
-
-PERMISSIONS = ("pull", "triage", "push", "maintain", "admin")
-
-
-@dataclass(frozen=True)
-class RepoStandards:
-    naming: dict = field(default_factory=dict)
-    defaults: dict = field(default_factory=dict)
-    roles: dict = field(default_factory=dict)
-    floors: dict = field(default_factory=dict)
-    platform_repos: dict = field(default_factory=dict)  # repo -> {kind, role?, product?, required_checks?}
-
-
-def load_standards(path: Path) -> RepoStandards:
-    if not path.exists():
-        return RepoStandards()
-    raw = yaml.safe_load(path.read_text()) or {}
-    return RepoStandards(naming=dict(raw.get("naming") or {}), defaults=dict(raw.get("defaults") or {}),
-                         roles=dict(raw.get("roles") or {}), floors=dict(raw.get("floors") or {}),
-                         platform_repos=dict(raw.get("platform_repos") or {}))
-
-
-def effective_standards(std: RepoStandards, data_class: str, overrides: dict | None,
-                        problems: list[str] | None = None) -> dict:
-    """Platform defaults, the data-class floor, then the product's tightening. Products may set
-    their own templates and add required checks; they may not lower required approvals or turn
-    off a security feature."""
-    problems = problems if problems is not None else []
-    out = {"defaults": yaml.safe_load(yaml.safe_dump(std.defaults)) or {},
-           "roles": yaml.safe_load(yaml.safe_dump(std.roles)) or {}}
-    rs = out["defaults"].setdefault("ruleset", {})
-    floor = std.floors.get(data_class, {})
-    if floor.get("required_approvals"):
-        rs["required_approvals"] = max(int(rs.get("required_approvals", 0)), int(floor["required_approvals"]))
-    o = overrides or {}
-    unknown = set(o) - {"templates", "required_approvals", "extra_required_checks", "team_access", "security"}
-    if unknown:
-        problems.append(f"repo_standards has unknown keys {sorted(unknown)}")
-    if "required_approvals" in o:
-        if int(o["required_approvals"]) < int(rs.get("required_approvals", 0)):
-            problems.append(f"repo_standards.required_approvals {o['required_approvals']} is below the platform's "
-                            f"{rs.get('required_approvals')}")
-        else:
-            rs["required_approvals"] = int(o["required_approvals"])
-    for role, template in (o.get("templates") or {}).items():
-        if role not in ROLES:
-            problems.append(f"repo_standards.templates.{role} is not a repo role")
-        else:
-            out["roles"].setdefault(role, {})["template"] = str(template)
-    for check in o.get("extra_required_checks") or []:
-        for role in out["roles"].values():
-            role["required_checks"] = list(dict.fromkeys([*role.get("required_checks", []), str(check)]))
-    for key, value in (o.get("security") or {}).items():
-        if out["defaults"].get("security", {}).get(key) and not value:
-            problems.append(f"repo_standards.security.{key} cannot be turned off")
-        else:
-            out["defaults"].setdefault("security", {})[key] = bool(value)
-    for team_gate, perm in (o.get("team_access") or {}).items():
-        if perm not in PERMISSIONS:
-            problems.append(f"repo_standards.team_access.{team_gate} must be one of {list(PERMISSIONS)}")
-        else:
-            out["defaults"].setdefault("team_access", {})[team_gate] = perm
-    return out
-
-
-def prefix_of(product) -> str:
-    if getattr(product, "repo_prefix", ""):
-        return product.repo_prefix
-    names = [r.name.split("/", 1)[1] for r in product.repos]
-    return names[0].split("-", 1)[0] + "-" if names else ""
-
-
-def naming_policy(std: RepoStandards, product) -> dict:
-    """What the evaluator needs to check proposals, as plain data (it travels in phase state)."""
-    return {"org": product.org, "prefix": prefix_of(product), "pattern": std.naming.get("pattern") or r"^[a-z][a-z0-9-]+$",
-            "max_length": int(std.naming.get("max_length") or 100), "roles": sorted(std.roles)}
-
-
-def check_proposal(policy: dict, proposals: list[dict], existing: set[str]) -> list[str]:
-    """Evaluator findings for the HLD's new repos."""
-    out = []
-    pattern = re.compile(policy["pattern"])
-    max_len = policy["max_length"]
-    prefix = policy["prefix"]
-    seen = set()
-    for p in proposals:
-        org, _, name = p["name"].partition("/")
-        if org != policy["org"]:
-            out.append(f"New repo {p['name']} must be created in {policy['org']}, the product's own organization")
-        if p["name"] in existing:
-            out.append(f"New repo {p['name']} already exists; list it under Affected repos instead")
-        if p["name"] in seen:
-            out.append(f"New repo {p['name']} is listed twice")
-        seen.add(p["name"])
-        if not pattern.match(name) or len(name) > max_len:
-            out.append(f"New repo name {name!r} must match {pattern.pattern} and be at most {max_len} characters")
-        if prefix and not name.startswith(prefix):
-            out.append(f"New repo name {name!r} must start with the product prefix {prefix!r}")
-        if p["role"] not in policy["roles"]:
-            out.append(f"New repo {p['name']} has role {p['role']!r}; the platform has templates for {policy['roles']}")
-        if not p.get("adr"):
-            out.append(f"New repo {p['name']} needs an ADR that says why an existing repo will not do")
-        if not p.get("purpose"):
-            out.append(f"New repo {p['name']} needs a one-line purpose")
-    return out
-
-
-def _fmt(value, ctx: dict):
-    if isinstance(value, str):
-        return value.format(**ctx)
-    if isinstance(value, list):
-        return [_fmt(v, ctx) for v in value]
-    if isinstance(value, dict):
-        return {k: _fmt(v, ctx) for k, v in value.items()}
-    return value
-
-
-def plan(product, proposal: dict, standards: dict) -> dict:
-    """Everything the provisioner will apply to one repo, resolved to concrete values."""
-    d, role = standards["defaults"], standards["roles"].get(proposal["role"], {})
-    ctx = {"product": product.product_id.lower(), "role": proposal["role"], "data_class": product.data_class}
-    teams = {}
-    for gate, perm in (d.get("team_access") or {}).items():
-        for approver in product.approvers.get(gate, []):
-            if "/" in approver:  # teams only; individual logins get access through their teams
-                slug = approver.split("/", 1)[1]
-                if PERMISSIONS.index(perm) > PERMISSIONS.index(teams.get(slug, "pull")) or slug not in teams:
-                    teams[slug] = perm
-    codeowners = ["# Generated by the Valxel SDLC from the approvers in the product's governance repo."]
-    leads = [a for a in product.approvers.get("g5", []) if "/" in a]
-    sec = [a for a in product.approvers.get("security", []) if "/" in a]
-    if leads:
-        codeowners.append("* " + " ".join(f"@{a}" for a in leads))
-    for path in product.high_risk_paths:
-        owners = sec or leads
-        if owners:
-            codeowners.append(f"/{path.strip('/')}/ " + " ".join(f"@{a}" for a in owners))
-    return {
-        "repo": proposal["name"], "role": proposal["role"], "purpose": proposal.get("purpose", ""),
-        "template": role.get("template"), "visibility": d.get("visibility", "public"),
-        "default_branch": d.get("default_branch", "main"), "merge": dict(d.get("merge") or {}),
-        "features": dict(d.get("features") or {}), "is_template": None,
-        "tag_ruleset": dict(d.get("tag_ruleset") or {}), "files": list(d.get("files") or []),
-        "managed_files": dict(d.get("managed_files") or {}),
-        "security": dict(d.get("security") or {}), "ruleset": {**(d.get("ruleset") or {}),
-                                                              "required_checks": list(role.get("required_checks") or [])},
-        "teams": teams, "codeowners": "\n".join(codeowners) + "\n",
-        "topics": [t.lower() for t in _fmt(list(d.get("topics") or []), ctx)],
-        "properties": _fmt(dict(d.get("properties") or {}), ctx),
-        "openchoreo": role.get("openchoreo"),
-    }
-
+# The rules (standards, naming, the proposal check, the plan) are the core's: repo_policy.py.
+from .repo_policy import (  # noqa: F401  (re-exported: delivery reads them from here too)
+    PERMISSIONS,
+    RepoStandards,
+    check_proposal,
+    component_name,
+    effective_standards,
+    load_standards,
+    naming_policy,
+    plan,
+    prefix_of,
+)
 
 # A template lists, one path per line, the files that carry its own name (the Workload's name, the
 # app's name, the component its error reports are tagged with). A new repo gets its component's name
 # in each, so its Workload, logs, traces and error reports name it, and its alerts and errors are
 # routed to it (ops/signals.py resolve_product).
 IDENTITY_FILE = ".valxel/identity"
-
-
-def component_name(product, repo: str) -> str:
-    """The repo's OpenChoreo component name: runtime.components, else the repo's short name."""
-    named = ((product.runtime or {}).get("components") or {}).get(repo)
-    return str(named or repo.split("/", 1)[-1])
 
 
 def give_identity(gh, repo: str, template: str, component: str, branch: str, feature_id: str) -> str:
@@ -205,6 +57,31 @@ def give_identity(gh, repo: str, template: str, component: str, branch: str, fea
                     message=f"{feature_id}: name the component {component}")
         changed.append(path)
     return f"named {component} in {', '.join(changed)}" if changed else f"no file names {old}"
+
+
+# A template keeps a small example feature, so its own checks (security, contracts, conformance,
+# perf) have something to exercise. A repo made from it starts without it: each file listed under
+# `remove` goes, and each under `replace` gets its starting version (`<path>: <source in the
+# template>`), so the first feature's coder writes the product's code instead of deleting ours.
+from .template_contract import EXAMPLES_FILE  # noqa: E402  (the core's; the contract checks the same list)
+
+
+def drop_examples(gh, repo: str, branch: str, feature_id: str) -> str:
+    """Remove the template's example feature from a new repo, then the list and starting versions."""
+    raw = gh.get_file(repo=repo, path=EXAMPLES_FILE, ref="")
+    if raw is None:
+        return "the template has no example to remove"
+    spec = yaml.safe_load(raw) or {}
+    remove, replace = list(spec.get("remove") or []), dict(spec.get("replace") or {})
+    msg = f"{feature_id}: start without the template's example"
+    for path, source in replace.items():
+        text = gh.get_file(repo=repo, path=source, ref="")
+        if text is None:  # a broken list must not leave half an example behind silently
+            raise ValueError(f"{EXAMPLES_FILE}: {source} (the start of {path}) doesn't exist")
+        gh.put_file(repo=repo, branch=branch, path=path, content=text, message=msg)
+    for path in [*remove, *replace.values(), EXAMPLES_FILE]:
+        gh.delete_file(repo=repo, branch=branch, path=path, message=msg)
+    return f"removed the example: {len(remove)} files gone, {len(replace)} at their starting version"
 
 
 # Files that belong to the template, not to the repos made from it: the templates are MIT licensed
@@ -265,7 +142,9 @@ class RepoProvisioner:
         ok = step("create", lambda: gh.create_repo(repo=repo, template=p["template"], private=p["visibility"] != "public",
                                                    description=p["purpose"]))
         if ok and p.get("template"):
-            ok = step("identity", lambda: give_identity(gh, repo, p["template"], component_name(product, repo),
+            # Before identity: a starting version carries the template's name too.
+            ok = step("examples", lambda: drop_examples(gh, repo, p["default_branch"], feature_id))
+            ok = ok and step("identity", lambda: give_identity(gh, repo, p["template"], component_name(product, repo),
                                                         p["default_branch"], feature_id))
             ok = ok and step("template_files", lambda: drop_template_files(gh, repo, p["default_branch"], feature_id))
         ok = ok and step("settings", lambda: gh.update_repo(repo=repo, merge=p["merge"], default_branch=p["default_branch"],
@@ -316,10 +195,17 @@ class RepoProvisioner:
 
 
 def component_parameters(oc: dict, data_class: str, role: str = "") -> dict:
-    """The component type's parameters the role sets: the repo's role, which its pods carry as
-    `valxel.io/role` for the network policies (platform/openchoreo/component-types.yaml); and for an
-    agent, how isolated its pods run (repos.yaml `isolation` per data class: gvisor for PHI and
-    payments, standard otherwise)."""
+    """The component type's parameters the role sets (platform/openchoreo/component-types.yaml):
+    the repo's role, which its pods carry as `valxel.io/role` for the network policies; the
+    product's data class, which every span carries so the collectors keep content out of stores it
+    may not reach; where the data plane scrapes its metrics (repos.yaml `openchoreo.metrics`:
+    `port`, `path`, `scrape`); and for an agent, how isolated its pods run (repos.yaml `isolation`
+    per data class: gvisor for PHI and payments, standard otherwise)."""
     iso = oc.get("isolation")
+    raw = oc.get("metrics")
+    metrics: dict = raw if isinstance(raw, dict) else {}
+    keys = {"scrape": "metricsScrape", "port": "metricsPort", "path": "metricsPath"}
     return {**({"role": role} if role else {}),
+            **({"dataClass": data_class} if data_class else {}),
+            **{keys[k]: v for k, v in metrics.items() if k in keys},
             **({"isolation": iso.get(data_class, "standard")} if isinstance(iso, dict) else {})}

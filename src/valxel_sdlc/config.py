@@ -4,6 +4,7 @@ org's governance repo; see valxel_sdlc.governance."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from dataclasses import dataclass, field
@@ -18,20 +19,20 @@ def _repo_root() -> Path:
     return Path(env) if env else Path(__file__).resolve().parents[2]
 
 
-def default_config_dir() -> Path:
-    """The tool's own config directory, when the deployment doesn't name one (VALXEL_CONFIG_DIR).
+def _own_dir(checkout: Path, packaged: str) -> Path:
+    """A directory of the tool's own files: the checkout's, or, in a wheel with no repository around
+    it, the copy shipped inside the package (pyproject's force-include). Without that copy a
+    non-editable install raises FileNotFoundError on the first config read."""
+    shipped = Path(__file__).resolve().parent / packaged
+    if not checkout.is_dir() and shipped.is_dir():
+        return shipped
+    return checkout  # nothing shipped: let the caller fail naming the path it wanted
 
-    A checkout reads the repository's `config/`. A wheel has no repository around it, so the same
-    files ship inside the package as `valxel_sdlc/_config` (pyproject's force-include) and that copy
-    is read instead; without it, a non-editable install raises FileNotFoundError on the first config
-    read."""
-    root = _repo_root() / "config"
-    if root.is_dir():
-        return root
-    packaged = Path(__file__).resolve().parent / "_config"
-    if packaged.is_dir():
-        return packaged
-    return root  # nothing shipped: let the caller fail naming the path it wanted
+
+def tool_config_dir() -> Path:
+    """The tool's own `config/` (golden path, template contract, example registry), not what steers
+    the agents (default_config_dir)."""
+    return _own_dir(_repo_root() / "config", "_config")
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,9 @@ class RepoPointer:
     org: str
     repo: str
     ref: str = "main"
+    # Governance only (ADR 0018): a new commit a share of new features pin first, before `ref` moves to it.
+    canary_ref: str = ""
+    canary_percent: int = 0
 
     @property
     def full_name(self) -> str:
@@ -162,6 +166,18 @@ class RegistryEntry:
     data_class: str
     workspace: str
     kind: str = "product"
+    # The workspace's domain map entry this product came from (estate-governance/domains/<id>.yaml);
+    # "" in a workspace with one domain and no estate (valxel_sdlc.estate).
+    domain: str = ""
+
+
+@dataclass(frozen=True)
+class WorkspaceEntry:
+    """What the registry says about a workspace itself: where its estate repo is, once it has more
+    than one domain (valxel_sdlc.estate). A workspace without an entry has one domain and no estate."""
+
+    workspace: str
+    estate: RepoPointer | None = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +285,8 @@ class Settings:
     # heading, with a note naming what was left out (gateway.prompt.fit). `reserve` is the room a
     # role's model must have left for the task, its tool results and the reply.
     context_caps: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_CONTEXT_CAPS))
+    # Room past those caps for the roles it names (models.yaml `adaptive_context`): valxel_sdlc.context_budget.
+    adaptive_context: Any = None
     tools: ToolsConfig = field(default_factory=ToolsConfig)
     quality: Any = None  # valxel_sdlc.quality.QualityConfig
     repos: Any = None  # valxel_sdlc.provisioning.RepoStandards
@@ -278,6 +296,11 @@ class Settings:
     skills_dir: str = ""
     # Product inception: {starters: [...], council: [...], budget_usd} (registry.yaml `inception`).
     inception: dict = field(default_factory=dict)
+    # Workspaces with an estate (registry.yaml `workspaces`): valxel_sdlc.estate.
+    workspaces: dict[str, WorkspaceEntry] = field(default_factory=dict)
+    # Where the registry was read from, and the last version seen: valxel_sdlc.registry_reload re-reads it.
+    registry_file: Path | None = None
+    registry_seen: str = ""
     # The platform's default alert rules; unset, alert-rules.yaml next to the AWS catalog.
     platform_alert_rules_path: str = ""
     # Tiers, headroom and starting throughput for capacity plans; unset, capacity.yaml next to the AWS catalog.
@@ -296,6 +319,9 @@ class Settings:
     subscription_max_sessions: int = 2
     # The `ANTHROPIC_BASE_URL` pass-through proxy for subscription sessions (VALXEL_CLAUDE_PROXY_URL).
     claude_proxy_url: str = ""
+    # Observability templates for G4 (ADR 0013); unset, observability.yaml next to the AWS catalog.
+    platform_observability_path: str = ""
+    platform_evals_path: str = ""
 
     def __post_init__(self) -> None:
         folder = self.platform_resources_path.rsplit("/", 1)[0] if "/" in self.platform_resources_path else ""
@@ -305,6 +331,10 @@ class Settings:
             self.platform_capacity_path = f"{folder}/capacity.yaml" if folder else "capacity.yaml"
         if not self.platform_error_tracking_path:
             self.platform_error_tracking_path = f"{folder}/error-tracking.yaml" if folder else "error-tracking.yaml"
+        if not self.platform_observability_path:
+            self.platform_observability_path = f"{folder}/observability.yaml" if folder else "observability.yaml"
+        if not self.platform_evals_path:
+            self.platform_evals_path = f"{folder}/evals.yaml" if folder else "evals.yaml"
         if not self.platform_remediation_path:
             self.platform_remediation_path = f"{folder}/remediation.yaml" if folder else "remediation.yaml"
 
@@ -333,12 +363,81 @@ class Settings:
 DEFAULT_CONTEXT_CAPS = {"L2": 15000, "L3": 8000, "L4": 10000, "L5": 25000, "reserve": 64000}
 
 
+# What steers the agents, besides personas/: only in the config (sdlc-config), never the tool's own.
+STEERING = ("models.yaml", "inception.yaml", "plugins.yaml", "knowledge.yaml", "tools.yaml", "evals.yaml")
+
+
+def default_config_dir() -> Path:
+    """What steers the agents (personas, models, rubrics...): VALXEL_CONFIG_DIR (the pinned config
+    image's files), or the sdlc-config checkout pinned beside the code (ADR 0018). It's the only copy."""
+    env = os.environ.get("VALXEL_CONFIG_DIR")
+    return Path(env) if env else _own_dir(_repo_root() / "sdlc-config" / "config", "_sdlc_config")
+
+
+def registry_path(cfg_dir: Path | str) -> Path:
+    """Which products exist: VALXEL_REGISTRY_FILE (the deployment's registry repo, mounted), or else
+    the tool's example registry."""
+    env = os.environ.get("VALXEL_REGISTRY_FILE", "")
+    return Path(env) if env else config_file(cfg_dir, "registry.yaml")
+
+
 def config_file(cfg_dir: Path | str, name: str) -> Path:
     """A config file from the deployment's directory (VALXEL_CONFIG_DIR), or, when the deployment
     doesn't override it, the tool's own default. A deployment keeps only what it changes (its
     registry, its models), so it never carries a stale copy of the golden path or the contract."""
     path = Path(cfg_dir) / name
-    return path if path.exists() else default_config_dir() / name
+    if path.exists():
+        return path
+    if name in STEERING:  # one copy, in the config (ADR 0018): never a quiet stand-in
+        raise FileNotFoundError(f"{path} is missing: what steers the agents comes only from the config (sdlc-config)")
+    return tool_config_dir() / name
+
+
+def _percent(pid: str, p: dict) -> int:
+    n = p.get("canary_percent", 0)
+    if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= 100 or (n and not p.get("canary_ref")):
+        raise ValueError(f"registry: {pid}'s canary_percent must be a whole number 0-100, with a canary_ref")
+    return n
+
+
+def registry_parts(reg: dict) -> dict[str, Any]:
+    """What the tool takes from a registry: its products and shared lanes, workspaces, platform limits
+    and inception settings. The registry can change while the tool runs (valxel_sdlc.registry_reload)."""
+    lim = reg.get("limits", {})
+    registry = {
+        pid: RegistryEntry(
+            product_id=pid,
+            governance=RepoPointer(org=p["org"], repo=p.get("repo", f"{pid.lower()}-governance"), ref=p.get("ref", "main"),
+                                   canary_ref=str(p.get("canary_ref") or ""), canary_percent=_percent(pid, p)),
+            data_class=p["data_class"],
+            workspace=p["workspace"],
+            kind=p.get("kind", "product"),
+            domain=str(p.get("domain") or ""),
+        )
+        for pid, p in reg["products"].items()
+    }
+    workspaces = {}
+    for ws, w in (reg.get("workspaces") or {}).items():
+        e = (w or {}).get("estate")
+        ptr = None
+        if e:
+            ptr = RepoPointer(org=e["org"], repo=e.get("repo", "estate-governance"), ref=e.get("ref", "main"))
+        workspaces[ws] = WorkspaceEntry(workspace=ws, estate=ptr)
+    limits = Limits(
+        min_critic_threshold=float(lim.get("min_critic_threshold", 0.75)),
+        max_loops=int(lim.get("max_loops", 5)),
+        max_budget_usd=float(lim.get("max_budget_usd", 500)),
+        max_initiative_budget_usd=float(lim.get("max_initiative_budget_usd", 5000)),
+        required_gates=tuple(lim.get("required_gates", Limits.required_gates)),
+        takeover_after_revisions=int(lim.get("takeover_after_revisions", 2)),
+        max_gate_revisions=int(lim.get("max_gate_revisions", 3)),
+        separation_of_duties_gates=tuple(lim.get("separation_of_duties_gates", Limits.separation_of_duties_gates)),
+        separation_of_duties_data_classes=tuple(
+            lim.get("separation_of_duties_data_classes", Limits.separation_of_duties_data_classes)),
+        separation_of_duties_waiver=bool(lim.get("separation_of_duties_waiver", False)),
+    )
+    return {"registry": registry, "workspaces": workspaces, "limits": limits,
+            "inception": dict(reg.get("inception") or {})}
 
 
 def load_settings(
@@ -358,10 +457,12 @@ def load_settings(
             "settings kept with the secrets, read from VALXEL_SECRETS_DIR: %s; set them in the environment instead",
             ", ".join(moved))
     root = _repo_root()
-    cfg_dir = Path(config_dir or os.environ.get("VALXEL_CONFIG_DIR") or default_config_dir())
+    cfg_dir = Path(config_dir) if config_dir else default_config_dir()
     art_dir = Path(artifact_dir or os.environ.get("VALXEL_ARTIFACT_DIR") or root / ".artifacts")
 
-    reg = yaml.safe_load((cfg_dir / "registry.yaml").read_text())
+    reg_file = registry_path(cfg_dir)
+    reg_raw = reg_file.read_bytes()
+    reg = yaml.safe_load(reg_raw)
     models_raw = yaml.safe_load(config_file(cfg_dir, "models.yaml").read_text())
     gov = reg.get("governance", {})
     gov_root = Path(governance_root or os.environ.get("VALXEL_GOVERNANCE_ROOT") or gov.get("local_root", "examples/governance"))
@@ -369,17 +470,6 @@ def load_settings(
         gov_root = root / gov_root
 
     plat = reg["platform"]
-    lim = reg.get("limits", {})
-    registry = {
-        pid: RegistryEntry(
-            product_id=pid,
-            governance=RepoPointer(org=p["org"], repo=p.get("repo", f"{pid.lower()}-governance"), ref=p.get("ref", "main")),
-            data_class=p["data_class"],
-            workspace=p["workspace"],
-            kind=p.get("kind", "product"),
-        )
-        for pid, p in reg["products"].items()
-    }
     # Subscription lane (fork PR #2). Normalise the opt-in auth mode: an unrecognised value (e.g. a
     # typo like "subscriptio") surfaces as a warning and reverts to the metered gateway rather than
     # silently mis-routing.
@@ -388,6 +478,7 @@ def load_settings(
         logging.getLogger(__name__).warning(
             "VALXEL_CLAUDE_AUTH=%r not recognised; using 'gateway'", claude_auth)
         claude_auth = "gateway"
+    parts = registry_parts(reg)
     settings = Settings(
         mode=(mode or os.environ.get("VALXEL_MODE") or "stub").lower(),
         database_url=database_url if database_url is not None else (_secret("DATABASE_URL") or None),
@@ -398,41 +489,35 @@ def load_settings(
         github_api=os.environ.get("VALXEL_GITHUB_API") or gov.get("github_api", "https://api.github.com"),
         platform=RepoPointer(org=plat["org"], repo=plat["repo"], ref=plat.get("ref", "main")),
         platform_constitution_path=plat.get("constitution_path", "constitution.md"),
-        platform_resources_path=plat.get("resources_path", "aws-resources.yaml"),
+        platform_resources_path=plat.get("resources_path", "catalog.yaml"),
         platform_alert_rules_path=plat.get("alert_rules_path", ""),
         platform_capacity_path=plat.get("capacity_path", ""),
         platform_error_tracking_path=plat.get("error_tracking_path", ""),
         platform_remediation_path=plat.get("remediation_path", ""),
-        limits=Limits(
-            min_critic_threshold=float(lim.get("min_critic_threshold", 0.75)),
-            max_loops=int(lim.get("max_loops", 5)),
-            max_budget_usd=float(lim.get("max_budget_usd", 500)),
-            max_initiative_budget_usd=float(lim.get("max_initiative_budget_usd", 5000)),
-            required_gates=tuple(lim.get("required_gates", Limits.required_gates)),
-            takeover_after_revisions=int(lim.get("takeover_after_revisions", 2)),
-            max_gate_revisions=int(lim.get("max_gate_revisions", 3)),
-            separation_of_duties_gates=tuple(lim.get("separation_of_duties_gates", Limits.separation_of_duties_gates)),
-            separation_of_duties_data_classes=tuple(
-                lim.get("separation_of_duties_data_classes", Limits.separation_of_duties_data_classes)),
-            separation_of_duties_waiver=bool(lim.get("separation_of_duties_waiver", False)),
-        ),
-        registry=registry,
+        platform_observability_path=plat.get("observability_path", ""),
+        platform_evals_path=plat.get("evals_path", ""),
+        limits=parts["limits"],
+        registry=parts["registry"],
         roles={name: RoleConfig(**spec) for name, spec in models_raw["roles"].items()},
         data_classes={n: list(s["allowed_providers"]) for n, s in models_raw["data_classes"].items()},
         providers={n: ProviderConfig(name=n, **(p or {})) for n, p in (models_raw.get("providers") or {}).items()},
         prices={m: tuple(float(x) for x in v) for m, v in (models_raw.get("prices") or {}).items()},
         context_windows={m: int(v) for m, v in (models_raw.get("context_windows") or {}).items()},
         context_caps={**DEFAULT_CONTEXT_CAPS, **{k: int(v) for k, v in (models_raw.get("context_caps") or {}).items()}},
+        adaptive_context=_load_adaptive(models_raw),
         tools=load_tools(config_file(cfg_dir, "tools.yaml")),
         quality=_load_quality(config_file(cfg_dir, "quality.yaml")),
         knowledge=_load_knowledge(config_file(cfg_dir, "knowledge.yaml")),
         repos=_load_repos(config_file(cfg_dir, "repos.yaml")),
         plugins=_load_plugins(config_file(cfg_dir, "plugins.yaml")),
         skills_dir=os.environ.get("VALXEL_SKILLS_DIR", ""),
-        inception=dict(reg.get("inception") or {}),
         claude_auth=claude_auth or "gateway",
         subscription_max_sessions=int(os.environ.get("VALXEL_SUBSCRIPTION_MAX_SESSIONS") or 2),
         claude_proxy_url=os.environ.get("VALXEL_CLAUDE_PROXY_URL", ""),
+        inception=parts["inception"],
+        workspaces=parts["workspaces"],
+        registry_file=reg_file,
+        registry_seen=hashlib.sha256(reg_raw).hexdigest(),
     )
     from .models import validate
 
@@ -440,8 +525,14 @@ def load_settings(
     return settings
 
 
+def _load_adaptive(models_raw: dict):
+    from .context_budget import load
+
+    return load(models_raw.get("adaptive_context"), models_raw["roles"])
+
+
 def _load_repos(path: Path):
-    from .provisioning import load_standards
+    from .repo_policy import load_standards
 
     return load_standards(path)
 
@@ -464,12 +555,48 @@ def _load_quality(path: Path):
     return load_quality(path)
 
 
-def config_version(settings) -> str:
-    """A short fingerprint of what shapes agents' work: role models and runtimes, and how the
-    critic decides and retries revise. Every ledger row carries it, so results trace to settings."""
-    import hashlib
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
+
+
+def _role_parts(settings, name: str) -> dict:
+    """What shapes one role's work: its model, runtime, limits, fallbacks and second opinions; the
+    persona it runs with (from the same loader the agents use); the skills its phases load; the
+    format contract its documents follow; and the checklist the critic scores them against."""
+    from dataclasses import asdict
+
+    from .agents import formats
+    from .agents.context import base_role, persona, skill_path
+    from .agents.roles import PHASE_SPECS
+    from .evaluators.rubrics import RUBRICS
+
+    base = base_role(name)
+    specs = [s for s in PHASE_SPECS.values() if s.role == base]
+    skills = sorted({k for s in specs for k in s.skills} | ({k for s in PHASE_SPECS.values() for k in s.critic_skills}
+                                                             if base == "critic" else set()))
+    skills_dir = getattr(settings, "skills_dir", "") or None
+    try:
+        text = persona.__wrapped__(name)  # what runs, not a cached copy
+    except FileNotFoundError:
+        text = ""
+    return {"role": asdict(settings.roles[name]),
+            "persona": hashlib.sha256(text.encode()).hexdigest(),
+            "contracts": {s.phase: hashlib.sha256(formats.contract(s.phase).encode()).hexdigest() for s in specs},
+            "skills": {k: _digest(p) if (p := skill_path(k, skills_dir)) else "" for k in skills},
+            "rubrics": {s.phase: [(i.id, i.text, i.must) for i in RUBRICS.get(s.phase, ())] for s in specs}}
+
+
+def config_version(settings, roles=None) -> str:
+    """A short fingerprint of what shapes agents' work, so results trace to settings and history
+    under other settings isn't counted as this one's. It covers each role's model, runtime, limits,
+    persona, skills and rubrics, the tool and plugin settings every role shares, and how the critic
+    decides and retries revise. Every ledger row carries the whole one. With `roles`, only what
+    shapes those roles: gate confidence uses the roles behind its gate, so a change to another
+    role's prompt doesn't start its count over."""
     import json
 
-    roles = {k: [v.runtime, v.model] for k, v in sorted(settings.roles.items())}
-    blob = json.dumps({"roles": roles, "critic": "checklist", "retry": "revise"}, sort_keys=True)
-    return hashlib.sha1(blob.encode(), usedforsecurity=False).hexdigest()[:10]
+    names = sorted(settings.roles) if roles is None else sorted(set(roles) & set(settings.roles))
+    shared = {f: _digest(Path(settings.config_dir) / f) for f in ("tools.yaml", "plugins.yaml", "knowledge.yaml")}
+    blob = json.dumps({"roles": {n: _role_parts(settings, n) for n in names}, "shared": shared,
+                       "critic": "checklist", "retry": "revise"}, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:10]

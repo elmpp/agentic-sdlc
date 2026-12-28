@@ -18,8 +18,10 @@ import hashlib
 import json
 import re
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import Protocol
+
+from .firing import resolves, still_firing  # noqa: F401  (the core's; re-exported)
 
 SEVERITIES = ("sev1", "sev2", "sev3", "sev4")
 _ALERT_SEV = {"critical": "sev1", "page": "sev1", "high": "sev2", "error": "sev2", "major": "sev2",
@@ -53,6 +55,7 @@ def from_alertmanager(payload: dict) -> list[dict]:
             "detail": ann.get("description") or "",
             "fingerprint": f"prometheus:{a.get('fingerprint') or labels.get('alertname', '')}",
             "url": a.get("generatorURL") or "", "at": a.get("startsAt") or now(),
+            "seen": now(),  # Grafana resends a firing alert every repeat interval (ops/catch_up.py)
             "labels": {k: str(v) for k, v in labels.items()},
         })
     return out
@@ -248,6 +251,372 @@ def from_inspector(event: dict) -> list[dict]:
     }]
 
 
+
+def from_guardduty(event: dict) -> list[dict]:
+    """A threat Amazon GuardDuty found in an account, as EventBridge delivers it: activity, not a
+    known hole (that's Inspector). Runtime findings on an EKS workload or an ECS task name their
+    component; others (an access key, a bucket, the account) name none and are kept as unmatched
+    until someone maps them. Critical is sev1, high sev2; an archived finding resolves its signal.
+    shortcut: medium and low findings are left to GuardDuty's console; count them once tuned."""
+    if event.get("detail-type") != "GuardDuty Finding":
+        return []
+    d = event.get("detail") or {}
+    try:
+        score = float(d.get("severity") or 0)
+    except (TypeError, ValueError):
+        return []
+    if score < 7:
+        return []
+    res = d.get("resource") or {}
+    workload = ((res.get("kubernetesDetails") or {}).get("kubernetesWorkloadDetails") or {})
+    containers = (((res.get("ecsClusterDetails") or {}).get("taskDetails") or {}).get("containers") or [{}])
+    component = str(workload.get("name") or containers[0].get("name") or "")
+    region = str(d.get("region") or event.get("region") or "")
+    fid = str(d.get("id") or "")
+    kind = str(d.get("type") or "")
+    archived = bool((d.get("service") or {}).get("archived"))
+    return [{
+        "source": "guardduty", "category": "security", "status": "resolved" if archived else "firing",
+        "product_id": "", "component": component, "env": "production",
+        "severity": "sev1" if score >= 9 else "sev2",
+        "title": f"{component or res.get('resourceType') or 'account'}: {kind or d.get('title', '')}",
+        "detail": (f"{d.get('title', '')}. {d.get('description', '')}")[:4000],
+        "fingerprint": f"guardduty:{d.get('arn') or fid}",
+        "url": (f"https://{region}.console.aws.amazon.com/guardduty/home?region={region}#/findings?fId={fid}"
+                if region and fid else ""),
+        "at": str(d.get("updatedAt") or event.get("time") or now()),
+        "labels": {"finding_type": kind, "resource_type": str(res.get("resourceType") or ""),
+                   "cluster": str((res.get("eksClusterDetails") or res.get("ecsClusterDetails") or {})
+                                  .get("name") or ""),
+                   "namespace": str(workload.get("namespace") or ""), "region": region,
+                   "account": str(event.get("account", ""))},
+    }]
+
+# ---------------------------------------------------------------- Google Cloud (ADR 0010, CP-206)
+def _valxel_line(text: str) -> tuple[dict[str, str], str]:
+    """The `valxel product=.. feature=.. resource=.. env=.. consumers=a,b alarm=.. severity=..` first
+    line the platform's alert policies (and CloudWatch alarms) carry, and the rest of the text."""
+    first, _, says = (text or "").partition("\n")
+    if not first.startswith("valxel "):
+        return {}, text or ""
+    who = dict(kv.split("=", 1) for kv in first.split()[1:] if "=" in kv)
+    return {k: ("" if v == "-" else v) for k, v in who.items()}, says
+
+
+def from_cloud_monitoring(payload: dict) -> list[dict]:
+    """A Cloud Monitoring alert policy's incident, as its webhook channel sends it (the data plane's
+    alarm-routing composition). Only Valxel's policies count: their documentation's first line says
+    whose they are, as a CloudWatch alarm's description does. open fires, closed resolves."""
+    inc = payload.get("incident") or {}
+    state = str(inc.get("state") or "").lower()
+    if state not in ("open", "closed"):
+        return []
+    who, says = _valxel_line(str((inc.get("documentation") or {}).get("content") or ""))
+    if not who:
+        return []
+    consumers = [c for c in who.get("consumers", "").split(",") if c]
+    policy, project = str(inc.get("policy_name") or ""), str(inc.get("scoping_project_id") or "")
+    resource = who.get("resource") or str(inc.get("resource_name") or policy)
+    alarm = who.get("alarm", "")
+    started = str(inc.get("started_at") or inc.get("ended_at") or "")
+    at = datetime.fromtimestamp(int(started), UTC).isoformat() if started.isdigit() else now()
+    return [{
+        "source": "cloud-monitoring", "category": "gcp", "status": "firing" if state == "open" else "resolved",
+        "product_id": who.get("product", ""), "component": consumers[0] if consumers else "",
+        "env": who.get("env") or "production", "severity": _sev(who.get("severity", ""), {}, "sev3"),
+        "title": f"{resource}: {alarm.replace('-', ' ')}" if alarm else policy,
+        "detail": (says.strip() + " " + str(inc.get("summary") or "")).strip()[:4000],
+        "fingerprint": f"cloud-monitoring:{project}:{inc.get('policy_name') or ''}:{inc.get('condition_name') or ''}",
+        "url": str(inc.get("url") or ""), "at": at,
+        "labels": {"resource": resource, "feature_id": who.get("feature", ""), "alarm": alarm,
+                   "consumers": ",".join(consumers), "project": project},
+    }]
+
+
+def _pubsub_data(push: dict) -> tuple[dict, dict]:
+    """(the message's JSON data, its attributes) from a Pub/Sub push request."""
+    import base64
+
+    msg = push.get("message") or {}
+    try:
+        data = json.loads(base64.b64decode(msg.get("data") or "") or b"{}")
+    except ValueError:
+        data = {}
+    return (data if isinstance(data, dict) else {}), dict(msg.get("attributes") or {})
+
+
+def from_gcp_budget(push: dict, products, at: str = "") -> list[dict]:
+    """A Cloud Billing budget's Pub/Sub notification. Google sends one every so often whether or not
+    a threshold was crossed; only those that name a crossed threshold count. Budgets are named
+    valxel-<product id>-<environment>, as on AWS."""
+    data, attrs = _pubsub_data(push)
+    name = str(data.get("budgetDisplayName") or "")
+    crossed = data.get("alertThresholdExceeded")
+    forecast = data.get("forecastThresholdExceeded")
+    if not name or (crossed is None and forecast is None):
+        return []
+    product_id, env = "", ""
+    rest = name[len("valxel-"):] if name.lower().startswith("valxel-") else ""
+    for pid in sorted(products, key=len, reverse=True):
+        if rest.lower() == pid.lower() or rest.lower().startswith(pid.lower() + "-"):
+            product_id, env = pid, rest[len(pid) + 1:]
+            break
+    actual = crossed is not None
+    spent, budget = float(data.get("costAmount") or 0), float(data.get("budgetAmount") or 0)
+    threshold = float(crossed if crossed is not None else forecast or 0)
+    over = actual and budget and spent >= budget
+    kind = "ACTUAL" if actual else "FORECASTED"
+    cur = str(data.get("currencyCode") or "USD")
+    return [{
+        "source": "gcp-budgets", "category": "cost", "resolves": False, "status": "firing",
+        "product_id": product_id, "component": "", "env": env or "production",
+        "severity": "sev2" if over else "sev3" if actual else "sev4",
+        "title": f"Google Cloud budget {name}: {'actual' if actual else 'forecast'} spend above {threshold:.0%}",
+        "detail": f"{kind} {spent:,.2f} {cur} against a budget of {budget:,.2f} {cur} since "
+                  f"{data.get('costIntervalStart', 'the period began')}",
+        "fingerprint": (f"gcp-budgets:{attrs.get('budgetId') or name}:{kind}:{threshold}:"
+                        f"{data.get('costIntervalStart', '')}"),
+        "url": "", "at": at or now(),
+        "labels": {"budget": name, "billing_account": str(attrs.get("billingAccountId") or ""), "alert_type": kind},
+    }]
+
+
+def from_scc(push: dict) -> list[dict]:
+    """A Security Command Center finding, from its Pub/Sub notification config: high and critical
+    vulnerabilities (Artifact Analysis) in images that run, and high and critical threats (Event,
+    Container and VM Threat Detection; see _scc_threat). For a vulnerability the image's repository
+    name is the component's, as with Inspector; an inactive finding resolves its signal."""
+    return from_scc_finding(_pubsub_data(push)[0])
+
+
+def from_scc_finding(data: dict) -> list[dict]:
+    """A Security Command Center notification's data (finding and resource), as a Pub/Sub push
+    carries it base64-encoded or as the plane's alarm subscription holds it."""
+    f = data.get("finding") or {}
+    res = data.get("resource") or {}
+    sev = str(f.get("severity") or "").upper()
+    kind = str(f.get("findingClass") or "").upper()
+    if sev not in ("CRITICAL", "HIGH") or kind not in ("VULNERABILITY", "THREAT"):
+        return []
+    if kind == "THREAT":
+        return [_scc_threat(f, res, sev)]
+    image = str(f.get("resourceName") or res.get("name") or "")
+    # .../dockerImages/<component>@sha256:... or .../<repo>/<component>@sha256:...
+    path = image.split("@", 1)[0].rstrip("/")
+    component = path.rsplit("/", 1)[-1].split(":", 1)[0] if "/" in path else ""
+    cve = str(((f.get("vulnerability") or {}).get("cve") or {}).get("id") or f.get("category") or "")
+    fixed = str(((f.get("vulnerability") or {}).get("fixedPackage") or {}).get("packageVersion") or "")
+    project = str(res.get("projectDisplayName") or res.get("project_display_name") or "")
+    return [{
+        "source": "scc", "category": "security",
+        "status": "resolved" if str(f.get("state") or "").upper() == "INACTIVE" else "firing",
+        "product_id": "", "component": component, "env": "production",
+        "severity": "sev2" if sev == "CRITICAL" and fixed else "sev3",
+        "title": f"{component or image}: {cve} ({sev.lower()})",
+        "detail": (str(f.get("description") or "")[:3000]
+                   + (f" Fixed in {fixed}: rebuild with it." if fixed else " No fixed version yet.")),
+        "fingerprint": f"scc:{f.get('name') or image + ':' + cve}",
+        "url": str(f.get("externalUri") or ""), "at": str(f.get("eventTime") or now()),
+        "labels": {"vulnerability": cve, "image": image, "project": project},
+    }]
+
+
+
+# A Deployment's Pods are <name>-<ReplicaSet hash>-<suffix>, both from Kubernetes' safe alphabet.
+_POD_HASHES = re.compile(r"-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$")
+
+
+def _workload_of(pod: str) -> str:
+    """The Deployment a Pod's name comes from; any other name as it is."""
+    return _POD_HASHES.sub("", pod or "")
+
+
+def _threat(source: str, sev: str, component: str, what: str, detail: str, fingerprint: str, url: str,
+            at: str, resolved: bool, labels: dict) -> dict:
+    """A threat a cloud's runtime detection found (GuardDuty's twin on Google Cloud and Azure):
+    critical is sev1, high sev2. A threat on an account, a project or an identity names no
+    component and is kept as unmatched until someone maps it. One finding alone pages on-call;
+    it never starts a rollback by itself (min_sources)."""
+    return {
+        "source": source, "category": "security", "status": "resolved" if resolved else "firing",
+        "product_id": "", "component": component, "env": "production",
+        "severity": "sev1" if sev == "CRITICAL" else "sev2",
+        "title": f"{component or labels.get('cluster') or 'cloud'}: {what}",
+        "detail": detail[:4000], "fingerprint": fingerprint, "url": url, "at": at or now(), "labels": labels,
+    }
+
+
+def _scc_threat(f: dict, res: dict, sev: str) -> dict:
+    """A Security Command Center threat finding: Container Threat Detection names the GKE Pods it
+    saw (kubernetes.pods[].name and .ns), Event and VM Threat Detection name a project or a VM."""
+    pods = (f.get("kubernetes") or {}).get("pods") or [{}]
+    pod = pods[0] if isinstance(pods[0], dict) else {}
+    containers = pod.get("containers") or [{}]
+    component = _workload_of(str(pod.get("name") or "")) or str((containers[0] or {}).get("name") or "")
+    project = str(res.get("projectDisplayName") or res.get("project_display_name") or "")
+    return _threat(
+        "scc", sev, component, str(f.get("category") or "threat"),
+        str(f.get("description") or ""), f"scc:{f.get('name') or f.get('category')}",
+        str(f.get("externalUri") or ""), str(f.get("eventTime") or ""),
+        str(f.get("state") or "").upper() == "INACTIVE",
+        {"finding_type": str(f.get("category") or ""),
+         "cluster": str(res.get("name") or res.get("displayName") or ""),
+         "namespace": str(pod.get("ns") or ""), "project": project})
+
+
+def _subscription_of(resource_id: str) -> str:
+    """An Azure resource ID's subscription (/subscriptions/<id>/...), lowercase."""
+    parts = (resource_id or "").strip("/").split("/")
+    return parts[1].lower() if len(parts) > 1 and parts[0].lower() == "subscriptions" else ""
+
+
+AZURE_SEV = {"sev0": "sev1", "sev1": "sev2", "sev2": "sev3", "sev3": "sev4", "sev4": "sev4"}
+
+
+def from_azure_monitor(payload: dict) -> list[dict]:
+    """An Azure Monitor alert in the common alert schema, as an action group's webhook sends it (the
+    data plane's alarm-routing composition). Only Valxel's alert rules count: their description's
+    first line says whose they are, as a CloudWatch alarm's does. Fired fires, Resolved resolves."""
+    if str(payload.get("schemaId") or "") != "azureMonitorCommonAlertSchema":
+        return []
+    ess = (payload.get("data") or {}).get("essentials") or {}
+    condition = str(ess.get("monitorCondition") or "")
+    if condition not in ("Fired", "Resolved"):
+        return []
+    who, says = _valxel_line(str(ess.get("description") or ""))
+    if not who:
+        return []
+    consumers = [c for c in who.get("consumers", "").split(",") if c]
+    targets = [str(x) for x in ess.get("alertTargetIDs") or []]
+    subscription = _subscription_of(targets[0] if targets else str(ess.get("alertId") or ""))
+    rule = str(ess.get("alertRule") or "")
+    resource = who.get("resource") or (str((ess.get("configurationItems") or [rule])[0]) if rule else "")
+    alarm = who.get("alarm", "")
+    alert_id = str(ess.get("alertId") or "")
+    from urllib.parse import quote
+
+    return [{
+        "source": "azure-monitor", "category": "azure", "status": "firing" if condition == "Fired" else "resolved",
+        "product_id": who.get("product", ""), "component": consumers[0] if consumers else "",
+        "env": who.get("env") or "production",
+        "severity": _sev(who.get("severity", ""), {}, AZURE_SEV.get(str(ess.get("severity") or "").lower(), "sev3")),
+        "title": f"{resource}: {alarm.replace('-', ' ')}" if alarm else rule,
+        "detail": says.strip()[:4000],
+        "fingerprint": f"azure-monitor:{subscription}:{rule}:{','.join(sorted(targets))}",
+        "url": (f"https://portal.azure.com/#blade/Microsoft_Azure_Monitoring/AlertDetailsTemplateBlade/alertId/"
+                f"{quote(alert_id, safe='')}") if alert_id else "",
+        "at": str(ess.get("resolvedDateTime") if condition == "Resolved" else ess.get("firedDateTime") or now()),
+        "labels": {"resource": resource, "feature_id": who.get("feature", ""), "alarm": alarm,
+                   "consumers": ",".join(consumers), "subscription": subscription},
+    }]
+
+
+def from_azure_budget(payload: dict, products, at: str = "") -> list[dict]:
+    """A Cost Management budget's alert, as an action group's webhook sends it (schema "AIP Budget
+    Notification"). Budgets are named valxel-<product id>-<environment>, as on AWS."""
+    if str(payload.get("schemaId") or "") != "AIP Budget Notification":
+        return []
+    data = payload.get("data") or {}
+    name = str(data.get("BudgetName") or "")
+    if not name:
+        return []
+    product_id, env = "", ""
+    rest = name[len("valxel-"):] if name.lower().startswith("valxel-") else ""
+    for pid in sorted(products, key=len, reverse=True):
+        if rest.lower() == pid.lower() or rest.lower().startswith(pid.lower() + "-"):
+            product_id, env = pid, rest[len(pid) + 1:]
+            break
+    budget, spent = float(data.get("Budget") or 0), float(data.get("SpendingAmount") or 0)
+    threshold = float(data.get("NotificationThresholdAmount") or 0)
+    share = threshold / budget if budget else 0.0
+    over = budget and spent >= budget
+    unit = str(data.get("Unit") or "USD")
+    subscription = str(data.get("SubscriptionId") or "").lower()
+    return [{
+        "source": "azure-budgets", "category": "cost", "resolves": False, "status": "firing",
+        "product_id": product_id, "component": "", "env": env or "production",
+        "severity": "sev2" if over else "sev3",
+        "title": f"Azure budget {name}: spend above {share:.0%}",
+        "detail": f"{spent:,.2f} {unit} against a budget of {budget:,.2f} {unit} since "
+                  f"{data.get('BudgetStartDate') or 'the period began'}",
+        "fingerprint": f"azure-budgets:{subscription}:{name}:{threshold}:{data.get('BudgetStartDate', '')}",
+        "url": "", "at": at or now(),
+        "labels": {"budget": name, "subscription": subscription},
+    }]
+
+
+def from_defender(payload: dict) -> list[dict]:
+    """A Defender for Cloud container image vulnerability (a sub-assessment of the registry or
+    running-images recommendation), as workflow automation posts it: high and critical findings in
+    images that run. The image's repository name is the component's, as with Inspector and Security
+    Command Center; a healthy (fixed) finding resolves its signal. A security alert (Defender for
+    Containers, Servers) goes to _defender_alert."""
+    if isinstance(payload.get("records"), list):  # a batch, as continuous export may send
+        return [s for r in payload["records"] if isinstance(r, dict) for s in from_defender(r)]
+    props = payload.get("properties")
+    item: dict = props if isinstance(props, dict) else payload
+    if item.get("AlertType") or item.get("AlertDisplayName"):  # the export's PascalCase alert
+        item = {k[:1].lower() + k[1:]: v for k, v in item.items()}
+    if item.get("alertType") or item.get("alertDisplayName"):
+        return _defender_alert(payload, item)
+    extra = item.get("additionalData") or {}
+    if "Vulnerability" not in str(extra.get("assessedResourceType") or ""):
+        return []
+    vuln = extra.get("vulnerabilityDetails") or {}
+    sev = str(vuln.get("severity") or (item.get("status") or {}).get("severity") or item.get("severity") or "").upper()
+    if sev not in ("CRITICAL", "HIGH"):
+        return []
+    art = extra.get("artifactDetails") or {}
+    repo = str(art.get("repositoryName") or extra.get("repositoryName") or "")
+    component = repo.rsplit("/", 1)[-1]
+    digest = str(art.get("digest") or extra.get("imageDigest") or "")
+    image = f"{art.get('registryHost') or extra.get('registryHost') or ''}/{repo}@{digest}".lstrip("/")
+    cves = extra.get("cve") or []
+    cve = str(vuln.get("cveId") or (cves[0].get("title") if cves and isinstance(cves[0], dict) else "")
+              or item.get("displayName") or "")
+    fixed = str((extra.get("softwareDetails") or {}).get("fixedVersion") or "")
+    healthy = str((item.get("status") or {}).get("code") or "").lower() == "healthy"
+    subscription = _subscription_of(str(payload.get("id") or item.get("resourceDetails", {}).get("id") or ""))
+    return [{
+        "source": "defender", "category": "security", "status": "resolved" if healthy else "firing",
+        "product_id": "", "component": component, "env": "production",
+        "severity": "sev2" if sev == "CRITICAL" and fixed else "sev3",
+        "title": f"{component or image}: {cve} ({sev.lower()})",
+        "detail": (str(item.get("description") or item.get("impact") or "")[:3000]
+                   + (f" Fixed in {fixed}: rebuild with it." if fixed else " No fixed version yet.")),
+        "fingerprint": f"defender:{subscription}:{image}:{cve}",
+        "url": "", "at": str(item.get("timeGenerated") or now()),
+        "labels": {"vulnerability": cve, "image": image, "subscription": subscription},
+    }]
+
+
+
+def _defender_alert(payload: dict, item: dict) -> list[dict]:
+    """A Defender for Cloud security alert: high severity only (Defender has no critical). Defender
+    for Containers names the AKS workload among the alert's entities (K8s-deployment, else
+    K8s-pod); a resolved or dismissed alert resolves its signal."""
+    if str(item.get("severity") or "").upper() != "HIGH":
+        return []
+    ents = [{str(k).lower(): v for k, v in e.items()}
+            for e in item.get("entities") or [] if isinstance(e, dict)]
+
+    def named(kind: str) -> str:
+        return next((str(e.get("name") or "") for e in ents if str(e.get("type") or "").lower() == kind), "")
+
+    component = named("k8s-deployment") or _workload_of(named("k8s-pod"))
+    ids = [str(r.get("azureResourceId") or "")
+           for r in item.get("resourceIdentifiers") or [] if isinstance(r, dict)]
+    subscription = _subscription_of(next((i for i in ids if i), "") or str(payload.get("id") or ""))
+    return [_threat(
+        "defender", "HIGH", component, str(item.get("alertDisplayName") or item.get("alertType") or "alert"),
+        str(item.get("description") or ""),
+        f"defender-alert:{subscription}:{item.get('systemAlertId') or payload.get('name') or item.get('alertType')}",
+        str(item.get("alertUri") or ""), str(item.get("timeGeneratedUtc") or item.get("startTimeUtc") or ""),
+        str(item.get("status") or "").lower() in ("resolved", "dismissed"),
+        {"finding_type": str(item.get("alertType") or ""), "cluster": named("k8s-cluster"),
+         "namespace": named("k8s-namespace"), "subscription": subscription})]
+
+
 def resolve_product(services, signal: dict) -> tuple[str, str]:
     """(product_id, repo) for a signal: an explicit product label wins; otherwise the component is
     matched against each product's repos and OpenChoreo component names."""
@@ -438,14 +807,3 @@ class PostgresSignalStore:
         return [{**dict(r["data"]), "reason": r["reason"], "received_at": r["received_at"].isoformat()} for r in rows]
 
 
-def still_firing(signals: list[dict]) -> list[dict]:
-    """The latest state of each alert or issue that is still firing. Tickets and notifications that
-    never send a resolution (resolves: false) aren't waited on."""
-    latest: dict[str, dict] = {}
-    for s in signals:
-        latest[s["fingerprint"]] = s
-    return [s for s in latest.values() if s["status"] == "firing" and resolves(s)]
-
-
-def resolves(signal: dict) -> bool:
-    return signal["source"] != "ticket" and signal.get("resolves", True) is not False

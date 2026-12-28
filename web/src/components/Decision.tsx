@@ -6,18 +6,30 @@ import {
   PROFILE_LABEL,
   type AgentNote,
   type AgentEvals,
+  type AlertVerdict,
   type LineComment,
+  type EvalChoice,
+  type ObservabilityChoice,
   type PendingItem,
   type ReleaseCandidate,
   type ReleaseTraceability,
+  type Triage,
 } from "../api";
 import { CommentableDoc, DecisionBrief } from "./DecisionBrief";
 import { IndependentReviews } from "./IndependentReviews";
+import {
+  AlertReviewPanel,
+  ObservabilityEvidencePanel,
+  ObservabilityPlan,
+  changedChoices,
+} from "./Observability";
+import { EvalCoverage, EvalPlan, evalChoices } from "./Evals";
 import { Mockups } from "./Mockups";
 import { Readiness } from "./Readiness";
 import { ScreensBuilt } from "./ScreensBuilt";
 import { Md } from "../components/Md";
 import {
+  PRODUCT_CAUSES,
   ACTION_LABEL,
   ARTIFACTS,
   GATES,
@@ -33,8 +45,15 @@ import {
 import { ArtifactBody } from "./Artifact";
 import { QualityTable } from "./Quality";
 import { AgentSessions } from "./AgentSessions";
-import { AlarmsFiring, AwsResourcesTable } from "./AwsResources";
-import { DesignReviewPanel, RepoPlans, SimilarList } from "./External";
+import { AlarmsFiring, AwsResourcesTable, SelfProvisionedList } from "./AwsResources";
+import {
+  DesignReviewPanel,
+  ImpactPanel,
+  KnowledgePanel,
+  RepoPlans,
+  RulesPanel,
+  SimilarList,
+} from "./External";
 
 const DELIVERY_FAILED: Record<string, string> = {
   build: "The OpenChoreo build failed",
@@ -160,15 +179,20 @@ function AgentNotes({ notes, onComment }: { notes: AgentNote[]; onComment?: (tex
   );
 }
 
-/** G6: whether every requirement is traced to passing tests, what the plan defers, and how the
- * work tracker differs from the tool's matrix. */
+/** Whether a release's traceability has anything for the approver to look at. */
+function traceIssues(t: ReleaseTraceability): boolean {
+  return !t.complete || t.deferred.length > 0 || t.drift.length > 0 || !!t.drift_error;
+}
+
+/** G6: what isn't traced to passing tests, what the plan defers, and how the work tracker differs
+ * from the tool's matrix. Shown under "Worth a look"; a clean trace is one line in the evidence. */
 function ReleaseTrace({ t }: { t: ReleaseTraceability }) {
+  const shown = t.drift.slice(0, 3);
+  const more = t.drift.slice(3);
   return (
     <div role={t.blocks ? "alert" : "status"}>
-      <h3>Traceability</h3>
-      {t.complete ? (
-        <p className="small">Every requirement is traced to passing tests.</p>
-      ) : (
+      <h4>Traceability</h4>
+      {!t.complete && (
         <>
           <p className="small">
             {t.blocks
@@ -191,18 +215,39 @@ function ReleaseTrace({ t }: { t: ReleaseTraceability }) {
         <>
           <p className="small">
             {t.drift_blocks
-              ? "The work tracker differs from the matrix (this product holds releases for it):"
-              : "The work tracker differs from the matrix (a warning):"}
+              ? `The work tracker differs from the matrix in ${t.drift.length} place${t.drift.length === 1 ? "" : "s"} (this product holds releases for it):`
+              : `The work tracker differs from the matrix in ${t.drift.length} place${t.drift.length === 1 ? "" : "s"}. It doesn't hold the release.`}
           </p>
           <ul className="plain-list small">
-            {t.drift.map((d) => (
+            {shown.map((d) => (
               <li key={d}>{d}</li>
             ))}
           </ul>
+          {more.length > 0 && (
+            <details>
+              <summary className="small">{more.length} more</summary>
+              <ul className="plain-list small">
+                {more.map((d) => (
+                  <li key={d}>{d}</li>
+                ))}
+              </ul>
+            </details>
+          )}
         </>
       )}
       {t.drift_error && <p className="small muted">The work tracker couldn't be checked: {t.drift_error}</p>}
     </div>
+  );
+}
+
+/** Stop, drop or cancel: out of the row of everyday answers, behind "More actions", so it isn't
+ * clicked by mistake next to Approve. */
+function MoreActions({ children }: { children: React.ReactNode }) {
+  return (
+    <details className="more-actions">
+      <summary>More actions</summary>
+      <div className="more-actions-body">{children}</div>
+    </details>
   );
 }
 
@@ -304,17 +349,30 @@ export function DecisionPanel({
   const [reason, setReason] = useState("");
   const [override, setOverride] = useState("");
   const [waiver, setWaiver] = useState("");
+  const mustAccept = [
+    ...new Set([...(item.knowledge?.must_accept ?? []), ...(item.rules?.must_accept ?? [])]),
+  ];
+  const [acceptUnread, setAcceptUnread] = useState(false);
   const [remember, setRemember] = useState(false);
   const [lesson, setLesson] = useState("");
   const [comments, setComments] = useState<LineComment[]>([]);
   const [ux, setUx] = useState<boolean | null>(null);
   const [ship, setShip] = useState<string | null>(null); // G1: a release id, "" for on its own
+  // G4: what the architect changed in the proposed observability plan, by component.
+  const [obsEdits, setObsEdits] = useState<Record<string, ObservabilityChoice>>({});
+  // G4: what people changed in the proposed agent eval plans, by agent (ADR 0017).
+  const [evalEdits, setEvalEdits] = useState<Record<string, EvalChoice>>({});
+  // A postmortem: on-call's verdicts on the alerts (ADR 0013).
+  const [verdicts, setVerdicts] = useState<AlertVerdict[]>([]);
+  const [broke, setBroke] = useState("");
   const [docView, setDocView] = useState<"read" | "comment">("read");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
   useEffect(() => {
     setOpened(Date.now());
+    setObsEdits({});
+    setVerdicts([]);
     setMode(null);
     setFeedback("");
     setBudget("");
@@ -409,6 +467,7 @@ export function DecisionPanel({
   const reopenTo = [...new Set(issues.map((i) => i.document))].filter((d) => item.allowed?.includes(d));
   const incidentGate = item.gate === "incident" || item.gate === "postmortem";
   const inceptionGate = item.gate === "brief" || item.gate === "product";
+  const programGate = item.gate === "g1p" || item.gate === "program_release";
   const reviewGate = item.gate === "review";
   const roadmapGate =
     item.gate === "g0" || item.gate === "release" || incidentGate || inceptionGate || reviewGate;
@@ -454,6 +513,45 @@ export function DecisionPanel({
       production: "Ask for G6 again",
     }[item.wait ?? ""] ?? "Try again";
 
+  const noTraffic = item.observability_evidence?.missing_data ?? [];
+  const attention =
+    !!item.refused ||
+    (!!item.traceability && traceIssues(item.traceability)) ||
+    (item.alarms_firing?.length ?? 0) > 0 ||
+    noTraffic.length > 0;
+  const knowing =
+    !!item.roadmap_fit ||
+    (item.related_features?.length ?? 0) > 0 ||
+    !!item.design_review ||
+    !!item.rules ||
+    !!item.separation;
+  const suites = item.quality?.suites ?? [];
+  const failing = suites.filter((q) => q.state !== "passed").length;
+  // What the folded evidence holds, for its one-line summary.
+  const evidence = [
+    suites.length > 0 &&
+      (failing
+        ? `${failing} of ${suites.length} test and security suites need a look`
+        : `${suites.length} test and security suite${suites.length === 1 ? "" : "s"} passed`),
+    item.traceability && !traceIssues(item.traceability) && "every requirement traced",
+    (item.packages?.length ?? 0) > 0 &&
+      `${item.packages!.length} package${item.packages!.length === 1 ? "" : "s"}`,
+    (item.agent_evals?.length ?? 0) > 0 && "agent evals",
+    (item.agent_sessions?.length ?? 0) > 0 &&
+      `${item.agent_sessions!.length} agent session${item.agent_sessions!.length === 1 ? "" : "s"}`,
+    (item.performance?.length ?? 0) > 0 && "performance tests",
+    (item.instrumentation?.events.length ?? 0) > 0 && "goal measurement",
+    (item.pull_requests?.length ?? 0) > 0 &&
+      `${item.pull_requests!.length} pull request${item.pull_requests!.length === 1 ? "" : "s"}`,
+    item.type === "gate" && (item.independent_reviews?.length ?? 0) > 0 && "independent reviews",
+    (item.observability_evidence?.components.length ?? 0) > 0 && "monitoring",
+  ].filter((x): x is string => typeof x === "string");
+  // Opened by default when something in it isn't clean.
+  const evidenceOpen =
+    failing > 0 ||
+    (item.instrumentation?.missing.length ?? 0) > 0 ||
+    (item.type === "gate" && (item.independent_reviews ?? []).some((r) => r.state === "failure"));
+
   return (
     <section className="panel decision" aria-labelledby="decision-q">
       <div>
@@ -472,6 +570,7 @@ export function DecisionPanel({
           </p>
         )}
         {item.type === "escalation" && <p className="muted">{item.reason}</p>}
+        {item.type === "escalation" && item.triage && <TriagePanel triage={item.triage} />}
         {security && (
           <p className="muted small" style={{ marginTop: 6 }}>
             {item.stage === "pr"
@@ -522,12 +621,52 @@ export function DecisionPanel({
         </p>
       )}
 
+      {attention && (
+        <section className="attention" aria-labelledby="attention-h">
+          <h3 id="attention-h" className="decision-sec">
+            Worth a look before you decide
+          </h3>
+          {item.refused && (
+            <p role="alert" className="small">
+              {item.refused}
+            </p>
+          )}
+          {item.traceability && traceIssues(item.traceability) && <ReleaseTrace t={item.traceability} />}
+          {item.alarms_firing && item.alarms_firing.length > 0 && (
+            <div role="status">
+              <h4>Alarms firing before production</h4>
+              <p className="small">
+                On AWS services this feature created or its components use. Approving ships with them firing.
+              </p>
+              <AlarmsFiring alarms={item.alarms_firing} />
+            </div>
+          )}
+          {noTraffic.length > 0 && (
+            <div role="status">
+              <h4>No traffic in staging</h4>
+              <p className="small">
+                The observer saw no requests in staging for{" "}
+                {noTraffic.map((r) => r.split("/").pop()).join(", ")} in the last day, so their dashboards and
+                alerts can&rsquo;t be checked yet. Either nothing exercised them, or their metrics
+                aren&rsquo;t named as the template expects.
+              </p>
+            </div>
+          )}
+        </section>
+      )}
+
       <h3 className="decision-sec">What you&rsquo;re approving</h3>
       {item.type === "gate" && !reviewGate && item.gate !== "incident" && (
         <DecisionBrief featureId={featureId} interruptId={item.interrupt_id} />
       )}
 
       {item.summary && <p>{item.summary}</p>}
+      {programGate && item.preview && (
+        <section>
+          <h3>Program evidence</h3>
+          <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{item.preview}</div>
+        </section>
+      )}
 
       {item.type !== "handback" && !roadmapGate && (
         <dl className="facts">
@@ -982,7 +1121,7 @@ export function DecisionPanel({
         </div>
       )}
 
-      <h3 className="decision-sec">Worth knowing</h3>
+      {knowing && <h3 className="decision-sec">Worth knowing</h3>}
       {item.roadmap_fit && (
         <div>
           <h3>Roadmap</h3>
@@ -1018,12 +1157,9 @@ export function DecisionPanel({
       )}
 
       {item.design_review && <DesignReviewPanel review={item.design_review} />}
-
-      {item.refused && (
-        <p role="alert" className="small">
-          {item.refused}
-        </p>
-      )}
+      {item.gate === "g4" && item.feature_id && <ImpactPanel featureId={item.feature_id} />}
+      {item.rules && <RulesPanel rules={item.rules} />}
+      {item.knowledge && <KnowledgePanel knowledge={item.knowledge} />}
 
       {item.separation && <p className="small">{item.separation}</p>}
       {item.separation && item.waiver_allowed && (
@@ -1034,30 +1170,32 @@ export function DecisionPanel({
         </label>
       )}
 
-      <h3 className="decision-sec">Checks that passed</h3>
-      {item.traceability && <ReleaseTrace t={item.traceability} />}
-
-      {item.packages && item.packages.length > 0 && <ReleaseCandidates items={item.packages} />}
-
-      {item.agent_evals && item.agent_evals.length > 0 && <AgentEvalsPanel rows={item.agent_evals} />}
-
-      {item.agent_sessions && item.agent_sessions.length > 0 && (
-        <details>
-          <summary className="small">How the agents built it ({item.agent_sessions.length} sessions)</summary>
-          <AgentSessions
-            sessions={item.agent_sessions}
-            caption="Coder and reviewer sessions, with their traces"
-          />
-        </details>
+      {item.aws_resources && (item.aws_resources.self_provisioned ?? []).length > 0 && (
+        <div>
+          <h3>Services the product provisions itself</h3>
+          <SelfProvisionedList services={item.aws_resources.self_provisioned ?? []} />
+        </div>
       )}
 
-      {item.alarms_firing && item.alarms_firing.length > 0 && (
-        <div role="status">
-          <h3>Alarms firing before production</h3>
-          <p className="small">
-            On AWS services this feature created or its components use. Approving ships with them firing.
+      {(item.aws_access ?? []).length > 0 && (
+        <div>
+          <h3>AWS permissions it needs</h3>
+          <p className="small muted">
+            Approving lets Valxel propose these in your cloud-access repository. Each account then waits for
+            an approval in GitHub: a G4 approver for non-production, a G6 approver for production.
           </p>
-          <AlarmsFiring alarms={item.alarms_firing} />
+          <ul aria-label="AWS permissions it needs">
+            {(item.aws_access ?? []).map((a) => (
+              <li key={a.service}>
+                <strong>{a.service}</strong> ({a.type}): <code>{a.actions.join(", ")}</code>
+                {a.careful.length > 0 && (
+                  <span className="chip warn" role="note">
+                    Reads data or uses keys: {a.careful.join(", ")}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
@@ -1065,8 +1203,8 @@ export function DecisionPanel({
         <div>
           <h3>
             {item.gate === "g6"
-              ? "Approving also creates these AWS services in production"
-              : "Approving also approves these AWS services"}
+              ? `Approving also creates these ${item.aws_resources.cloud_name || "AWS"} services in production`
+              : `Approving also approves these ${item.aws_resources.cloud_name || "AWS"} services`}
           </h3>
           <AwsResourcesTable aws={item.aws_resources} />
         </div>
@@ -1079,82 +1217,113 @@ export function DecisionPanel({
         </div>
       )}
 
-      {item.quality && item.quality.suites.length > 0 && (
-        <div>
-          <h3>Test and security evidence</h3>
-          <QualityTable suites={item.quality.suites} waivers={item.quality.waivers} />
-        </div>
-      )}
-
-      {item.performance && item.performance.length > 0 && (
-        <div>
-          <h3>Performance tests</h3>
-          <ul className="plain-list small">
-            {item.performance.map((d) => (
-              <li key={d.repo}>
-                <strong>{d.repo.split("/").pop()}</strong>{" "}
-                {d.level === "none"
-                  ? "none needed"
-                  : d.level === "smoke"
-                    ? "smoke test on the pull request"
-                    : "load test in staging"}
-                {d.reasons.length > 0 && <span className="muted">: {d.reasons.join("; ")}</span>}
-                {d.soak && <span className="muted"> (data grows: watch the nightly soak test)</span>}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {item.instrumentation && item.instrumentation.events.length > 0 && (
-        <div>
-          <h3>Goal measurement</h3>
-          {!item.instrumentation.checked ? (
-            <p className="muted small">Not checked: {item.instrumentation.why}</p>
-          ) : (
-            <>
-              {item.instrumentation.missing.length > 0 && (
-                <p className="small">
-                  Some events never fired in {item.instrumentation.environment}. The goals they feed can't be
-                  measured after release until they do.
-                </p>
-              )}
-              <ul className="plain-list small">
-                {item.instrumentation.events.map((e) => {
-                  const n = item.instrumentation!.fired[e.event] ?? 0;
-                  return (
-                    <li key={e.event}>
-                      <span className={`chip ${n > 0 ? "go" : "stop"}`}>
-                        {n > 0 ? `Fired ${n} time${n === 1 ? "" : "s"}` : "Never fired"}
-                      </span>{" "}
-                      <strong>{e.event}</strong>
-                      <span className="muted">
-                        {" "}
-                        · feeds {e.goals.join(", ") || "no goal"}
-                        {e.repo ? ` · ${e.repo.split("/").pop()}` : ""}
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            </>
+      {evidence.length > 0 && (
+        <details className="evidence-fold" open={evidenceOpen}>
+          <summary>
+            <span className="decision-sec">{evidenceOpen ? "Checks to look at" : "Checks that passed"}</span>{" "}
+            <span className="small muted">{evidence.join(" · ")}</span>
+          </summary>
+          {item.traceability && !traceIssues(item.traceability) && (
+            <p className="small">Every requirement is traced to passing tests.</p>
           )}
-        </div>
-      )}
 
-      {item.pull_requests && item.pull_requests.length > 0 && (
-        <div>
-          <h3>Pull requests in this decision</h3>
-          <ul>
-            {item.pull_requests.map((p) => (
-              <li key={p}>{p}</li>
-            ))}
-          </ul>
-        </div>
-      )}
+          {item.packages && item.packages.length > 0 && <ReleaseCandidates items={item.packages} />}
 
-      {item.type === "gate" && item.independent_reviews && item.independent_reviews.length > 0 && (
-        <IndependentReviews reviews={item.independent_reviews} />
+          {item.agent_evals && item.agent_evals.length > 0 && <AgentEvalsPanel rows={item.agent_evals} />}
+
+          {item.agent_sessions && item.agent_sessions.length > 0 && (
+            <details>
+              <summary className="small">
+                How the agents built it ({item.agent_sessions.length} sessions)
+              </summary>
+              <AgentSessions
+                sessions={item.agent_sessions}
+                caption="Coder and reviewer sessions, with their traces"
+              />
+            </details>
+          )}
+
+          {item.quality && item.quality.suites.length > 0 && (
+            <div>
+              <h3>Test and security evidence</h3>
+              <QualityTable suites={item.quality.suites} waivers={item.quality.waivers} />
+            </div>
+          )}
+
+          {item.performance && item.performance.length > 0 && (
+            <div>
+              <h3>Performance tests</h3>
+              <ul className="plain-list small">
+                {item.performance.map((d) => (
+                  <li key={d.repo}>
+                    <strong>{d.repo.split("/").pop()}</strong>{" "}
+                    {d.level === "none"
+                      ? "none needed"
+                      : d.level === "smoke"
+                        ? "smoke test on the pull request"
+                        : "load test in staging"}
+                    {d.reasons.length > 0 && <span className="muted">: {d.reasons.join("; ")}</span>}
+                    {d.soak && <span className="muted"> (data grows: watch the nightly soak test)</span>}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {item.instrumentation && item.instrumentation.events.length > 0 && (
+            <div>
+              <h3>Goal measurement</h3>
+              {!item.instrumentation.checked ? (
+                <p className="muted small">Not checked: {item.instrumentation.why}</p>
+              ) : (
+                <>
+                  {item.instrumentation.missing.length > 0 && (
+                    <p className="small">
+                      Some events never fired in {item.instrumentation.environment}. The goals they feed can't
+                      be measured after release until they do.
+                    </p>
+                  )}
+                  <ul className="plain-list small">
+                    {item.instrumentation.events.map((e) => {
+                      const n = item.instrumentation!.fired[e.event] ?? 0;
+                      return (
+                        <li key={e.event}>
+                          <span className={`chip ${n > 0 ? "go" : "stop"}`}>
+                            {n > 0 ? `Fired ${n} time${n === 1 ? "" : "s"}` : "Never fired"}
+                          </span>{" "}
+                          <strong>{e.event}</strong>
+                          <span className="muted">
+                            {" "}
+                            · feeds {e.goals.join(", ") || "no goal"}
+                            {e.repo ? ` · ${e.repo.split("/").pop()}` : ""}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              )}
+            </div>
+          )}
+
+          {item.pull_requests && item.pull_requests.length > 0 && (
+            <div>
+              <h3>Pull requests in this decision</h3>
+              <ul>
+                {item.pull_requests.map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {item.type === "gate" && item.independent_reviews && item.independent_reviews.length > 0 && (
+            <IndependentReviews reviews={item.independent_reviews} />
+          )}
+          {item.observability_evidence && item.observability_evidence.components.length > 0 && (
+            <ObservabilityEvidencePanel ev={item.observability_evidence} />
+          )}
+        </details>
       )}
 
       {item.type === "gate" && item.try_it && (
@@ -1233,6 +1402,57 @@ export function DecisionPanel({
           </ul>
         </div>
       )}
+
+      {item.product_cause && (
+        <label className="small">
+          What broke{" "}
+          <select
+            value={broke || item.product_cause.guess}
+            onChange={(e) => setBroke(e.target.value)}
+            disabled={!(item.can_decide && mode === null)}
+          >
+            {item.product_cause.choices.map((c) => (
+              <option key={c} value={c}>
+                {PRODUCT_CAUSES[c] ?? c}
+                {c === item.product_cause?.guess ? " (the tool's guess)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      {item.alert_review && (
+        <AlertReviewPanel
+          review={item.alert_review}
+          verdicts={verdicts}
+          onChange={setVerdicts}
+          editable={item.can_decide && mode === null}
+        />
+      )}
+
+      {item.observability && item.observability.length > 0 && (
+        <ObservabilityPlan
+          recs={item.observability}
+          edits={obsEdits}
+          editable={item.can_decide && mode === null}
+          onEdit={(repo, change) =>
+            setObsEdits((all) => ({ ...all, [repo]: { ...(all[repo] ?? { repo }), ...change } }))
+          }
+        />
+      )}
+
+      {item.evals && item.evals.length > 0 && (
+        <EvalPlan
+          recs={item.evals}
+          edits={evalEdits}
+          editable={item.can_decide && mode === null}
+          onEdit={(repo, change) =>
+            setEvalEdits((all) => ({ ...all, [repo]: { ...(all[repo] ?? { repo }), ...change } }))
+          }
+        />
+      )}
+
+      {item.eval_coverage && item.eval_coverage.length > 0 && <EvalCoverage rows={item.eval_coverage} />}
 
       {item.code_read && (
         <div className="small">
@@ -1510,10 +1730,11 @@ export function DecisionPanel({
                 <button className="btn secondary" disabled={busy} onClick={() => setMode("change")}>
                   Change course
                 </button>
-                <span className="spacer" />
-                <button className="btn danger" disabled={busy} onClick={() => setMode("stop")}>
-                  Stop the initiative
-                </button>
+                <MoreActions>
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("stop")}>
+                    Stop the initiative
+                  </button>
+                </MoreActions>
               </>
             )}
             {reviewGate && mode === "continue" && (
@@ -1568,7 +1789,36 @@ export function DecisionPanel({
                 )}
               </>
             )}
-            {item.type === "gate" && !reviewGate && !dateGate && mode === null && (
+            {item.type === "gate" && programGate && mode === null && (
+              <>
+                {!!item.impact_questions?.length && (
+                  <label className="field">
+                    Why do these gaps not affect this removal?
+                    <textarea value={feedback} onChange={(e) => setFeedback(e.target.value)} />
+                  </label>
+                )}
+                {item.allowed?.includes("approve") && (
+                  <button
+                    className="btn go"
+                    disabled={busy || (!!item.impact_questions?.length && !feedback.trim())}
+                    onClick={() => send("approve")}
+                  >
+                    {item.gate === "g1p" ? "Approve at G1-P" : "Approve release"}
+                  </button>
+                )}
+                {item.allowed?.includes("retry") && (
+                  <button className="btn secondary" disabled={busy} onClick={() => send("retry")}>
+                    Retry checks
+                  </button>
+                )}
+                {item.allowed?.includes("abort") && (
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                    Stop program
+                  </button>
+                )}
+              </>
+            )}
+            {item.type === "gate" && !programGate && !reviewGate && !dateGate && mode === null && (
               <>
                 {item.traceability?.blocks && (
                   <label className="field" style={{ width: "100%" }}>
@@ -1581,16 +1831,31 @@ export function DecisionPanel({
                     />
                   </label>
                 )}
+                {mustAccept.length > 0 && (
+                  <label className="field" style={{ width: "100%" }}>
+                    <span>
+                      <input
+                        type="checkbox"
+                        checked={acceptUnread}
+                        onChange={(e) => setAcceptUnread(e.target.checked)}
+                      />{" "}
+                      I accept that the agents worked without {mustAccept.join(", ")}, which couldn&apos;t be
+                      read (recorded)
+                    </span>
+                  </label>
+                )}
                 <button
                   className="btn go"
                   disabled={
                     busy ||
+                    (mustAccept.length > 0 && !acceptUnread) ||
                     (item.gate === "incident" && chosen.length === 0) ||
                     (!!item.traceability?.blocks && !override.trim()) ||
                     (!!item.separation && !(item.waiver_allowed && waiver.trim().length >= 20))
                   }
                   onClick={() =>
                     send("approve", {
+                      ...(mustAccept.length > 0 ? { accept_unread: true } : {}),
                       ...(item.separation && item.waiver_allowed ? { waiver_reason: waiver.trim() } : {}),
                       ...(item.gate === "incident"
                         ? { action_ids: chosen }
@@ -1602,6 +1867,14 @@ export function DecisionPanel({
                                 : {}),
                               ...(item.ship && ship !== null && ship !== (item.ship.current.release_id ?? "")
                                 ? { ship }
+                                : {}),
+                              ...(item.alert_review && verdicts.length ? { alert_verdicts: verdicts } : {}),
+                              ...(item.product_cause && broke ? { product_cause: broke } : {}),
+                              ...(item.observability && changedChoices(item.observability, obsEdits).length
+                                ? { observability: changedChoices(item.observability, obsEdits) }
+                                : {}),
+                              ...(item.evals && evalChoices(item.evals, evalEdits).length
+                                ? { evals: evalChoices(item.evals, evalEdits) }
                                 : {}),
                               ...(item.launch
                                 ? {
@@ -1637,16 +1910,17 @@ export function DecisionPanel({
                     Take over
                   </button>
                 )}
-                <span className="spacer" />
                 {item.gate === "incident" && (
                   <button className="btn secondary" disabled={busy} onClick={() => setMode("abort")}>
                     No action needed
                   </button>
                 )}
                 {!incidentGate && (
-                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
-                    {stopLabel}
-                  </button>
+                  <MoreActions>
+                    <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                      {stopLabel}
+                    </button>
+                  </MoreActions>
                 )}
               </>
             )}
@@ -1659,10 +1933,11 @@ export function DecisionPanel({
                 >
                   {edited ? "Hand back with my version" : "Hand back to agents"}
                 </button>
-                <span className="spacer" />
-                <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
-                  Stop feature
-                </button>
+                <MoreActions>
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                    Stop feature
+                  </button>
+                </MoreActions>
               </>
             )}
             {item.type === "escalation" && security && mode === null && (
@@ -1673,10 +1948,11 @@ export function DecisionPanel({
                 <button className="btn secondary" disabled={busy} onClick={() => setMode("accept")}>
                   Accept the risk
                 </button>
-                <span className="spacer" />
-                <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
-                  Stop feature
-                </button>
+                <MoreActions>
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                    Stop feature
+                  </button>
+                </MoreActions>
               </>
             )}
             {mode === "accept" && (
@@ -1690,16 +1966,40 @@ export function DecisionPanel({
             )}
             {item.type === "escalation" && delivery && mode === null && (
               <>
+                {item.allowed?.includes("redesign") && (
+                  <button
+                    className={item.triage?.cause === "design" ? "btn go" : "btn secondary"}
+                    disabled={busy}
+                    onClick={() => send("redesign")}
+                  >
+                    Send back to the architecture
+                  </button>
+                )}
+                {item.allowed?.includes("replan") && (
+                  <button
+                    className={item.triage?.cause === "plan" ? "btn go" : "btn secondary"}
+                    disabled={busy}
+                    onClick={() => send("replan")}
+                  >
+                    Send back to the plan
+                  </button>
+                )}
+                {item.allowed?.includes("fix") && (
+                  <button className="btn secondary" disabled={busy} onClick={() => send("fix")}>
+                    Send to the coders anyway
+                  </button>
+                )}
                 <button className="btn go" disabled={busy} onClick={() => send("resolved")}>
                   Carry on anyway
                 </button>
                 <button className="btn secondary" disabled={busy} onClick={() => send("retry")}>
                   {retryLabel}
                 </button>
-                <span className="spacer" />
-                <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
-                  Stop feature
-                </button>
+                <MoreActions>
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                    Stop feature
+                  </button>
+                </MoreActions>
               </>
             )}
             {fitCheck && mode === null && (
@@ -1713,10 +2013,11 @@ export function DecisionPanel({
                 <button className="btn secondary" disabled={busy} onClick={() => setMode("resolve")}>
                   Carry on anyway
                 </button>
-                <span className="spacer" />
-                <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
-                  Stop feature
-                </button>
+                <MoreActions>
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                    Stop feature
+                  </button>
+                </MoreActions>
               </>
             )}
             {item.type === "escalation" && !delivery && !security && !fitCheck && mode === null && (
@@ -1736,10 +2037,11 @@ export function DecisionPanel({
                 <button className="btn secondary" disabled={busy} onClick={() => setMode("retry")}>
                   Let agents retry
                 </button>
-                <span className="spacer" />
-                <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
-                  Stop feature
-                </button>
+                <MoreActions>
+                  <button className="btn danger" disabled={busy} onClick={() => setMode("abort")}>
+                    Stop feature
+                  </button>
+                </MoreActions>
               </>
             )}
             {mode === "revise" && (
@@ -1798,6 +2100,33 @@ export function DecisionPanel({
             )}
           </div>
         </>
+      )}
+    </section>
+  );
+}
+
+const CAUSES: Record<Triage["cause"], string> = {
+  environment: "The environment, not the change",
+  plan: "The plan: a criterion nobody was asked to build",
+  design: "The design: the parts don't fit together",
+  code: "The feature's code",
+  unknown: "Unclear: nothing the feature changed is named",
+};
+
+/** Why the tests failed, as the triage reads it, with its evidence. */
+export function TriagePanel({ triage }: { triage: Triage }) {
+  return (
+    <section className="card triage" aria-label="Triage">
+      <p>
+        <strong>Likely cause:</strong> {CAUSES[triage.cause] ?? triage.cause}{" "}
+        <span className="muted small">({triage.confidence} confidence)</span>
+      </p>
+      {triage.evidence.length > 0 && (
+        <ul className="small">
+          {triage.evidence.slice(0, 6).map((e) => (
+            <li key={e}>{e}</li>
+          ))}
+        </ul>
       )}
     </section>
   );

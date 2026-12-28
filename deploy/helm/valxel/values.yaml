@@ -9,8 +9,17 @@
 image:
   repository: ghcr.io/valxel-platform/agentic-sdlc
   digest: ""          # required: sha256:...
+  ref: ""             # or the whole reference, repo[:tag]@sha256:..., as a release file pins it (wins over the two above)
   pullPolicy: IfNotPresent
 imagePullSecrets: []
+# The deployment's config (its registry, models, rubrics: what config/ overrides) as its own image,
+# pinned by digest like the tool's (busybox with the files at /config). A config change is then a
+# release: proposed, rehearsed and evaluated before it runs (valxel_sdlc.release_evals). Unset: the
+# image's own config/, the example products.
+configImage:
+  repository: ""
+  digest: ""
+  ref: ""
 
 # --- Where people reach the tool.
 publicUrl: ""         # required: https://sdlc.example.com (TLS only)
@@ -26,15 +35,24 @@ route:
     annotations: {}
     tlsSecretName: ""
 
-# --- Sign-in: GitHub (with the tool's OAuth app) or Cognito.
+# --- Sign-in: GitHub (with the tool's OAuth app), Cognito, or the team's own OIDC provider (Okta,
+# Entra ID, Google Workspace, Keycloak...). With github, an OIDC provider set below is offered too.
 auth:
-  mode: github        # github | cognito
+  mode: github        # github | cognito | oidc
   githubOAuthClientId: ""
   cognito:
     domain: ""
     clientId: ""
     issuer: ""
     google: false
+  oidc:
+    issuer: ""                      # https://...; its /.well-known/openid-configuration must name it
+    clientId: ""                    # the client secret: VALXEL_OIDC_CLIENT_SECRET in secrets.tool
+    label: Sign in with your company account
+    groupsClaim: ""                 # e.g. groups: each becomes an approver, idp:<group>
+    emailVerified: claim            # claim | issuer (Entra ID sends no email_verified; trust only your own tenant)
+    stepUpAcr: ""                   # acr_values asked for when someone must sign in again with two factors
+    strongAcr: []                   # acr values that mean two factors (amr mfa, hwk or swk always do)
 
 # --- The GitHub Apps. Delivery acts in product orgs; the Provisioning App creates repos and only the
 # provisioning worker may sign for it. Both private keys are sign-only KMS keys (strict mode refuses
@@ -50,6 +68,21 @@ github:
   appClientId: ""
   provisionerAppSlug: ""
   provisionerAppClientId: ""
+# The cloud this installation runs on (ADR 0010), and its region. One cloud per installation: the
+# products it builds use that cloud's services too. Only aws has adapters today.
+cloud:
+  provider: aws        # aws | gcp | azure
+  region: ""
+  project: ""          # gcp: the Google Cloud project the tool runs in
+  serviceAccount: ""   # gcp: the tool's own Google service account, which customers' connect templates trust
+  workspaceProject: "" # gcp: the project holding each workspace's own service account (ADR 0014); "" = the old path
+  billingDataset: ""   # gcp: project.dataset of the Cloud Billing export, for cost reviews
+  subscription: ""     # azure: the subscription the tool runs in
+  keyVault: ""         # azure: the tool's Key Vault (https://<name>.vault.azure.net): secrets and the Apps' keys
+  federationIssuer: "" # azure: the AKS cluster's OIDC issuer URL, which customers' connect templates trust
+  # On Azure, also annotate the tool's service account (tool.serviceAccountAnnotations) with
+  # azure.workload.identity/client-id: <the tool's managed identity's client ID>.
+# Deprecated: cloud.region. Still read when cloud.region is empty.
 awsRegion: ""
 
 # --- The tool's secrets, one file per name (VALXEL_SECRET_STORE=files). An existing Secret with at
@@ -68,10 +101,23 @@ tool:
   workerConcurrency: 4
   governanceRepo: ""                # VALXEL_GOVERNANCE_REPO, if not the default
   configRepo: ""                    # VALXEL_CONFIG_REPO: config changes replayed against past work
+  # The deployment's registry (ADR 0018): the repo new products and estates are proposed to
+  # (VALXEL_REGISTRY_REPO), and the ConfigMap its sync keeps current (registry.yaml), read live.
+  # Unset: the tool's example registry.
+  registryRepo: ""
+  registryConfigMap: ""
+  # A throwaway eval install only (staging, rehearsal, drift): seeding and the test approver
+  # (eval_install.py). Also needs delivery stub and no audit sink; strict mode refuses it.
+  evalInstall: ""
+  releaseRepo: ""                   # VALXEL_RELEASE_REPO: propose main's images there (docs/releases.md#following-main)
   openchoreo:
     tokenUrl: ""                    # their Thunder/IdP token endpoint
     consoleUrl: ""
-  otelEndpoint: ""                  # traces of agent sessions (optional)
+  otelEndpoint: ""                  # traces of agent sessions (optional; agentTelemetry below sets it)
+  traceEnvironment: production      # "test" for a staging or trial install: its traces go to the test project (ADR 0011)
+  # The independent review of every pull request in product repos, started by the GitHub App's
+  # webhook (an agent with none of the author's context, through the gateway). Off until switched on.
+  independentReview: false
   extraSettings: {}                 # any other VALXEL_* setting, by name
   resources:
     api: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
@@ -90,6 +136,8 @@ artifacts:
   existingClaim: ""
 
 # --- Object storage with Object Lock (compliance mode).
+# Buckets by name, or as s3://name on AWS and gs://name on Google Cloud: S3 Object Lock in compliance
+# mode, or Cloud Storage with per-object retention enabled (the tool writes each object Locked).
 archives:
   checkpointBucket: ""              # regulated lanes' checkpoint history (6 years)
   checkpointRetentionDays: 2190
@@ -98,7 +146,29 @@ archives:
   auditArchiveRetentionDays: 2190
 
 # --- Agent sessions: each one a sandbox (Agent Sandbox) under gVisor, in a namespace of its own.
+# Products' own data planes on Google Cloud and Azure: the tool builds them at the product gate in the
+# customer's accounts, as a Job running platform-foundation's plane-builder (agentic-sdlc dataplanes.py).
+# Off: the product gate proposes cluster files to the infrastructure repo instead (as on AWS).
+planes:
+  enabled: false
+  builderImage: ""                  # ghcr.io/valxel-platform/plane-builder:main@sha256:...
+  dbLoginsImage: ""                 # ghcr.io/valxel-platform/db-logins:main@sha256:...
+  domain: ""                        # planes answer at <plane>.<this>, delegated by each customer
+  controlPlaneDomain: ""            # OpenChoreo's control plane; plane agents dial cluster-gateway.<this>
+  acmeEmail: ""
+  adminCidrs: []                    # the tool's egress addresses: the only ones besides the customer's that reach a plane's API
+  # The Secret, in this namespace, holding the client secret each plane's OpenChoreo observer signs in
+  # with (Thunder's openchoreo-observer-resource-reader-client); the build hands it to the plane.
+  observerSecret: {name: "", key: observer}
+
 sessions:
+  # Eval sessions (templates/eval-sessions.yaml): sandboxes for the coder's and reviewer's evals, claimed
+  # by the release and drift jobs and reaching only the eval gateway and the egress proxy. Needs
+  # gateway.eval.enabled.
+  eval:
+    enabled: false
+    warmPool: 1
+    claimer: {namespace: valxel-rehearsal, serviceAccount: release-rehearsal, app: release-rehearsal}
   namespace: valxel-sessions
   createNamespace: true
   runtimeClassName: gvisor
@@ -123,9 +193,28 @@ sessions:
     - codeload.github.com
     - objects.githubusercontent.com
 
-# --- Network policy. cilium: sessions may reach only the names above (FQDN rules), nothing in the
-# cluster but the gateway, never the metadata endpoint. kubernetes: portable NetworkPolicy, which
-# can't name hosts, so sessions may reach any public address on 443; use it only where Cilium isn't.
+  # The customer's own registry proxies (Artifactory, CodeArtifact, Nexus...), https://. Sessions'
+  # npm and pip use them, and the egress proxy allows their hosts. With them set, the public
+  # registries can be taken off `egress` above (in config/egress.yaml first: they're one list).
+  registryMirrors:
+    npm: ""                         # e.g. https://artifacts.acme.com/api/npm/npm/
+    pypi: ""                        # e.g. https://artifacts.acme.com/api/pypi/pypi/simple
+
+# --- The egress proxy: sessions' only way out (egress-proxy.yaml). HTTPS to the hosts above, and git
+# through its broker: sessions push and fetch with a pass, never a GitHub token, and only to the
+# repositories the session was given (valxel_sdlc.git_broker). The broker's key is
+# VALXEL_GIT_BROKER_KEY in secrets.tool (openssl rand -hex 32).
+egressProxy:
+  replicas: 2
+  # true lets sessions tunnel to github.com as well, around the broker: only for a deployment whose
+  # tooling needs it, since a tunnel to github.com can push anywhere.
+  githubDirect: false
+  resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
+
+# --- Network policy. Sessions reach the egress proxy and the gateway, nothing else: not the
+# internet, the cluster, the tool or the metadata endpoint. The proxy reaches the egress list.
+# cilium also limits the proxy to the listed names (FQDN rules); kubernetes (portable
+# NetworkPolicy, which can't name hosts) leaves that to the proxy itself.
 networkPolicy:
   flavor: cilium                    # cilium | kubernetes
   dnsSelector: {k8s-app: kube-dns}
@@ -139,7 +228,8 @@ mesh:
 gateway:
   image:
     repository: ghcr.io/valxel-shared-services/ss-llm-gateway
-    digest: ""                      # required
+    digest: ""                      # required (or ref, as for image)
+    ref: ""
   replicas: 2
   # Secret with ANTHROPIC_API_KEY (the customer's own key; for PHI, under their own BAA),
   # optionally OPENAI_API_KEY, and GATEWAY_DATABASE_URL (spend, reservations, session tokens).
@@ -152,6 +242,45 @@ gateway:
   budgetUsdPerDay: 500
   sessionMaxBudgetUsd: 25
   resources: {requests: {cpu: 250m, memory: 256Mi}, limits: {memory: 1Gi}}
+  # The eval gateway (templates/gateway-eval.yaml): the one the release rehearsal's evals call, inside
+  # production's boundary, never the serving gateway above. Its own provider account and cap.
+  eval:
+    enabled: false
+    existingSecret: valxel-llm-gateway-eval   # ANTHROPIC_API_KEY (an account for evals) and GATEWAY_DATABASE_URL
+    externalSecretKey: ""             # with externalSecrets on: the store's JSON secret that Secret is made from
+    keySha256: ""                     # required when enabled: the rehearsal's key, hashed
+    budgetUsdPerDay: 60
+    callerNamespace: valxel-rehearsal
+    callerApp: release-rehearsal
+
+# --- The grader (templates/grader.yaml, ADR 0018): the tool's evals beside it. Needs VALXEL_GRADER_KEY
+# in secrets.tool (openssl rand -hex 32); probes also VALXEL_GRADER_GATEWAY_KEY (the eval gateway's
+# key) and gateway.eval on. probePercent 0: rules and pair metrics only, no model calls.
+grader:
+  enabled: false
+  everySeconds: 300
+  probePercent: 0
+  callsPerDay: 60
+  resources:
+    requests: {cpu: 50m, memory: 256Mi}
+    limits: {memory: 512Mi}
+
+# --- Estate Mapper (templates/estate-mapper.yaml): reads existing code for mappings. Stateless, on Postgres;
+# the tool runs 0 pods until a mapping starts, up to maxPods while mappings run.
+estateMapper:
+  enabled: false
+  image: {repository: ghcr.io/valxel-adoption/estate-mapper, digest: "", ref: ""}   # ref: the estate_mapper_image pin
+  maxPods: 4
+  idleMinutes: 15                  # no mapping running for this long: back to 0 pods
+  workers: 2                       # mappings one pod runs at once
+  existingSecret: valxel-estate-mapper   # VALXEL_ESTATE_MAPPER_API_KEY, VALXEL_ESTATE_MAPPER_DATABASE_URL, VALXEL_LLM_GATEWAY_API_KEY
+  # With externalSecrets on, that Secret made from the store, as an externalSecrets.items entry
+  # without `secret` (key: a JSON secret; data and template: single values and keys built from them).
+  externalSecret: {}
+  gatewayKeySha256: ""             # required when enabled: Estate Mapper's gateway key, hashed
+  budgetUsdPerDay: 100
+  scratchSize: 20Gi                # clones, per pod
+  resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 4Gi}}
 
 # --- Kafka for audit records: the gateway and the tool publish, the sink reads.
 kafka:
@@ -175,11 +304,29 @@ kafka:
 auditSink:
   image:
     repository: ghcr.io/valxel-shared-services/ss-audit-sink
-    digest: ""                      # required
+    digest: ""                      # required (or ref, as for image)
+    ref: ""
   # Secret with OWNER_URL (the database's owner, used only to set up), WRITER_URL and
   # WRITER_PASSWORD (audit_writer, which may only add rows).
   existingSecret: valxel-audit-database
   serviceAccountAnnotations: {}     # the role that writes the archive bucket
+  resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}
+
+# --- Optional, on Google Cloud and Azure, for an install without the platform's agent-observability
+# collector (a tools cluster from platform-foundation has one on every cloud, and its HelmRelease sets
+# tool.otelEndpoint to it): a collector for the tool's and its agent sessions' traces and events,
+# structure only, to the cloud's own stores (Cloud Trace and Cloud Logging; Application Insights). Its
+# settings are the plane stack's helm_values.agentTelemetry (platform-foundation tofu/modules/gcp,
+# azure); the tool sends there (VALXEL_OTEL_ENDPOINT). It and tool.otelEndpoint don't go together.
+agentTelemetry:
+  enabled: false
+  image:
+    repository: otel/opentelemetry-collector-contrib
+    digest: ""                      # required when enabled
+  project: ""                       # Google Cloud: the plane's project
+  connectionString: ""              # Azure: the agents Application Insights' (not a secret: it only lets a sender write)
+  serviceAccountAnnotations: {}     # Google Cloud: helm_values.serviceAccountAnnotations.collector
+  replicas: 2
   resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}
 
 # --- Optional: make the Secrets above from the customer's secret store with External Secrets.
@@ -188,4 +335,7 @@ externalSecrets:
   enabled: false
   storeRef: {kind: ClusterSecretStore, name: default}
   refreshInterval: 1h
+  # Each: secret (the Secret's name) and key (a JSON secret in the store), data (single values:
+  # [{secretKey, remoteRef: {key, property}}]), or both; template builds keys from them, e.g. a
+  # DATABASE_URL from a database's rotated password: {DATABASE_URL: "postgresql://{{ .username }}:..."}.
   items: []                         # e.g. [{secret: valxel-tool, key: valxel/sdlc/tool}]

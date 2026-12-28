@@ -119,6 +119,16 @@ def _inside(base: Path, rel: str) -> Path:
     return Path(full)
 
 
+# Runtimes other parts of the tool add (`register`): the root's code eval runner adds "eval" (a config
+# PR's coder and reviewer evals, valxel_sdlc.code_eval_runner), so this core runner doesn't import it.
+# Each is (run, the work area's prefix), fixed when it's registered: nothing from a spec names a path.
+SPEC_RUNNERS: dict[str, tuple[Callable[[dict, Path], dict], str]] = {}
+
+
+def register(runtime: str, run: Callable[[dict, Path], dict], *, prefix: str) -> None:
+    SPEC_RUNNERS[runtime] = (run, prefix)
+
+
 def run_spec(spec: dict, root: Path | None = None, *, query=None, on_step=None) -> dict:
     """Run one session from its spec, in `root` (the sandbox's work area): the outcome, with the
     transcript when asked. `query` stands in for the SDK in tests."""
@@ -126,10 +136,10 @@ def run_spec(spec: dict, root: Path | None = None, *, query=None, on_step=None) 
     from .runtime.claude_code import plugin_dirs_from
     from .sandbox import NO_SCRIPTS, claude_settings, clone
 
-    if spec.get("runtime") == "eval":  # a config PR's coder and reviewer evals (valxel_sdlc.code_eval_runner)
-        from .code_eval_runner import run_spec as run_eval_spec
-
-        return run_eval_spec(spec, Path(root or tempfile.mkdtemp(prefix="valxel-eval-")))
+    extra = SPEC_RUNNERS.get(spec.get("runtime") or "")
+    if extra is not None:
+        run, prefix = extra
+        return run(spec, Path(root or tempfile.mkdtemp(prefix=prefix)))
     if spec.get("version") != VERSION or spec.get("runtime") not in ("claude_code", "codex"):
         raise ValueError("unknown session spec")
     root = Path(root or tempfile.mkdtemp(prefix="valxel-run-"))
@@ -143,12 +153,12 @@ def run_spec(spec: dict, root: Path | None = None, *, query=None, on_step=None) 
         dest.write_text(text, encoding="utf-8")
     co = spec.get("checkout") or {}
     if co:
-        cwd = clone(_repo(co["repo"]), co["branch"], co["token"], root)
+        cwd = clone(_repo(co["repo"]), co["branch"], co["token"], root, via=co.get("via", ""))
     else:
         cwd = str(root / "work")
         Path(cwd).mkdir(parents=True, exist_ok=True)
         for rc in spec.get("read_checkouts") or []:  # the code an architect reads: as it was, read-only
-            read_clone(rc["repo"], rc["sha"], rc["token"], root)
+            read_clone(rc["repo"], rc["sha"], rc["token"], root, via=rc.get("via", ""))
     # The tool decided whether this session's shell runs unsandboxed (VALXEL_AGENT_SANDBOX=off);
     # the settings are rebuilt for this home, so carry that one choice across.
     shell = _allows_bash((spec.get("options") or {}).get("settings"))
@@ -193,23 +203,25 @@ def run_codex_spec(spec: dict, root: Path, *, runner=None) -> dict:
 
     co = spec.get("checkout") or {}
     if co:
-        cwd = clone(_repo(co["repo"]), co["branch"], co["token"], root)
+        cwd = clone(_repo(co["repo"]), co["branch"], co["token"], root, via=co.get("via", ""))
     else:
         cwd = str(root / "work")
         Path(cwd).mkdir(parents=True, exist_ok=True)
         for rc in spec.get("read_checkouts") or []:
-            read_clone(rc["repo"], rc["sha"], rc["token"], root)
+            read_clone(rc["repo"], rc["sha"], rc["token"], root, via=rc.get("via", ""))
     scratch = root / "codex"
     scratch.mkdir(parents=True, exist_ok=True)
     return execute(spec, cwd, scratch, runner=runner or run_codex, home_template=os.environ.get("VALXEL_CODEX_HOME", ""))
 
 
-def read_clone(repo: str, sha: str, token: str, root: Path) -> str:
-    """A read-only checkout of `repo` at `sha` under root/work, its token not kept in the clone."""
+def read_clone(repo: str, sha: str, token: str, root: Path, via: str = "") -> str:
+    """A read-only checkout of `repo` at `sha` under root/work, its token not kept in the clone.
+    With `via`, through the git broker with the session's pass (valxel_sdlc.git_broker)."""
     import stat
     import subprocess
 
-    from .sandbox import _askpass, git_proxy_env
+    from .git_broker import remote_url
+    from .sandbox import _askpass, _proxy_env
 
     if not _SHA.fullmatch(str(sha)):
         raise ValueError(f"not a commit sha: {sha!r}")
@@ -218,8 +230,8 @@ def read_clone(repo: str, sha: str, token: str, root: Path) -> str:
     folder = root / ".git-read"
     folder.mkdir(exist_ok=True)
     env = {"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(_askpass(folder, token)),
-           "GIT_TERMINAL_PROMPT": "0", "HOME": str(root / "home"), **git_proxy_env()}
-    for args in (["init", "--quiet"], ["remote", "add", "origin", f"https://github.com/{repo}.git"],
+           "GIT_TERMINAL_PROMPT": "0", "HOME": str(root / "home"), **_proxy_env()}
+    for args in (["init", "--quiet"], ["remote", "add", "origin", remote_url(repo, via)],
                  ["fetch", "--quiet", "--depth", "1", "origin", sha], ["checkout", "--quiet", sha]):
         subprocess.run(["git", "-C", str(dest), *args], check=True, env=env, capture_output=True, timeout=600)
     shutil.rmtree(folder, ignore_errors=True)  # the token goes with it
@@ -336,6 +348,32 @@ def _failed(exc: Exception) -> dict:
 
 class Executor(Protocol):
     def run(self, spec: dict, on_step=None) -> dict: ...
+
+
+class Brokered:
+    """Sessions' git through the broker (valxel_sdlc.git_broker): each spec's tokens become a pass
+    before it leaves the tool, whichever executor runs it."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+
+    def run(self, spec: dict, on_step=None) -> dict:
+        from .git_broker import broker_spec, end_session
+
+        brokered = broker_spec(spec)
+        try:
+            if on_step and "on_step" in inspect.signature(self.inner.run).parameters:
+                return self.inner.run(brokered, on_step=on_step)
+            return self.inner.run(brokered)
+        finally:
+            # However it ended: its pass refused at the proxy, its GitHub tokens revoked (fix 6).
+            try:
+                done = end_session(spec)
+                if done["failed"]:
+                    log.warning("session %s: %d GitHub token(s) not revoked; they expire within the hour",
+                                done["ended"], done["failed"])
+            except Exception:  # the pass still expires; never fail the session's result
+                log.exception("session %s: ending its git access failed", spec.get("id"))
 
 
 def run_with_steps(spec: dict, on_step) -> dict:
@@ -486,17 +524,21 @@ def executor() -> Executor:
     global _executor
     if _executor is None:
         kind = os.environ.get("VALXEL_SESSION_EXECUTOR", "local").lower()
+        ex: Any
         if kind == "kubernetes":
-            _executor = KubernetesExecutor(namespace=os.environ.get("VALXEL_SESSION_NAMESPACE", "valxel-sessions"),
+            ex = KubernetesExecutor(namespace=os.environ.get("VALXEL_SESSION_NAMESPACE", "valxel-sessions"),
                                            pool=os.environ.get("VALXEL_SESSION_POOL", "agent-session"),
                                            port=int(os.environ.get("VALXEL_SESSION_RUNNER_PORT", "8081")),
                                            ready_s=float(os.environ.get("VALXEL_SESSION_READY_S", "120")))
         elif kind == "docker":
             from .session_launcher import executor_from_env
 
-            _executor = executor_from_env()
+            ex = executor_from_env()
         elif kind == "local":
-            _executor = LocalExecutor()
+            ex = LocalExecutor()
         else:
             raise RuntimeError(f"VALXEL_SESSION_EXECUTOR is kubernetes, docker or local, not {kind!r}")
+        from .git_broker import enabled
+
+        _executor = Brokered(ex) if kind != "local" and enabled() else ex
     return _executor

@@ -6,10 +6,13 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from langgraph.types import Command
 
+from . import trace_links
 from .cluster import Busy, Cluster, LeaseLost, MemoryCluster, Notes
 from .engine_parts.base import (  # noqa: F401 - importable from valxel_sdlc.engine as before
     EXPEDITED,
@@ -37,6 +40,7 @@ from .waits import WaitChecker
 from .worksync import InMemoryLinkStore, WorkSync
 
 log = logging.getLogger(__name__)
+APPROVERS_S = 300  # how long the approvers read for a page hold; a decision always reads them again
 
 
 def _taken(claim, feature_id: str) -> bool:
@@ -71,7 +75,9 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         from .ops.incident import build_incident_graph
         from .ops.signals import InMemorySignalStore
         from .outcomes.review import build_review_graph
+        from .roadmap.estate_mapping import build_mapping_graph
         from .roadmap.graphs import build_initiative_graph, build_release_graph
+        from .roadmap.programs import build_program_graph
         from .tenancy import thread_bound
 
         # Writes LangGraph commits from its own worker threads carry no scope: they belong to the
@@ -85,7 +91,9 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
                        "release": build_release_graph(services, checkpointer=checkpointer),
                        "incident": build_incident_graph(services, checkpointer=checkpointer),
                        "inception": build_inception_graph(services, checkpointer=checkpointer),
-                       "review": build_review_graph(services, checkpointer=checkpointer)}
+                       "review": build_review_graph(services, checkpointer=checkpointer),
+                       "program": build_program_graph(services, checkpointer=checkpointer),
+                       "mapping": build_mapping_graph(services, checkpointer=checkpointer)}
         if getattr(services, "signals", None) is None:
             services.signals = InMemorySignalStore()
         if getattr(services, "readings", None) is None:
@@ -100,6 +108,14 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
             from .confidence import InMemoryOutcomeStore
 
             services.gate_outcomes = InMemoryOutcomeStore()
+        if getattr(services, "knowledge_selections", None) is None:
+            from .knowledge.selector import InMemorySelectionStore
+
+            services.knowledge_selections = InMemorySelectionStore()
+        if getattr(services, "knowledge_links", None) is None:
+            from .knowledge.links import InMemoryRecordLinks
+
+            services.knowledge_links = InMemoryRecordLinks()
         if getattr(services, "provision_queue", None) is None:
             from .provision_queue import InMemoryProvisionQueue
 
@@ -128,8 +144,13 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         self.cost_tolerance = float(os.environ.get("VALXEL_COST_TOLERANCE") or 0.2)
         self.index = index or InMemoryIndex()
         self._create_lock = threading.Lock()
+        # Each mapping's repos from its start, before its state is written.
+        self._mapping_repos: dict[str, list[str]] = {}
         services.features = self.feature_summaries  # what the product has built, for agents and G4
         services.initiatives = self.initiative_summaries
+        # A program asks a domain through its intake (ADR 0016): the child initiative runs on its own.
+        services.program_ask = lambda **kw: self.create_initiative(**kw, background=True)
+        services.program_roll_back = self.program_roll_back
         services.feature_titles = lambda ids: {i: (self._state(i).get("title") or i) for i in ids}
         services.release_waits = self._release_waits
         services.release_for = self.release_for
@@ -142,6 +163,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         services.roadmap_fit = self.roadmap_fit
         services.incident_signals = lambda iid: services.signals.for_incident(iid)
         services.suspects = self.suspects
+        services.built_by = lambda product_id, version: trace_links.built_by(self, product_id, version)
         services.undo_plan = self.undo_plan  # the smallest undo first (ops/undo.py, T-104)
         services.feature_state = self._state
         services.flag_of = lambda fid: (self._state(fid).get("release") or {}).get("flag", "")
@@ -179,7 +201,8 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         if getattr(services, "aws_tags", None) is None:
             from .ops.inventory import aws_tags_from_env
 
-            services.aws_tags = aws_tags_from_env()
+            ws = services.workspaces
+            services.aws_tags = aws_tags_from_env(getattr(ws, "workspace_of", None))
         # Scan upkeep: security findings on products' default branches (valxel_sdlc.upkeep).
         from .upkeep.service import Upkeep
 
@@ -194,6 +217,8 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         # Asked once, across replicas and repeated steps (cluster.py): what a graph step asks another
         # system to start, so a step run again after a crash doesn't ask twice.
         services.ask_once, services.unask = self.cluster.claim, self.cluster.unclaim
+        if (notifier := getattr(services, "notifier", None)) is not None:
+            notifier.cluster = self.cluster  # what a channel didn't take, for any replica to retry
         services.cluster = self.cluster  # shared notes the pipeline reads (safe mode: valxel_sdlc.safe_mode)
         if getattr(services, "cohort_logs", None) is None:
             from .ops.cohorts import from_env as cohorts_from_env
@@ -229,6 +254,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         self.sync_errors = Notes(self.cluster, "sync_error")
         services.work_sync = self.work  # G6 reconciles the tracker with the traceability matrix
         self.waits = WaitChecker(services, self.cluster)
+        self._governance_now: dict[str, tuple[float, Any]] = {}  # what with_approvers read, and until when
         self._watcher: threading.Thread | None = None
         self._stop = threading.Event()
 
@@ -313,6 +339,18 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         finally:
             lease.release()
         self._wake_release_waits(feature_id)
+        self._promote_patterns(feature_id)
+
+    def _promote_patterns(self, feature_id: str) -> None:
+        """A design whose new kinds repeat often enough: file their templates in the platform's product."""
+        try:
+            requests = (self._state(feature_id) or {}).get("template_requests") or []
+            if requests:
+                from . import patterns
+
+                patterns.promote(self, requests)
+        except Exception as exc:  # noqa: BLE001 - the feature's run is done; this is asked again on the next
+            log.warning("template requests for %s: %s", feature_id, exc)
 
     def _prune(self, thread_id: str) -> None:
         """Keep only the thread's latest checkpoint. The tool never goes back to an earlier one, and
@@ -375,7 +413,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         try:
             s = self._state(feature_id)
             kind = kind_of(feature_id)
-            result = ({} if not s else self.work.sync(s) if kind == "feature" else
+            result = ({} if not s or kind in ("program", "mapping") else self.work.sync(s) if kind == "feature" else
                       self.work.sync_initiative(s) if kind == "initiative" else
                       self.work.sync_incident(s) if kind == "incident" else self.work.sync_release(s))
             self.sync_errors.pop(feature_id, None)
@@ -481,9 +519,12 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
                simulate_faults: dict[str, int] | None = None, budget_usd: float | None = None,
                background: bool = False, not_duplicate_reason: str = "", initiative_id: str = "",
                track: str = "standard", hotfix: dict | None = None, pilot: bool = False,
-               profile: str = "", attachments: tuple[str, list[dict]] | None = None, ui: bool | None = None) -> str:
+               profile: str = "", attachments: tuple[str, list[dict]] | None = None, ui: bool | None = None,
+               eval_seed: dict | None = None) -> str:
         from . import profiles
         from .duplicates import DuplicateIntent
+
+        seeded = _seed(eval_seed)  # an eval install's seeded case only (ADR 0018); the seed node checks again
 
         # Read and validate the product's governance from its own org, and pin the commits.
         snap = self.services.snapshot(product_id)
@@ -510,8 +551,11 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
             seq = self.index.next_number(product_id)
             feature_id = f"{product_id}-FEAT-{seq}"
             self.index.add(feature_id, product_id, title, seq, workspace=self.workspace_of_product(product_id))
+        gov_variant, pins = self._governance_pins(feature_id, product_id, track, snap.pins)
         inp = {"feature_id": feature_id, "product_id": product_id, "title": title, "description": description,
-               "created_by": created_by, "simulate_faults": dict(simulate_faults or {}), "governance": snap.pins,
+               "created_by": created_by, "simulate_faults": dict(simulate_faults or {}), "governance": pins,
+               # A share of a product's new features pins its merged governance change first (canary_ref).
+               "governance_variant": gov_variant,
                "related_features": similar, "not_duplicate_reason": not_duplicate_reason.strip(),
                "initiative_id": initiative_id, "track": track, "hotfix": dict(hotfix or {}), "pilot": bool(pilot),
                "profile": profile, "profile_note": safe_note, "ship": ship,
@@ -519,6 +563,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
                **self._ui(product_id, title, description, ui),
                # A share of new features runs on the candidate config, when one is set (VALXEL_CANARY_*).
                "config_variant": self.services.canary_variant(feature_id, snap.product.data_class, track)}
+        inp |= seeded
         if budget_usd:
             inp["token_budget_usd"] = float(budget_usd)
         if attachments and attachments[1]:  # (intake conversation, files): moved under the feature first
@@ -606,6 +651,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
     def pending(self, feature_id: str) -> list[dict]:
         snap = self._g(feature_id).get_state(self._config(feature_id))
         out = [{"interrupt_id": i.id, **i.value} for i in snap.interrupts]
+        out = self.with_approvers(feature_id, out, snap.values)
         for p in out:  # a release's date decision shows where its features are now, not when it opened
             if p.get("gate") == "release_date":
                 p.update(self._date_choices(feature_id))
@@ -616,20 +662,77 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         can_ship = bool(r.get("ready")) and not r["must"]["missing"]
         return {"readiness": r, "can_ship": can_ship, "allowed": (["ship_ready"] if can_ship else []) + ["move_date"]}
 
-    def item(self, feature_id: str, interrupt_id: str) -> dict:
+    def with_approvers(self, thread_id: str, items: list[dict], state: dict, *, fresh: bool = False) -> list[dict]:
+        """The open questions with today's approvers (engine_parts/approvers.py). To show them, governance
+        read in the last APPROVERS_S will do, and one that can't be read leaves the names it opened with.
+        `fresh`, to decide: governance is read now, and GovernanceError when it can't be."""
+        from .engine_parts import approvers
+        from .governance.errors import GovernanceError
+
+        def read(key: str, load: Callable[[], Any]) -> Any:
+            until, got = self._governance_now.get(key, (0.0, None))
+            if fresh or until <= time.monotonic():
+                self._governance_now[key] = (time.monotonic() + APPROVERS_S, None)  # down: not asked per question
+                got = load()
+                self._governance_now[key] = (time.monotonic() + APPROVERS_S, got)
+            if got is None:
+                raise GovernanceError(f"{key}'s governance couldn't be read a moment ago")
+            return got
+
+        out = []
+        for p in items:
+            try:
+                out.append(p if p.get("type") == "external" else approvers.today(self.services, state, p, read))
+            except Exception as exc:
+                if fresh:
+                    raise GovernanceError(f"{thread_id}: who decides this can't be read: {exc}") from exc
+                log.warning("%s: today's approvers can't be read, showing the earlier ones: %s", thread_id, exc)
+                out.append(p)
+        return out
+
+    def item(self, feature_id: str, interrupt_id: str, *, fresh: bool = False) -> dict:
+        """One open question. `fresh` before a person decides it: see `with_approvers`."""
         for p in self.pending(feature_id):
             if p["interrupt_id"] == interrupt_id:
-                return p
+                return self.with_approvers(feature_id, [p], self._state(feature_id), fresh=True)[0] if fresh else p
         raise KeyError(f"No pending interrupt {interrupt_id} on {feature_id}")
+
+    def _oncall_reachable(self, product_id: str) -> None:
+        """Nothing reaches production that nobody would be paged for (T-198): the product needs its
+        PagerDuty service (ops/paging.py). Offline stand-ins page nobody, so only once paging is set
+        up, or the tool runs live, does a product without one stop at G6."""
+        keys = getattr(getattr(self.services, "pager", None), "routing_keys", None) or {}
+        if product_id not in keys and (keys or self.services.settings.mode == "live"):
+            from .graph import InvalidDecision
+
+            raise InvalidDecision(f"{product_id} has no on-call to page for its incidents: add its PagerDuty "
+                                  "service's Events API v2 key to VALXEL_PAGERDUTY_ROUTING_KEYS, then approve G6")
+
+    def _governance_pins(self, feature_id: str, product_id: str, track: str, pins: dict) -> tuple[str, dict]:
+        """("canary", the canary commit's pins) for the product's canary share (ADR 0018); ("", pins) else."""
+        if self.services.governance_variant(feature_id, product_id, track) != "canary":
+            return "", pins
+        canary = self.services.governance.current_pins(product_id, canary=True)
+        return "canary", self.services.snapshot(product_id, canary).pins
 
     def decide(self, feature_id: str, interrupt_id: str, decision: dict, *, background: bool = False,
                update: dict | None = None) -> dict:
         if self.is_running(feature_id):
             raise RuntimeError(f"{feature_id} is still running; decide once it is waiting")
+        ws = self.services.workspaces
+        paused, workspace_of = getattr(ws, "paused", None), getattr(ws, "workspace_of", None)
+        held = paused(workspace_of(self.view(feature_id)["product_id"])) if paused and workspace_of else None
+        if held:  # the kill switch (fix 8): decisions wait until it's resumed
+            from .pause import WorkspacePaused
+
+            raise WorkspacePaused(f"the workspace is paused ({held.get('reason', '')}): decisions wait until it's "
+                                  "resumed")
         item = self.item(feature_id, interrupt_id)
         if item["type"] == "external":
             raise RuntimeError(f"{feature_id} is waiting on {item.get('label', 'an external system')}, not a person")
         d = normalize(decision, tuple(item["allowed"]))  # validate before resuming
+        if item.get("gate") == "g6" and d["decision"] == "approve":
+            self._oncall_reachable(self.view(feature_id)["product_id"])
         if d["decision"] == "merge" and (not d.get("into") or d["into"] == feature_id):
             from .graph import InvalidDecision
 
@@ -638,6 +741,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
             from .graph import InvalidDecision
 
             raise InvalidDecision("Accepting a security risk needs a reason")
+        self._unread(item, d)
         asked = self.services.effort.asked_at(feature_id, interrupt_id)
         if asked:  # how long the question waited for a person
             from .pilot import minutes_between
@@ -657,16 +761,30 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         self._run(feature_id, cmd)
         return self.view(feature_id)
 
+    def _unread(self, item: dict, d: dict) -> None:
+        """Approving work done without the rules, decisions or contracts that bind it takes saying so (ADR 0019)."""
+        missing = sorted({s for k in ("knowledge", "rules") for s in (item.get(k) or {}).get("must_accept") or []})
+        accepted = d.pop("accept_unread", False)
+        if d["decision"] != "approve" or not missing:
+            return
+        if not accepted:
+            from .graph import InvalidDecision
+
+            raise InvalidDecision(f"The agents worked without {', '.join(missing)}: it couldn't be read. Accept that "
+                                  "(accept_unread) to approve, or send it back to be done again")
+        d["accept_unread"] = missing
+
     def _separation(self, feature_id: str, item: dict, d: dict) -> None:
         """Whoever wrote the work doesn't approve it (valxel_sdlc.separation): every way a decision
         arrives comes through here. Recorded on the decision when the rule applied."""
-        if item.get("type") not in ("gate", "handback") or kind_of(feature_id) != "feature":
+        kind = kind_of(feature_id)
+        if item.get("type") not in ("gate", "handback") or kind not in ("feature", "mapping"):
             d.pop("waiver_reason", None)
             return
         from . import separation
 
         state = self._state(feature_id)
-        data_class = self.services.feature_snapshot(state).product.data_class
+        data_class = self.services.feature_snapshot(state).product.data_class if kind == "feature" else ""
         result = separation.check(state, item, d, data_class, self.services.settings.limits)
         if result:
             d["separation"] = result
@@ -725,7 +843,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
                    "budget_usd": d.get("budget_usd"), "override": bool(d.get("override_reason")),
                    "accepted_risk": d["decision"] == "accept_risk", "via": d.get("via"),
                    "separation": d.get("separation"), "rewritten_by": d.get("rewritten_by"),
-                   "waiver_reason": d.get("waiver_reason"),
+                   "waiver_reason": d.get("waiver_reason"), "accepted_unread": d.get("accept_unread") or [],
                    "active_minutes": d.get("active_minutes")}
         self.services.audit.record("gate.decide", actor=str(d.get("approver") or "unknown"),
                                    resource=(kind_of(feature_id), [feature_id]), workspace=self._cached_workspace(feature_id),
@@ -769,6 +887,7 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
         from .independent_review import for_feature as independent_reviews
         from .telemetry import sessions as agent_sessions
         pending = [{"interrupt_id": i.id, **i.value} for i in snap.interrupts]
+        pending = self.with_approvers(feature_id, pending, s)
         return {
             "feature_id": feature_id,
             "product_id": s.get("product_id"),
@@ -908,6 +1027,16 @@ class FeatureEngine(WatchingMixin, RoadmapMixin, OperationsMixin, CostsMixin, Re
                 d = {"decision": "resolved", "feedback": "resolved by a human"}
             self.decide(feature_id, p["interrupt_id"], {"approver": approver, "active_minutes": 5, **d})
         return self.view(feature_id)
+
+
+def _seed(eval_seed: dict | None) -> dict:
+    """{'eval_seed': ...} for a seeded case in an eval install, {} for any other feature; refused elsewhere."""
+    from . import eval_install
+
+    why = eval_install.why_not() if eval_seed else ""
+    if why:
+        raise PermissionError(f"A feature can't be seeded here: {why}")
+    return {"eval_seed": dict(eval_seed)} if eval_seed else {}
 
 
 def _safe_banner(cluster, product_id: str) -> dict | None:

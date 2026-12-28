@@ -62,7 +62,8 @@ def test_manifest_with_a_public_base_url_points_everything_at_it_and_registers_t
     assert m["public"] is False and m["default_permissions"] == DELIVERY_PERMISSIONS
     prov = github_apps.manifest("provisioner", name="p", port=8080, redirect="r",
                                 base_url="https://valxel.example.com")
-    assert prov["hook_attributes"]["active"] is True and prov["default_events"] == []
+    assert prov["hook_attributes"]["active"] is True
+    assert prov["default_events"] == github_apps.EVENTS["provisioner"]
 
 
 def test_public_base_requires_a_reachable_absolute_url():

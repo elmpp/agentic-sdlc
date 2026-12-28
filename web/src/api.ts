@@ -118,12 +118,23 @@ export interface AwsResource {
   monthly_usd: Record<string, number>;
   alarms?: { name: string; severity: string; says: string }[];
 }
+/** A cloud service the catalog doesn't offer: the product provisions it (infra/<name>/ in its repo). */
+export interface SelfProvisioned {
+  name: string;
+  service: string;
+  provisioned_by: string;
+  access: Record<string, string[]>;
+  guarantees: Partial<Record<"security" | "audit" | "observability" | "metrics" | "cost", string>>;
+}
 export interface AwsResources {
+  cloud?: string;
+  cloud_name?: string;
   resources: AwsResource[];
   monthly_usd: Record<string, number>;
   region: string;
   accounts: Record<string, string>;
   note: string;
+  self_provisioned?: SelfProvisioned[];
 }
 
 /** The top of a gate (valxel_sdlc.decisions). */
@@ -162,7 +173,15 @@ export interface ScreensAtRelease {
     id: string;
     name: string;
     app: string;
-    staging?: { route?: string; result?: string; desktop?: string; phone?: string };
+    staging?: {
+      route?: string;
+      result?: string;
+      desktop?: string;
+      phone?: string;
+      visual?: Partial<
+        Record<"desktop" | "phone", { status: "missing" | "expected" | "unexpected"; percent?: number }>
+      >;
+    };
     violations: { fingerprint?: string; rule: string; severity: string; title: string }[];
   }[];
 }
@@ -196,6 +215,74 @@ export interface RecordPr {
   repo: string;
   number: number;
 }
+export interface ObservabilityTemplate {
+  title: string;
+  version: number;
+  latency_ms: number;
+  sli: string;
+  panels: string[];
+}
+
+export interface ObservabilityAlert {
+  name: string;
+  severity: string;
+  windows: string[];
+  says: string;
+  error_share_over?: number;
+  replicas_at?: number;
+}
+
+/** One component's proposal at G4: keep what was approved, reuse a template, or a new draft. */
+export interface ObservabilityRec {
+  repo: string;
+  role: string;
+  choice: "keep" | "reuse" | "new";
+  template: string;
+  version: number;
+  title: string;
+  options: string[];
+  templates: Record<string, ObservabilityTemplate>;
+  tier: number;
+  availability_pct: number;
+  latency_ms: number;
+  alerts: ObservabilityAlert[];
+  why: string;
+}
+
+/** What the architect changed for one component; fields left out keep the proposal's. */
+export interface ObservabilityChoice {
+  repo: string;
+  template?: string;
+  availability_pct?: number;
+  latency_ms?: number;
+}
+
+export interface AlertReview {
+  fired: { component: string; alert: string }[];
+  unalerted: string[];
+}
+
+/** On-call's answer for one alert: useful or noise, or "missed" where none fired. */
+export interface AlertVerdict {
+  component: string;
+  alert: string;
+  verdict: "useful" | "noise" | "missed";
+}
+
+export interface ObservabilityEvidence {
+  components: {
+    repo: string;
+    template: string;
+    version: number;
+    availability_pct: number;
+    latency_ms: number;
+    draft: boolean;
+    staging: "data" | "none" | "unknown";
+  }[];
+  pr: string;
+  missing_data: string[];
+}
+
 export interface PendingItem {
   // In the Decisions inbox: grouping, and whether it may be approved with others.
   product_name?: string;
@@ -233,6 +320,18 @@ export interface PendingItem {
   code_read?: CodeRead | null;
   // G4: the approved maximums the design's added load raises.
   capacity_change?: CapacityChange[] | null;
+  /** G4: each component's proposed targets, alerts and dashboard template (ADR 0013). */
+  observability?: ObservabilityRec[] | null;
+  /** G4: each agent's proposed eval plan (ops/evals.py, ADR 0017). */
+  evals?: EvalRec[] | null;
+  /** G5: each agent's drafted cases against its plan. */
+  eval_coverage?: EvalCoverageRow[] | null;
+  /** An incident's postmortem: the SLO alerts that fired, and components none fired for (ADR 0013). */
+  alert_review?: AlertReview | null;
+  /** An incident's postmortem: what broke, the tool's guess and the choices (ops/incident.PRODUCT_CAUSES). */
+  product_cause?: { guess: string; choices: string[] } | null;
+  /** G6: each changed component's approved plan, and whether staging saw traffic for it. */
+  observability_evidence?: ObservabilityEvidence | null;
   // The product gate: the capacity plan's cost per production stage, and the product's own fixed costs.
   capacity?: CapacitySummary | null;
   fit?: { to: "design" | "architecture"; text: string }[];
@@ -253,6 +352,8 @@ export interface PendingItem {
   quality?: { suites: QualitySuite[]; waivers: Waiver[] } | null;
   new_repos?: RepoPlan[];
   aws_resources?: AwsResources | null;
+  /** At G4: the AWS actions the design's own services need, granted after an approval in GitHub. */
+  aws_access?: { service: string; type: string; actions: string[]; careful: string[] }[];
   // At G6: the traceability matrix. When it blocks, approving needs an override and its reason.
   traceability?: ReleaseTraceability | null;
   // At a shared lane's G6: each release candidate, and whether its workflow published it.
@@ -279,6 +380,8 @@ export interface PendingItem {
     title: string;
   }[];
   design_review?: DesignReview | null;
+  knowledge?: KnowledgeShown | null;
+  rules?: SpecRules | null;
   related_features?: SimilarItem[];
   kind?: "feature" | "initiative" | "release";
   initiative?: InitiativeDraft;
@@ -306,8 +409,11 @@ export interface PendingItem {
   can_decide: boolean;
   needs_passkey?: boolean; // they'd decide through a workspace group after a passkey sign-in
   allowed?: string[];
+  /** A pre-production failure's likely cause (ops/test_triage.py), on a delivery escalation. */
+  triage?: Triage;
   artifact?: { id: string; kind: string } | null;
   preview?: string;
+  impact_questions?: string[];
   score?: number | null;
   loops?: number | null;
   cost_usd?: number;
@@ -451,6 +557,47 @@ export interface Correction {
   at: string;
 }
 
+export interface ImpactRow {
+  kind: string;
+  id: string;
+  title: string;
+  because: {
+    type: string;
+    label: string;
+    note: string;
+    source: { repo: string; path?: string; commit: string };
+  }[];
+}
+
+/** What a change affects, and what the record can't say (knowledge/answers.py). */
+export interface Impact {
+  target: { kind: string; id: string; title: string };
+  summary: string;
+  direct: ImpactRow[];
+  indirect: ImpactRow[];
+  domains: ImpactRow[];
+  holds: ImpactRow[];
+  unknown: string[];
+  as_of: { product: string; repo: string; commit: string; at: string }[];
+}
+
+/** Who uses what a design changes, beyond the repos it names: a row for each repo and the changed repo it uses. */
+export interface DesignImpact {
+  repos: string[];
+  affected: (ImpactRow & { how: "direct" | "indirect"; uses: string })[];
+  domains: ImpactRow[];
+  new: string[];
+  unknown: string[];
+}
+
+export interface DomainAnswers {
+  product: string;
+  question: string;
+  answers: { id: string; kind: string; text: string; label: string; where: string; commit: string }[];
+  more: number;
+  unread: string[];
+}
+
 export interface Lesson {
   id: string;
   phase: string;
@@ -460,6 +607,9 @@ export interface Lesson {
   pr?: string;
   feature_id?: string;
   why?: "remember" | "takeover" | "repeat";
+  /** A lesson about missing context: the records agents are shown first, for requests like `when`. */
+  needs?: string[];
+  when?: string;
 }
 
 export interface LessonsOverview {
@@ -690,12 +840,55 @@ export interface ContractChange {
   breaking: boolean;
   note: string;
 }
+export interface RuleRef {
+  id: string;
+  statement: string;
+  note: string;
+}
+/** The business rules a spec sets, for the person whose approval approves them. */
+export interface SpecRules {
+  new: { id: string; statement: string; why: string; criteria: string[]; supersedes: RuleRef[] }[];
+  relies_on: RuleRef[];
+  terms: { term: string; meaning: string }[];
+  none: string;
+  /** Rules in force closest to the request that the spec doesn't mention. */
+  closest: RuleRef[];
+  more: number;
+  problems: string[];
+  unread: string[];
+  /** Unread sources of the rules: approving needs `accept_unread`. */
+  must_accept?: string[];
+}
+/** What a phase's agents were given of the product's record, by id. */
+export interface KnowledgeShown {
+  /** null when the log of what was shown could not be kept. */
+  shown: number | null;
+  titles_only: string[];
+  /** Unread sources of what binds the design: approving needs `accept_unread`. */
+  must_accept?: string[];
+  left_out: { kind: string; id: string }[];
+  unread: string[];
+}
+export interface RuleOwner {
+  id: string;
+  title: string;
+  owner: string;
+  also: string[];
+  problem: string;
+  gap: string;
+  evidence: string;
+}
+
 export interface DesignReview {
   findings: string[];
   builds_on: AdrRef[];
   supersedes: { adr: string; supersedes: string; title: string }[];
   contracts: ContractChange[];
   related: AdrRef[];
+  /** Decisions on these repos the design says don't apply, and why. */
+  not_applicable?: { id: string; title: string; why: string }[];
+  /** Who must keep each new rule and decision (ADR 0021): approving G4 approves these. */
+  owners?: RuleOwner[];
   in_flight: {
     feature: string;
     title: string;
@@ -711,6 +904,9 @@ export interface RepoPlan {
   role: string;
   purpose: string;
   template?: string;
+  /** A new kind of component: no template fits; built on this role's template and beyond it. */
+  new?: boolean;
+  why?: string;
   visibility?: string;
   ruleset?: { required_approvals?: number; required_checks?: string[] };
   teams?: Record<string, string>;
@@ -872,6 +1068,8 @@ export interface Member {
   name: string;
   email: string;
   github_login: string;
+  /** Set when the person linked their own GitHub account through GitHub: their approvals there count. */
+  github_id?: number;
   role: Role;
   products: string[];
   status: "invited" | "active" | "suspended";
@@ -922,6 +1120,23 @@ export interface Connection {
     user?: string;
   };
 }
+export interface WorkspaceClouds {
+  cloud: "aws" | "gcp" | "azure";
+  name: string;
+  noun: string;
+  accounts?: { non_production: string; production: string };
+  region?: string;
+  planes: { non_production: string; production: string };
+}
+
+export interface CloudGuide {
+  cloud: "aws" | "gcp" | "azure";
+  name: string;
+  noun: string;
+  links: Record<string, string>;
+  steps: string[];
+}
+
 export interface ToolRow {
   tool: string;
   name: string;
@@ -1033,6 +1248,8 @@ export interface IncidentRow {
   opened_at: string;
   firing: number;
   links: Record<string, string>;
+  /** Closed incidents: what broke, as on-call tagged it at the postmortem. */
+  product_cause?: { cause: string; by: string; kept_guess: boolean } | null;
 }
 
 export interface PilotFeature {
@@ -1276,6 +1493,19 @@ export interface InceptionIn {
   budget_usd: number;
   product_id: string;
   research?: string;
+  workspace?: string;
+  /** A mapped domain raised above L0: the inception sets it up as a product. */
+  domain?: string;
+}
+
+/** A domain raised above L0 with no product yet (ADR 0016). */
+export interface DomainToSetUp {
+  id: string;
+  name?: string;
+  org: string;
+  level: string;
+  purpose?: string;
+  repos?: (string | { repo: string })[];
 }
 
 export interface RoadmapInitiative {
@@ -1424,6 +1654,12 @@ export interface Draft {
   name: string;
   org: string;
   budget_usd: number;
+  // A new product's cloud accounts (cloud/onboarding.py): "given" with both IDs and the region (its own),
+  // "shared" (its workspace's clusters), or "later".
+  cloud: "" | "given" | "later" | "shared";
+  cloud_accounts: { non_production?: string; production?: string };
+  region: string;
+  placement?: "" | "shared" | "dedicated";
 }
 export type RequestSize = "feature" | "initiative" | "product";
 export type ResearchDepth = "quick" | "thorough" | "own";
@@ -1444,6 +1680,9 @@ export const ATTACH_ACCEPT = ".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md,.csv,.jso
 export interface IntakeSession {
   id: string;
   owner: string;
+  workspace?: string;
+  /** The installation's cloud (ADR 0010): every product runs on it. */
+  cloud?: "aws" | "gcp" | "azure";
   lanes: string[];
   draft: Draft;
   ready: boolean;
@@ -1638,7 +1877,239 @@ export interface Inventory {
   problems: string[];
 }
 
+/** The Support page (valxel_sdlc.support): links that open a product's Grafana or MLflow, signed in by the tool. */
+export interface SupportLink {
+  to: "grafana" | "mlflow";
+  label: string;
+  detail: string;
+  href: string;
+  role?: "Viewer" | "Editor";
+  plane?: "prod" | "nonprod";
+  cluster?: string;
+}
+/** A product's approved targets in brief, and its last tuning review (ADR 0013). */
+export interface ObservabilityStatus {
+  product_id: string;
+  components: {
+    repo: string;
+    template: string;
+    version: number;
+    availability_pct: number;
+    latency_ms: number;
+  }[];
+  last_review: { month?: string; at?: string; pr?: string; changes?: number; by?: string };
+  wait_minutes: number;
+  can_review: boolean;
+}
+
+export interface TuningChange {
+  repo: string;
+  field: string;
+  from: number | string;
+  to: number | string;
+  why: string;
+  evidence: string[];
+}
+
+export interface TuningReview {
+  changes: TuningChange[];
+  pr: string;
+  last_review: ObservabilityStatus["last_review"];
+}
+
+export interface SupportProduct {
+  product: string;
+  name: string;
+  links: SupportLink[];
+}
+export interface SupportSettings {
+  /** Whose grant: the workspace's (its shared clusters' MLflow) or the product's own. */
+  scope: string;
+  /** The products sharing that MLflow, when it's the workspace's. */
+  shared_by?: string[];
+  mlflow_groups: string[];
+  version: number;
+  by?: string;
+  at?: string;
+  groups: { slug: string; name: string }[];
+}
+/** What the person may read of the product through its environments' observers, and where. */
+export interface SupportObserve {
+  components: string[];
+  environments: string[];
+  logs: boolean;
+  traces: boolean;
+}
+export interface SupportDetail {
+  product: string;
+  links: SupportLink[];
+  grafana_role: string;
+  mlflow: boolean;
+  observe?: SupportObserve;
+  settings?: SupportSettings;
+}
+export interface SupportLogs {
+  component: string;
+  env: string;
+  minutes: number;
+  until?: string | null;
+  available: boolean;
+  lines: string[];
+}
+export interface SupportSpan {
+  span_id: string;
+  parent?: string | null;
+  name: string;
+  start?: string;
+  duration_ms: number;
+  status?: string;
+}
+export interface SupportTrace {
+  trace_id: string;
+  env: string;
+  available: boolean;
+  summary: {
+    spans?: number;
+    errors?: number;
+    request?: { name: string; duration_ms: number; status?: string };
+    failed_at?: { name: string; duration_ms: number; message?: string; service?: string };
+    slowest?: { name: string; duration_ms: number; service?: string };
+  };
+  spans: SupportSpan[];
+}
+
+/** A program across a workspace's domains (ADR 0016) and where each domain's share is. */
+export interface ProgramSummary {
+  id: string;
+  title: string;
+  workspace: string;
+  status: string;
+  steps: number;
+  waves_left: number;
+  created_by: string;
+  running: boolean;
+}
+export interface ProgramStep {
+  id: string;
+  domain: string;
+  kind: "change" | "expand" | "migrate" | "contract";
+  what: string;
+  contract: string;
+  needs: string[];
+  product_id: string;
+  initiative: string;
+  initiative_status: string;
+  release: string;
+  release_status: string;
+  where: "shipped" | "this wave" | "asked" | "later";
+  blocked_on: { gate: string; approvers: string[] }[];
+}
+export interface Program {
+  id: string;
+  title: string;
+  workspace: string;
+  status: string;
+  request: string;
+  waves: string[][];
+  shipped: string[];
+  steps: ProgramStep[];
+  releases: Record<string, string>;
+  approved_by: string;
+  findings: string[];
+  record_pr: string;
+  pending: {
+    interrupt_id: string;
+    type: string;
+    gate?: string;
+    wait?: string;
+    label?: string;
+    approvers?: string[];
+  }[];
+}
+
+/** A mapping: Estate Mapper reading a workspace's existing systems (ADR 0016). */
+export interface MappingSummary {
+  id: string;
+  title: string;
+  workspace: string;
+  status: string;
+  repos: number;
+  domains: string[];
+  created_by: string;
+  running: boolean;
+}
+export interface Mapping {
+  id: string;
+  title: string;
+  workspace: string;
+  status: string;
+  repos: string[];
+  prefix: string;
+  estate_org: string;
+  estate_repo: string;
+  batch: number;
+  delta: { new?: string[]; changed?: Record<string, string[]>; unchanged?: string[] };
+  job: { stage?: string; error?: string | null };
+  record: Record<string, unknown>;
+  domains: {
+    id: string;
+    org: string;
+    repos: string[];
+    depends_on: string[];
+    level: string;
+    record_supports: string;
+  }[];
+  pending: {
+    interrupt_id: string;
+    type: string;
+    gate?: string;
+    wait?: string;
+    label?: string;
+    approvers?: string[];
+    allowed?: string[];
+    needs?: string[];
+  }[];
+}
+
 export const api = {
+  mappings: () => request<MappingSummary[]>("GET", "/mappings"),
+  mapping: (id: string) => request<Mapping>("GET", `/mappings/${encodeURIComponent(id)}`),
+  domainsToSetUp: (workspace: string) =>
+    request<DomainToSetUp[]>("GET", `/mappings/to-set-up?workspace=${encodeURIComponent(workspace)}`),
+  mappingCoverage: (workspace: string) =>
+    request<{ repo: string; mapping: string }[]>(
+      "GET",
+      `/mappings/coverage?workspace=${encodeURIComponent(workspace)}`,
+    ),
+  startMapping: (body: { workspace: string; repos: string[]; prefix: string; estate_org: string }) =>
+    request<{ mapping_id: string }>("POST", "/mappings", body),
+  programs: () => request<ProgramSummary[]>("GET", "/programs"),
+  program: (id: string) => request<Program>("GET", `/programs/${encodeURIComponent(id)}`),
+  support: () => request<{ products: SupportProduct[]; configured: boolean }>("GET", "/support"),
+  supportProduct: (id: string) => request<SupportDetail>("GET", `/support/${encodeURIComponent(id)}`),
+  supportLogs: (
+    id: string,
+    q: { component: string; env: string; minutes: number; search: string; until?: string },
+  ) =>
+    request<SupportLogs>(
+      "GET",
+      `/support/${encodeURIComponent(id)}/logs?${new URLSearchParams({
+        component: q.component,
+        env: q.env,
+        minutes: String(q.minutes),
+        search: q.search,
+        ...(q.until ? { until: q.until } : {}),
+      })}`,
+    ),
+  supportTrace: (id: string, traceId: string, env: string) =>
+    request<SupportTrace>(
+      "GET",
+      `/support/${encodeURIComponent(id)}/traces/${encodeURIComponent(traceId)}?env=${encodeURIComponent(env)}`,
+    ),
+  setSupport: (id: string, mlflowGroups: string[]) =>
+    request<SupportSettings>("PUT", `/support/${encodeURIComponent(id)}/settings`, {
+      mlflow_groups: mlflowGroups,
+    }),
   changes: (productId: string, since?: string) =>
     request<ChangeRecord[]>(
       "GET",
@@ -1804,7 +2275,11 @@ export const api = {
   intakeSay: (id: string, text: string) => request<IntakeSession>("POST", `/intake/${id}/messages`, { text }),
   intakeDraft: (
     id: string,
-    changes: Partial<Omit<Draft, "experience">> & { experience?: Partial<Record<ExperienceKey, string>> },
+    changes: Partial<Omit<Draft, "experience" | "cloud">> & {
+      experience?: Partial<Record<ExperienceKey, string>>;
+      /** "later", or "non-production: <id>, production: <id>, region: <region>" */
+      cloud?: string;
+    },
   ) => request<IntakeSession>("PATCH", `/intake/${id}/draft`, changes),
   resize: (id: string) =>
     request<{ feature_id: string }>("POST", `/threads/${encodeURIComponent(id)}/resize`),
@@ -1834,7 +2309,7 @@ export const api = {
   billing: (ws: string) => request<Billing>("GET", `/workspaces/${encodeURIComponent(ws)}/billing`),
   setPlan: (ws: string, plan: "lite" | "full") =>
     request<Workspace>("PUT", `/workspaces/${encodeURIComponent(ws)}/plan`, { plan }),
-  createWorkspace: (body: { id: string; name: string; plan: string }) =>
+  createWorkspace: (body: { id: string; name: string; plan?: string }) =>
     request<Workspace>("POST", "/workspaces", body),
   workspace: (ws: string) => request<WorkspaceView>("GET", `/workspaces/${encodeURIComponent(ws)}`),
   invite: (
@@ -1874,22 +2349,103 @@ export const api = {
       { gates },
     ),
   connections: (ws: string) => request<ToolRow[]>("GET", `/workspaces/${encodeURIComponent(ws)}/connections`),
-  awsLaunch: (ws: string, mode: string, region: string) =>
-    request<{ url: string; mode: string }>(
+  /** `environment`: which of the product's accounts this is, so its stack names its cloud-access environment. */
+  awsLaunch: (
+    ws: string,
+    mode: string,
+    region: string,
+    account = "",
+    environment: "nonprod" | "prod" = "nonprod",
+  ) =>
+    request<{ url: string; mode: string; sign_in?: string }>(
       "GET",
-      `/workspaces/${encodeURIComponent(ws)}/connections/aws/launch?mode=${mode}&region=${encodeURIComponent(region)}`,
+      `/workspaces/${encodeURIComponent(ws)}/connections/aws/launch?mode=${mode}&region=${encodeURIComponent(region)}${account ? `&account=${encodeURIComponent(account)}` : ""}${environment === "prod" ? "&environment=prod" : ""}`,
     ),
   awsCheck: (ws: string, account: string, mode: string) =>
     request<Connection>("POST", `/workspaces/${encodeURIComponent(ws)}/connections/aws/check`, {
       account,
       mode,
     }),
+  gcpLaunch: (ws: string, mode: string, region: string, account = "") =>
+    request<{ url: string; command: string; mode: string }>(
+      "GET",
+      `/workspaces/${encodeURIComponent(ws)}/connections/gcp/launch?mode=${mode}&region=${encodeURIComponent(region)}${account ? `&account=${encodeURIComponent(account)}` : ""}`,
+    ),
+  gcpCheck: (ws: string, project: string, mode: string) =>
+    request<Connection>("POST", `/workspaces/${encodeURIComponent(ws)}/connections/gcp/check`, {
+      project,
+      mode,
+    }),
+  azureLaunch: (ws: string, mode: string, region: string, account = "") =>
+    request<{ url: string; command: string; mode: string }>(
+      "GET",
+      `/workspaces/${encodeURIComponent(ws)}/connections/azure/launch?mode=${mode}&region=${encodeURIComponent(region)}${account ? `&account=${encodeURIComponent(account)}` : ""}`,
+    ),
+  /** Is one account connected yet? Valxel checks AWS and Google Cloud itself; Azure's command reports back. */
+  connectionPoll: (ws: string, tool: string, account: string) =>
+    request<{ status: string; why?: string; connection?: Connection }>(
+      "GET",
+      `/workspaces/${encodeURIComponent(ws)}/connections/${encodeURIComponent(tool)}/poll?account=${encodeURIComponent(account)}`,
+    ),
+  /** A workspace's two shared accounts, where every product that shares its clusters runs. */
+  workspaceCloudAccounts: (ws: string) =>
+    request<WorkspaceClouds>("GET", `/workspaces/${encodeURIComponent(ws)}/cloud-accounts`),
+  setWorkspaceCloudAccounts: (ws: string, accounts: string) =>
+    request<WorkspaceClouds>("PUT", `/workspaces/${encodeURIComponent(ws)}/cloud-accounts`, { accounts }),
+  /** How to get a new product's cloud accounts ready: the installation's cloud's own pages. */
+  cloudOnboarding: (product: string, workspace = "") =>
+    request<CloudGuide>(
+      "GET",
+      `/cloud/onboarding?product=${encodeURIComponent(product)}&workspace=${encodeURIComponent(workspace)}`,
+    ),
+  azureCheck: (
+    ws: string,
+    body: { subscription: string; deploy_client_id: string; agents_client_id: string; mode: string },
+  ) => request<Connection>("POST", `/workspaces/${encodeURIComponent(ws)}/connections/azure/check`, body),
   disconnect: (ws: string, tool: string, account: string) =>
     request<{ revoke: string }>(
       "DELETE",
       `/workspaces/${encodeURIComponent(ws)}/connections/${encodeURIComponent(tool)}/${encodeURIComponent(account)}`,
     ),
   workspaceAudit: (ws: string) => request<AuditEntry[]>("GET", `/workspaces/${encodeURIComponent(ws)}/audit`),
+  evalCases: (productId: string) =>
+    request<EvalCase[]>("GET", `/products/${encodeURIComponent(productId)}/eval-cases`),
+  decideEvalCase: (productId: string, caseId: string, decision: "accept" | "drop", reason = "") =>
+    request<EvalCase>(
+      "POST",
+      `/products/${encodeURIComponent(productId)}/eval-cases/${encodeURIComponent(caseId)}`,
+      { decision, reason },
+    ),
+  toolCaseProposals: () => request<ToolCaseProposal[]>("GET", "/evals/proposals"),
+  curateToolCase: (
+    caseId: string,
+    decision: "accept" | "relabel" | "reject",
+    reason = "",
+    labelDecision = "",
+    cause = "",
+  ) =>
+    request<unknown>("POST", `/evals/proposals/${encodeURIComponent(caseId)}`, {
+      decision,
+      reason,
+      label_decision: labelDecision,
+      cause,
+    }),
+  observabilityStatus: (productId: string) =>
+    request<ObservabilityStatus>("GET", `/products/${encodeURIComponent(productId)}/observability`),
+  reviewObservability: (productId: string) =>
+    request<TuningReview>("POST", `/products/${encodeURIComponent(productId)}/observability/review`, {}),
+  impact: (productId: string, of: string, mapped = false) =>
+    request<Impact>(
+      "GET",
+      `/products/${encodeURIComponent(productId)}/impact?of=${encodeURIComponent(of)}${mapped ? "&mapped=true" : ""}`,
+    ),
+  designImpact: (featureId: string) =>
+    request<DesignImpact>("GET", `/features/${encodeURIComponent(featureId)}/impact`),
+  askDomain: (productId: string, q: string) =>
+    request<DomainAnswers>(
+      "GET",
+      `/products/${encodeURIComponent(productId)}/answers?q=${encodeURIComponent(q)}`,
+    ),
   lessons: (productId: string) =>
     request<LessonsOverview>("GET", `/products/${encodeURIComponent(productId)}/lessons`),
   pilotReport: (productId: string) =>
@@ -1946,4 +2502,107 @@ export interface IndependentReview {
     line?: number | null;
     issue: string;
   }[];
+}
+
+export interface Triage {
+  cause: "environment" | "plan" | "design" | "code" | "unknown";
+  confidence: "high" | "medium" | "low";
+  evidence: string[];
+  repos: string[];
+  route: "coders" | "people";
+}
+
+export interface EvalTaskType {
+  id: string;
+  text: string;
+  threshold: number;
+  tolerance: number;
+  min_cases: number;
+}
+
+export interface EvalRubricQuestion {
+  id: string;
+  question: string;
+  required: boolean;
+}
+
+export interface EvalRedTeam {
+  id: string;
+  category: string;
+  target: string;
+}
+
+export interface EvalBudgets {
+  steps: number;
+  tokens: number;
+  cost_usd: number;
+  latency_ms: number;
+}
+
+export interface EvalRec {
+  repo: string;
+  choice: "new" | "keep" | "changed";
+  k: number;
+  budgets: EvalBudgets;
+  efficiency_tolerance: number;
+  judge: { agreement: number; labels_min: number };
+  task_types: EvalTaskType[];
+  rubric: EvalRubricQuestion[];
+  red_team: EvalRedTeam[];
+  must_pass: string[];
+}
+
+/** G4: what people changed for one agent; a list given replaces the proposal's. */
+export interface EvalChoice {
+  repo: string;
+  k?: number;
+  budgets?: Partial<EvalBudgets>;
+  task_types?: EvalTaskType[];
+  rubric?: EvalRubricQuestion[];
+  red_team?: EvalRedTeam[];
+}
+
+/** A production failure an agent's eval grader sent, waiting for a person (ops/agent_evals.py). */
+/** A case of the tool's own the grader flagged (ADR 0018): waiting for one of the tool's owners. */
+export interface ToolCaseProposal {
+  id: string;
+  product_id: string;
+  feature_id: string;
+  phase: string;
+  status: string;
+  label: { decision?: string } | null;
+  why: string[];
+  /** The grader's guess at what the failure was about (ADR 0018); the owner settles it. */
+  cause: string;
+  flagged_at: string;
+  output: string;
+}
+
+export interface EvalCase {
+  id: string;
+  agent: string;
+  kind: "violation" | "drift" | "case";
+  rule: string;
+  task_type: string;
+  repo: string;
+  count: number;
+  run_ids: string[];
+  tools?: string[];
+  environment: string;
+  status: "open" | "accepted" | "dropped";
+  source: string;
+  first_seen: string;
+  last_seen: string;
+  decided_by?: string;
+  reason?: string;
+  pr?: string;
+}
+
+export interface EvalCoverageRow {
+  repo: string;
+  cases: number;
+  by_tier: Record<string, number>;
+  gaps: string[];
+  labelled: number;
+  labels_min: number;
 }

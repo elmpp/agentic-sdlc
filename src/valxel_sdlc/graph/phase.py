@@ -7,9 +7,9 @@ and only refs, scores and usage flow back to the feature thread.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -20,24 +20,27 @@ from langgraph.types import Send, interrupt
 
 from ..agents import PHASE_SPECS
 from ..agents import templates
-from ..agents.context import build_layers, skills_dir_of, task_texts
+from ..agents.context import task_texts
 from ..agents.parse import merge_sections, parse_affected_repos, parse_cases, parse_tasks
 from .. import budgets, diary, loops, performance, retrieval, safe_mode
-from .. import evals, lessons, telemetry
+from .. import eval_case, telemetry
 from ..config import ProductConfig
 from ..provisioning import naming_policy
 from ..template_contract import roles_with
 from ..evaluators import critique, run_checks, weakening
 from ..agents import formats, structured, untrusted
-from ..gateway import CallTags, ProviderUnavailable
 from ..gateway.providers import BudgetExhausted
+from ..agent_calls import NO_LESSON_ROLES, call_agent, handoff_text  # noqa: F401  (the core's; patched and read here)
+from ..knowledge import design_knowledge  # the core's; inception reads it too
+from ..knowledge import rules as business
+from ..knowledge.selector import for_agent, keep, read_by, unresolved_reason
+from ..graph_events import event, now  # the core's; kept importable from here
 from ..repo_roles import REPO_ORDER
-from ..runtime import AgentResult, AgentTask
+from .spec_rules import at_release
+from ..runtime import AgentResult
 from ..state import FeatureState, PhaseState
 
 log = logging.getLogger(__name__)
-
-
 
 
 GATES_CONTEXT = "valxel/gates"
@@ -56,28 +59,9 @@ def gates_status(services, prs, state: str, description: str) -> None:
             pass
 
 
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def event(node: str, kind: str, detail: str = "", **extra) -> dict:
-    return {"at": now(), "node": node, "kind": kind, "detail": detail, **extra}
-
-
 # Phases whose agents design or build, and so need the existing design (decisions, contracts,
 # capabilities). Release and operate work from the change set instead.
 KNOWLEDGE_PHASES = ("discovery", "spec", "design", "architecture", "plan", "build")
-
-
-def design_knowledge(services, snap) -> tuple[dict, str]:
-    """The existing design as data (for checks and G4) and as a prompt section (for agents)."""
-    from ..knowledge import render
-
-    kn = getattr(services, "knowledge", None)
-    if kn is None:
-        return {}, ""
-    pack = kn.collect(snap)
-    return pack, render(pack, int(kn.cfg.settings.get("max_chars", 12000)))
 
 
 def released_datasets(services, product_id: str) -> list[dict]:
@@ -92,6 +76,30 @@ def released_datasets(services, product_id: str) -> list[dict]:
         return [c for c in (load(src.read(gov.org, gov.repo, p, sha, optional=True) or "") for p in paths) if c]
     except Exception:  # noqa: BLE001 - no governance repo, or no datasets yet: nothing released
         return []
+
+
+def access_record(services, product_id: str) -> dict:
+    """The product's released APIs and roles (governance access/roles.yaml): the design reuses them
+    (access_model.py)."""
+    from ..access_model import CATALOG, load_record
+
+    try:
+        gov = services.settings.entry(product_id).governance
+        src = services.governance.source
+        sha = src.resolve(gov.org, gov.repo, gov.ref)
+        return load_record(src.read(gov.org, gov.repo, CATALOG, sha, optional=True) or "")
+    except Exception:  # noqa: BLE001 - no governance repo, or no roles yet: none to reuse
+        return {"apis": {}, "roles": {}}
+
+
+def _offerings(services, product_id: str) -> dict:
+    from ..offerings import available
+
+    try:
+        return available(services, product_id)
+    except Exception as exc:  # noqa: BLE001 - the design goes on with the platform's templates and catalog
+        log.warning("offerings for %s: %s", product_id, exc)
+        return {}
 
 
 def feature_ctx(services, state: FeatureState, phase: str) -> dict:
@@ -112,7 +120,11 @@ def feature_ctx(services, state: FeatureState, phase: str) -> dict:
         "knowledge_text": knowledge_text,
         # The data contracts already released (governance datasets/): the design builds on them.
         "datasets": released_datasets(services, state["product_id"]) if phase in KNOWLEDGE_PHASES else [],
+        # The templates and services this product and its workspace offer (offerings.py).
+        "offerings": _offerings(services, state["product_id"]) if phase in KNOWLEDGE_PHASES else {},
+        "access_record": access_record(services, state["product_id"]) if phase in KNOWLEDGE_PHASES else {},
         "feature_id": state["feature_id"],
+        "phase": phase,
         "product_id": state["product_id"],
         "product_name": product.name,
         "governance": state.get("governance"),
@@ -149,6 +161,7 @@ def feature_ctx(services, state: FeatureState, phase: str) -> dict:
         # Safe mode on this phase: a second critic beside the critic (valxel_sdlc.safe_mode).
         "safe_mode": safe_mode.phase_on(services, state["product_id"], phase),
         "config_variant": state.get("config_variant", ""),
+        "governance_variant": state.get("governance_variant", ""),  # the grader compares the canary share
         "simulate_faults": dict(state.get("simulate_faults") or {}),
         "reopened": list(state.get("reopened") or []),  # documents build has sent back (gates.reopen)
         "tasks": list(state.get("tasks") or []),
@@ -171,14 +184,22 @@ def feature_ctx(services, state: FeatureState, phase: str) -> dict:
         "instrumentation": instrumentation_events(services, arts),
         # Product acceptance tests: what exists (so plans extend rather than duplicate) and when needed.
         "acceptance_catalog": _acceptance_catalog(services, product) if phase in ("plan", "build") else [],
-        "acceptance_min_repos": int(((product.quality or {}).get("acceptance") or {}).get("min_repos", 2)),
+        # A feature is tested end to end even when it changes one repo (a solo founder's app is often
+        # just one); an express change (copy, a label, a setting) only when it spans two. The product's
+        # quality.acceptance.min_repos, when set, decides instead.
+        "acceptance_min_repos": int(((product.quality or {}).get("acceptance") or {}).get(
+            "min_repos", 2 if state.get("profile") == "express" else 1)),
+        # The product owners' critical journeys (product.yaml quality.acceptance.critical_journeys).
+        "critical_journeys": list(((product.quality or {}).get("acceptance") or {}).get("critical_journeys") or []),
         # AWS services (VX-19): what the platform offers, where the product runs them, what exists.
         "aws_catalog": dict(snap.aws_catalog or {}),
         "aws": (product.runtime or {}).get("aws"),
+        "cloud": (product.runtime or {}).get("cloud"),
         "pipeline": list((product.runtime or {}).get("pipeline") or []),
         "aws_existing": _aws_existing(services, snap) if phase == "architecture" else [],
         # The approved design, for the coder's resource bindings.
         "hld_text": services.artifacts.load(arts["HLD"]) if phase == "build" and "HLD" in arts else "",
+        "eval_plan": state.get("eval_plan") or {} if phase == "build" else {},
         # The product's performance budgets and rules (valxel_sdlc.performance).
         "performance": dict(product.performance or {}),
     }
@@ -214,7 +235,7 @@ GOAL_PHASES = ("discovery",)
 def product_goals(services, state: dict) -> tuple[list[dict], str]:
     """The product's goals (roadmap/goals.yaml) and the goal of the feature's initiative, if any."""
     try:
-        from ..roadmap import read_roadmap
+        from ..roadmap.record import read_roadmap
 
         road = read_roadmap(services, state["product_id"])
     except Exception:
@@ -254,107 +275,10 @@ def resources_instruction(ctx: dict, task: dict) -> str:
     return instruction(ctx, task)
 
 
-# A phase document (an opportunity brief, a PRD with goals, criteria, NFRs and instrumentation) is long:
-# at 4096 output tokens real models stopped mid-document (vx-eval TNOTE-FEAT-1: both spec drafts ended at
-# exactly 4096, so "PRD has no goals / acceptance criteria" twice -> escalation). The budget still caps spend.
-WRITER_MAX_TOKENS = 16384
-
-# Roles that don't produce or review a phase's work: they get no lessons.
-NO_LESSON_ROLES = ("knowledge", "router", "intake")
-
-
-def call_agent(services, *, role: str, phase: str, ctx: dict, skills: tuple[str, ...], tail: str,
-               stub_text: str | None, max_tokens: int = WRITER_MAX_TOKENS, schema: dict | None = None,
-               budget_usd: float | None = None, cwd: str | None = None,
-               box: dict | None = None, task_id: str = "", prev_session: dict | None = None,
-               resume_tail: str = "", keep_transcript: bool = False, images: tuple = ()) -> AgentResult:
-    """One agent session. Its dollar cap is the role's, and never more than what's left of the
-    feature's budget (ctx budget_remaining_usd, or `budget_usd` when the caller knows better).
-
-    The same task (prompt layers, reply schema, caps) goes to the role's fallbacks, in order, when
-    the role's provider is unavailable; the result says which role did the work."""
-    snap = services.snapshot(ctx["product_id"], ctx.get("governance"))
-    product = snap.product
-    learned = lessons.instruction(snap.lessons, phase) if role not in NO_LESSON_ROLES else ""
-    if learned:  # what people taught earlier features of this product, for this phase
-        tail = f"{tail}\n\n{learned}"
-    variant = ctx.get("config_variant", "")  # a canary feature's agents run with the candidate config
-    layers = build_layers(
-        role=role, skills=skills, constitution=snap.constitution, product=product,
-        parent_texts=ctx.get("parent_texts", {}), tail=tail, product_context=snap.product_context,
-        design_knowledge=ctx.get("knowledge_text", ""), skills_dir=skills_dir_of(services, variant),
-        caps=services.settings.context_caps,
-    )
-    for layer, note in (layers.meta.get("trimmed") or {}).items():
-        log.info("%s %s/%s: %s cut to its cap: %s", ctx["feature_id"], phase, role, layer, note)
-    left = budget_usd if budget_usd is not None else ctx.get("budget_remaining_usd")
-    candidates = services.roles_for(role, product.data_class, variant) if variant else services.roles_for(role, product.data_class)
-    for i, who in enumerate(candidates):
-        runtime = services.runtime_for(who, variant) if variant else services.runtime_for(who)
-        missing = PHASE_SPECS[phase].required_capabilities - runtime.capabilities
-        if missing:
-            if i == 0:
-                raise RuntimeError(f"Runtime {runtime.name} lacks {sorted(missing)} required by phase {phase}")
-            continue  # a fallback that can't do this phase's work is skipped
-        tags = CallTags(
-            product_id=ctx["product_id"], feature_id=ctx["feature_id"], phase=phase, role=who,
-            data_class=product.data_class, workspace=product.workspace, prompt_version=f"{phase}@1",
-        )
-        # Resume the task's last session, or start fresh: from its handoff when it left one
-        # (valxel_sdlc.sessions). A fallback to another model never resumes.
-        session_args, layers_for = {}, layers
-        if prev_session is not None or keep_transcript:
-            from .. import sessions
-
-            handoff = handoff_text(services, prev_session)
-            fresh = layers if not handoff else dataclasses.replace(layers, tail=layers.tail + sessions.picking_up(handoff))
-            decision = sessions.may_resume(
-                prev_session, task_id=task_id, role=who, model=services.settings.role(who).model, runtime=runtime.name,
-                transcripts=sessions.TranscriptStore(services.settings.artifact_dir), feature_id=ctx["feature_id"])
-            if prev_session:
-                log.info("%s %s %s: %s session %s: %s", ctx["feature_id"], task_id, who,
-                         "resuming" if decision.resume else "not resuming", prev_session.get("session_id"), decision.why)
-            if decision.resume and resume_tail:
-                layers_for = dataclasses.replace(layers, tail=resume_tail)
-                session_args = {"resume": prev_session["session_id"], "fresh_tail": fresh.tail, "session_mode": "resumed"}
-            else:
-                layers_for = fresh
-                session_args = {"session_mode": "handoff" if handoff else "fresh"}
-            session_args["keep_transcript"] = keep_transcript
-        try:
-            res = runtime.run(AgentTask(role=who, phase=phase, tags=tags, layers=layers_for, skills=tuple(skills),
-                                        stub_text=stub_text, max_tokens=max_tokens, schema=schema, images=tuple(images),
-                                        max_budget_usd=None if left is None else max(0.0, float(left)),
-                                        # A box is a session's own writable checkout; a bare cwd is a
-                                        # read-only one (valxel_sdlc.sandbox, valxel_sdlc.workspace).
-                                        cwd=(box or {}).get("cwd") or cwd,
-                                        read_only=(bool(cwd) and not box) or bool((box or {}).get("read_only")),
-                                        sandbox=box, **session_args))
-        except ProviderUnavailable as exc:
-            if i == len(candidates) - 1:
-                raise
-            log.warning("%s %s/%s: %s; handing the task to %s", ctx["feature_id"], phase, who, exc, candidates[i + 1])
-            continue
-        res.role = who
-        return res
-    raise RuntimeError(f"No runtime for role {role} can do phase {phase}")
-
-
 def sessions_instruction() -> str:
     from ..sessions import HANDOFF_INSTRUCTION
 
     return HANDOFF_INSTRUCTION
-
-
-def handoff_text(services, session: dict | None) -> str:
-    """The handoff an earlier session on the task left, or ""."""
-    ref = (session or {}).get("handoff")
-    if not ref:
-        return ""
-    try:
-        return services.artifacts.load(ref)
-    except OSError:
-        return ""
 
 
 def session_record(services, ctx: dict, task: dict, res, handoff) -> dict | None:
@@ -376,7 +300,7 @@ def session_record(services, ctx: dict, task: dict, res, handoff) -> dict | None
 def for_task(ctx: dict, task: dict, where: str = "") -> dict:
     """The build context with the feature's documents cut down to what this task needs (L5,
     agents.context.task_texts)."""
-    return {**ctx, "parent_texts": task_texts(ctx.get("parent_texts") or {}, task, where)}
+    return {**ctx, "parent_texts": task_texts(ctx.get("parent_texts") or {}, task, where), "knowledge_task": task}
 
 
 def feature_folder(box, parent_texts: dict) -> str:
@@ -502,6 +426,17 @@ def second_line(review: dict) -> str:
     return f"; second opinion ({so['model']}) {verdict}" + ("" if so["counts"] else " (advisory)")
 
 
+# The second opinion reads the same PR with the same rules, but looks where a first review misses
+# most: it sees nothing of the first review's verdict, so it can't anchor on it.
+SECOND_OPINION_FOCUS = (
+    "\n\nYou are the second, independent reviewer of this change. Another reviewer covers whether it does "
+    "what the plan says; you look for what it misses: inputs and states the tests don't exercise (empty, "
+    "duplicate, out of order, concurrent, retried, interrupted half-way), dependencies that fail or time "
+    "out, partial writes and how the change recovers from them, acceptance criteria or error cases the "
+    "code doesn't handle, and anything that fails open. Each blocking finding names the scenario that "
+    "breaks and its evidence (a file and line, a test, a criterion).")
+
+
 def merge_second_opinion(review: dict, res: AgentResult, role: str, model: str, *, blocking: bool) -> dict:
     """Add a second model's review of the same change. Its blocking findings block too when the
     reviewer's `second_opinion_blocking` is on; otherwise they are reported beside the review."""
@@ -582,14 +517,26 @@ def document_tail(phase: str, ctx: dict, previous: str = "") -> str:
         tail.append("Revise your previous draft (below) to fix the findings. Reply with only the sections you "
                     "change, each starting with its '## ' heading line; sections you leave out are kept as they "
                     "are.\n\n<previous_draft>\n" + previous + "\n</previous_draft>")
-    if phase == "architecture" and ctx.get("aws_catalog"):
+    if phase == "architecture":
+        tail += _building_blocks(ctx)
+    return "\n".join(t for t in tail if t)
+
+
+def _building_blocks(ctx: dict) -> list[str]:
+    """What the architect can build on besides the templates: the catalog, what exists, what's offered."""
+    out = []
+    if ctx.get("aws_catalog"):
         from ..resources import catalog_guide
 
-        tail.append(catalog_guide(ctx["aws_catalog"], ctx.get("data_class", "")))
+        out.append(catalog_guide(ctx["aws_catalog"], ctx.get("data_class", "")))
         if ctx.get("aws_existing"):
-            tail.append("AWS resources the product already has (reuse them; never change their keys): " + ", ".join(
+            out.append("AWS resources the product already has (reuse them; never change their keys): " + ", ".join(
                 f"{r['name']} ({r.get('type', '')})" for r in ctx["aws_existing"]))
-    return "\n".join(t for t in tail if t)
+    if ctx.get("offerings"):
+        from ..offerings import render
+
+        out.append(render(ctx["offerings"], ctx.get("product_id", "")))
+    return out
 
 
 def build_phase_subgraph(phase: str, services):
@@ -736,6 +683,11 @@ SECURITY = {
                   " generalize what a de-identified destination gets, never send a secret field, and set tenant on"
                   " every table that has one; reporting-admin check must pass. Reports read through"
                   " reporting_reader with row-level security; Kafka as this component's own identity (VX-17)."),
+    "transform": (" Models read only the sources.yml the tool gives; every column declares its data class and"
+                  " transform-check passes; marts are published only by the run (never by hand), readable by"
+                  " reporting_reader with row-level security by tenant; it signs in as its own workload identity"
+                  " (no password) and tokenizes through the database's function, whose key never reaches it"
+                  " (VX-17, VX-20)."),
     "job": (" job.yaml's schedule and time zone are the HLD's Schedules line for this repo; the work covers"
             " run.window_start to run.window_end, is safe to run twice over the same window (upserts keyed by"
             " the item, or a record of what was sent), calls run.check() between items and changes nothing on"
@@ -759,6 +711,31 @@ SECURITY = {
                         " document (another tenant's is 404); uploads go to quarantine by presigned POST and"
                         " are sized, sniffed and scanned before anything reads them; downloads are one-minute"
                         " links; nobody reviews their own upload; audit by document id only (VX-15, VX-17)."),
+    "notifications": (" No PHI in a template or its values, and no address or content in logs, spans or errors;"
+                      " sending is behind the product's email flag and the person's opt-in and quiet hours;"
+                      " the pod's role may only ses:SendEmail from the product's identity (VX-17, VX-19)."),
+    "workflow": (" Workflow code is deterministic: no clock, randomness, network or I/O in a workflow, only in"
+                 " activities, each with a timeout and a retry policy; a step that changed something has its"
+                 " compensation, run when a later step fails; a person's decision arrives as a signal from"
+                 " the product's API, carrying who decided, and is audited by id; the worker calls Temporal"
+                 " as its own identity (VX-17)."),
+    "ledger": (" Money is whole minor units in a long; a transfer posts whole or not at all, balanced per"
+               " currency; the ledger is append-only (a mistake is fixed by a reversal); every outcome is"
+               " audited by transfer id; no names, amounts or account ids in logs, spans or errors (VX-16, VX-17)."),
+    "search": (" Every query goes through search_documents_for() with the caller's tenant and principals from"
+               " their token; a document with no readers is refused; no document text or queries in logs, spans"
+               " or errors (VX-16, VX-17)."),
+    "realtime": (" A message reaches only streams in its tenant whose caller holds one of its readers; tenant and"
+                 " principals come from the token, never the request; streams end when the token expires;"
+                 " reached only through the BFF (VX-17)."),
+    "api-edge": (" Partners sign in with client credentials only (no API keys); every route names its scope;"
+                 " quotas by the token's plan; refusals audited by client id; it routes only to the services"
+                 " the design names (VX-17)."),
+    "site": (" Public and signed-out: no sessions or personal data; a CSP with a per-request nonce, never"
+             " 'unsafe-inline'; content checked before it reaches a page; its API client secret from the"
+             " secret store (VX-17)."),
+    "sdk": (" The client secret goes only to the token endpoint; only calls safe to repeat are retried;"
+            " releases by trusted publishing, approved by a person, never a stored registry token."),
     "code-sandbox": (" run_code takes calls only from the agents the design names, with the sandbox:run scope;"
                      " every run gets a fresh sandbox, deleted after; the runner keeps no network, mounts,"
                      " secrets or service account (VX-17)."),
@@ -774,6 +751,34 @@ SECURITY = {
                " shapes the provider already serves, and never PHI in logs, notifications or crash reports"
                " (VX-17, VX-18)."),
 }
+
+
+def new_component_instruction(ctx: dict, task: dict) -> str:
+    """A repo the design proposes as a new kind of component ('(new: <role>)'): it starts from that
+    role's template and goes beyond it, keeping every platform capability the role needs."""
+    from ..agents.parse import parse_new_repos
+    from ..template_contract import required
+
+    hld = ctx.get("hld_text", "") or (ctx.get("parent_texts") or {}).get("HLD", "")
+    mine = next((r for r in parse_new_repos(hld) if r["name"] == task.get("repo") and r["new"]), None)
+    if not mine:
+        return ""
+    caps = required(mine["role"])
+    from ..offerings import template_for
+
+    offered = template_for(ctx.get("offerings") or {}, mine["kind"], mine["role"])
+    if offered:
+        return (f" {mine['name']} starts from {offered['owner']}'s '{offered['kind']}' template ({offered['repo']},"
+                f" on the {mine['role']} role): build on it rather than beside it, and keep each capability the role"
+                " needs working: " + "; ".join(f"{n} ({c['says'] or c['area']})" for n, c in sorted(caps.items()))
+                + ".")
+    return (f" {mine['name']} is a new kind of component: no template fits it, so it starts from the {mine['role']}"
+            f" template and goes beyond it ({mine['adr']}: {mine['why'] or mine['purpose']}). Build what the design"
+            " needs, and replace what doesn't fit, the language or a framework included; but keep each platform"
+            " capability its role needs working, moved with the code if need be: "
+            + "; ".join(f"{name} ({c['says'] or c['area']})" for name, c in sorted(caps.items()))
+            + ". Keep .valxel/capabilities.yaml naming the file that implements each, and README.md and AGENTS.md"
+              " saying what this component is and how to work on it.")
 
 
 def security_instruction(ctx: dict, task: dict) -> str:
@@ -811,7 +816,8 @@ def acceptance_instruction(ctx: dict, task: dict) -> str:
             " on extended tests), its capability, and covers for every route, event and page it reaches (the"
             " fixtures fail a test that reaches more). Browser tests only when a web app changes (*.ui.spec.ts)."
             " Test through the components' APIs, events and pages, never their databases, with synthetic data"
-            " only. Run npm run catalog. List the criteria after 'Acceptance:' in the patch summary.")
+            " only. A line marked 'critical: <journey>' tags its test @critical and @journey-<journey>; no other"
+            " test gets @critical. Run npm run catalog. List the criteria after 'Acceptance:' in the patch summary.")
 
 
 # Kafka first (VX-16): providers publish what changed, event workers keep the stores.
@@ -825,13 +831,41 @@ def contracts_instruction(ctx: dict, task: dict) -> str:
     return instruction(parse_hld(ctx.get("hld_text") or "")[0], task.get("repo", ""))
 
 
+def api_specs_instruction(ctx: dict, task: dict) -> str:
+    """The specs of the APIs this repo calls, which the tool writes into it (api_contracts.py)."""
+    from ..api_contracts import instruction
+
+    return instruction(ctx.get("hld_text") or "", task.get("repo", ""), ctx.get("repos") or [])
+
+
 def schedule_instruction(ctx: dict, task: dict) -> str:
     """A job's schedule from the approved HLD, for its job.yaml (jobs.py)."""
-    if task.get("role") != "job":
+    from ..jobs import ROLES, coder_instruction
+
+    if task.get("role") not in ROLES:
         return ""
-    from ..jobs import coder_instruction
 
     return coder_instruction(ctx.get("hld_text") or "", task.get("repo", ""))
+
+
+def pipelines_instruction(ctx: dict, task: dict) -> str:
+    """A transform's sources.yml, warehouse and marts, or a reporting repo's table names a transform
+    reads, from the approved HLD (pipelines.py)."""
+    if task.get("role") not in ("transform", "reporting"):
+        return ""
+    from ..pipelines import coder_instruction
+
+    return coder_instruction(ctx.get("hld_text") or "", task.get("repo", ""))
+
+
+def pipelines_findings(services, ctx: dict, results: dict) -> list[str]:
+    """Deterministic: a transform's branch stays within its Pipelines line; a reporting branch a
+    transform reads names its tables."""
+    if not any(r.get("role") in ("transform", "reporting") for r in results.values()):
+        return []
+    from ..pipelines import build_findings
+
+    return build_findings(services.github, ctx.get("hld_text") or "", results)
 
 
 def channels_instruction(ctx: dict, task: dict) -> str:
@@ -867,6 +901,52 @@ def agent_tools_findings(services, ctx: dict, results: dict) -> list[str]:
         return []
     from ..agent_tools import build_findings
 
+    return build_findings(services.github, ctx.get("hld_text") or "", results)
+
+
+def eval_instruction(ctx: dict, task: dict) -> str:
+    """An agent repo's eval plan and cases, from the plan approved at G4 (ops/evals.py)."""
+    if task.get("role") != "agent":
+        return ""
+    from ..ops.evals import coder_instruction
+
+    return coder_instruction(ctx.get("eval_plan"), task.get("repo", ""))
+
+
+def eval_findings(services, ctx: dict, results: dict) -> list[str]:
+    """Deterministic: each agent branch's cases cover its approved eval plan."""
+    if not (ctx.get("eval_plan") or {}).get("agents"):
+        return []
+    from ..ops.evals import build_findings
+
+    return build_findings(services.github, ctx.get("eval_plan"), results)
+
+
+def access_instruction(ctx: dict, task: dict) -> str:
+    """An API repo's access.yaml, or a sign-in repo's client, from the approved HLD (access_model.py)."""
+    from ..access_model import EDGE, ROLES, coder_instruction
+
+    if task.get("role") not in (*ROLES, *EDGE):
+        return ""
+    return coder_instruction(ctx.get("hld_text") or "", task.get("repo", ""), task.get("role", ""))
+
+
+def stub_access_file(services, ctx: dict, task: dict, branch: str) -> None:
+    """Stand-in coders push no code: the access.yaml one would write from the HLD (access_model.py)."""
+    from .. import access_model
+
+    text = access_model.stub_file(ctx.get("hld_text") or "", task["repo"])
+    if text:
+        services.github.put_file(repo=task["repo"], branch=branch, path=access_model.PATH, content=text,
+                                 message=f"{ctx['feature_id']} {task['id']}: access")
+
+
+def access_findings(services, ctx: dict, results: dict) -> list[str]:
+    """Deterministic: an API's access.yaml on its branch uses only its approved permissions and calls."""
+    from ..access_model import ROLES, build_findings
+
+    if not any(r.get("role") in ROLES for r in results.values()):
+        return []
     return build_findings(services.github, ctx.get("hld_text") or "", results)
 
 
@@ -1041,11 +1121,13 @@ def coder_tail(ctx: dict, task: dict, fix: list[str], mine: list[dict], live: bo
           + flag_instruction(ctx, task) + audit_instruction(ctx, task) + events_instruction(ctx, task)
           + instrumentation_instruction(ctx, task)
           + ux_instruction(ctx, task)
-          + acceptance_instruction(ctx, task) + security_instruction(ctx, task)
+          + acceptance_instruction(ctx, task) + new_component_instruction(ctx, task) + security_instruction(ctx, task)
           + resources_instruction(ctx, task) + retrieval.instruction(ctx, task)
-          + contracts_instruction(ctx, task) + schedule_instruction(ctx, task)
-          + integration_instruction(ctx, task) + sandbox_instruction(ctx, task)
+          + contracts_instruction(ctx, task) + schedule_instruction(ctx, task) + pipelines_instruction(ctx, task)
+          + integration_instruction(ctx, task) + sandbox_instruction(ctx, task) + api_specs_instruction(ctx, task)
           + documents_instruction(ctx, task) + channels_instruction(ctx, task) + agent_tools_instruction(ctx, task)
+          + eval_instruction(ctx, task)
+          + access_instruction(ctx, task)
           + " The summary is the PR description: what changed, and every flag, audit record and event"
             " type the change uses. " + diary.CODER + " " + sessions_instruction() + DESIGN_ISSUE
           + "\n\n" + structured.instruction(structured.CoderReply))
@@ -1115,6 +1197,22 @@ def design_issues(results: dict, reviews: dict) -> list[dict]:
     return out
 
 
+def sign_commits(services, ctx: dict, repo: str, branch: str) -> str:
+    """Has the App sign what the coders pushed, once they are all done: they share the branch, and signing
+    gives its commits new ids. Why it couldn't, or "": the change goes on either way, and people see why."""
+    if services.settings.mode == "stub":
+        return ""
+    slug = os.environ.get("VALXEL_GITHUB_APP_SLUG", "")
+    if not slug:
+        return "VALXEL_GITHUB_APP_SLUG isn't set, so the App can't tell its own pushes"
+    try:
+        return services.github.sign_commits(repo=repo, branch=branch, app=f"{slug}[bot]",
+                                            trailer=f"Valxel-Feature: {ctx['feature_id']}")
+    except Exception as exc:  # the branch is as the coders left it
+        log.warning("%s: %s not signed", ctx["feature_id"], repo, exc_info=True)
+        return f"GitHub couldn't be asked ({type(exc).__name__})"
+
+
 def build_build_subgraph(services):
     """Build fans out one coder agent per task (Send), then a reviewer agent per PR."""
     spec = PHASE_SPECS["build"]
@@ -1153,7 +1251,7 @@ def build_build_subgraph(services):
         return _coded(task, ctx, attempt, mine, fail, res)
 
     def _code(task, ctx, mine, fail, payload):
-        from .. import sandbox
+        from .. import api_contracts, sandbox
         from ..datasets import parse_hld, repo_files
 
         branch = ctx.get("branch") or f"feature/{ctx['feature_id']}"
@@ -1163,6 +1261,10 @@ def build_build_subgraph(services):
             if services.github.get_file(repo=task["repo"], path=path, ref=branch) != content:
                 services.github.put_file(repo=task["repo"], branch=branch, path=path, content=content,
                                          message=f"{ctx['feature_id']} {task['id']}: data contracts")
+        # The specs of the APIs this repo calls, for its pact tests and its contract job (api_contracts.py).
+        api_contracts.sync(services.github, task["repo"], ctx.get("hld_text") or "", ctx.get("repos") or [],
+                           changed={t["repo"] for t in ctx.get("tasks") or []}, branch=branch,
+                           message=f"{ctx['feature_id']} {task['id']}: API specs it calls")
         # Its own folder: in live mode a checkout of this one repo, cloned with a token for it alone.
         with sandbox.session(services, repo=task["repo"], branch=branch) as box:
             return _code_in(task, ctx, mine, fail, payload, box)
@@ -1193,13 +1295,11 @@ def build_build_subgraph(services):
         """A coder or reviewer eval case (valxel_sdlc.code_evals), labeled when the change merges."""
         if getattr(services, "evals", None) is None:
             return
-        from .. import code_evals
-
         try:
             ctx = {**ctx, "data_class": product_data_class(services, ctx)}
             version = getattr(services.gateway, "config_version", "")
-            services.evals.capture(code_evals.coder_case(ctx, task, output, config_version=version) if phase == "coder"
-                                   else code_evals.reviewer_case(ctx, task, tail, pr_url, output, config_version=version))
+            services.evals.capture(eval_case.coder_case(ctx, task, output, config_version=version) if phase == "coder"
+                                   else eval_case.reviewer_case(ctx, task, tail, pr_url, output, config_version=version))
         except Exception:
             log.warning("%s %s: %s eval case not kept", ctx.get("feature_id"), task.get("id"), phase, exc_info=True)
 
@@ -1211,6 +1311,8 @@ def build_build_subgraph(services):
             for path, content in templates.stub_tests(mine).items():
                 services.github.put_file(repo=task["repo"], branch=branch, path=path, content=content,
                                          message=f"{ctx['feature_id']} {task['id']}: tests")
+        if services.settings.mode == "stub" and not fail:
+            stub_access_file(services, ctx, task, branch)
         found = written_cases(services.github, task["repo"], branch, mine)
         from ..datasets import drift, parse_hld
 
@@ -1249,6 +1351,14 @@ def build_build_subgraph(services):
                 continue  # not ready for review, or this attempt has been reviewed
             token = telemetry.push_labels(task=tid, attempt=r.get("attempt"), repo=r["repo"])
             catalog_entry(services, ctx, r)
+            # Before the pull request: its checks and approvals are for the signed commits.
+            unsigned = sign_commits(services, ctx, r["repo"], r["branch"])
+            # Providers in this change set are built now: the consumer's copies are their specs as built.
+            from ..api_contracts import sync as sync_specs
+
+            refreshed = sync_specs(services.github, r["repo"], ctx.get("hld_text") or "", ctx.get("repos") or [],
+                                   changed={t["repo"] for t in ctx.get("tasks") or []}, branch=r["branch"],
+                                   message=f"{ctx['feature_id']} {tid}: API specs as their providers built them")
             # The change note puts the task's trace (ACs, files, tests) in the repo, on the branch the
             # PR merges; with stub agents it is also the commit that makes the PR possible.
             services.github.put_file(
@@ -1343,15 +1453,20 @@ def build_build_subgraph(services):
                             {"pr": pr, "score": 0.0, "approve": False, "role": r["role"], "notes": [], "performance": perf.as_dict(),
                              "weakened": weakened, "attempt": r.get("attempt"),
                              "blocking": [f"The review reply didn't fit its schema: {error}"]})
+            # The consumer was coded against an earlier spec: its contract job checks the new one.
+            reviews[tid].update({"specs_refreshed": refreshed} if refreshed else {})
+            reviews[tid]["unsigned"] = unsigned
             second = services.second_opinion("reviewer", product_data_class(services, ctx), reviewed_by=res.role)
             if second.role:
-                # Another model reads the same PR with the same instructions and reply format.
+                # Another model reads the same PR and rules, focused on failure modes, blind to the first verdict.
                 sres = call_agent(services, role=second.role, phase="build", ctx=for_task(ctx, r), skills=spec.critic_skills,
-                                  tail=review_tail, max_tokens=4096, schema=structured.schema(structured.ReviewReply),
+                                  tail=review_tail + SECOND_OPINION_FOCUS, max_tokens=4096,
+                                  schema=structured.schema(structured.ReviewReply),
                                   stub_text=json.dumps({"approve": True, "blocking": [], "notes": [], "score": 0.9}))
                 reviews[tid] = merge_second_opinion(
                     reviews[tid], sres, second.role, services.settings.role(sres.role or second.role).model,
-                    blocking=services.settings.role("reviewer").second_opinion_blocking)
+                    blocking=services.settings.role("reviewer").second_opinion_blocking
+                    or safe_mode.below_floor(services, ctx["product_id"], "build") is not None)
                 tokens, cost = tokens + sres.tokens, cost + sres.cost_usd
             elif second.skipped:
                 reviews[tid]["second_opinion"] = {"skipped": second.skipped}
@@ -1397,8 +1512,11 @@ def build_build_subgraph(services):
         findings += instrumentation_findings(s["ctx"], results)
         findings += integration_findings(services, s["ctx"], results)
         findings += documents_findings(services, s["ctx"], results)
+        findings += pipelines_findings(services, s["ctx"], results)
         findings += channels_findings(services, s["ctx"], results)
         findings += agent_tools_findings(services, s["ctx"], results)
+        findings += eval_findings(services, s["ctx"], results)
+        findings += access_findings(services, s["ctx"], results)
         lines = [f"# Build: {s['ctx']['title']}", "", "## Pull requests"]
         lines += [f"- {rv['pr']['repo']}#{rv['pr']['number']} ({tid}) review {rv['score']:.2f}" + second_line(rv)
                   for tid, rv in sorted(reviews.items())]
@@ -1433,24 +1551,30 @@ def agent_instructions(paths) -> list[str]:
 
 
 def risk_tier(lane_of_repo: dict[str, ProductConfig], product: ProductConfig, tasks: list[dict],
-              changed: list[str] = ()) -> str:
+              changed: list = (), *, inventory_complete: bool = True) -> str:
     """Regulated if this product, or any lane whose repos the change set touches, handles PHI or
-    payments; high if a task changes a high-risk path of the lane that owns its repo, a
-    dependency manifest (valxel_sdlc.dependencies), or a file agents read as instructions
-    (planned, or among the files its pull requests actually changed)."""
-    lanes = [product] + [lane_of_repo[t["repo"]] for t in tasks if t.get("repo") in lane_of_repo]
+    payments; high if a file the change set touches is a high-risk path of the lane that owns its
+    repo, a dependency manifest (valxel_sdlc.dependencies), or a file agents read as instructions.
+    The files are the plan's and the ones its pull requests actually changed, so an unplanned edit
+    counts the same as a planned one. `changed` holds (repo, path) pairs; a bare path is taken as
+    the product's own. When the pull requests' files couldn't all be listed, the change set is at
+    least high: a person decides at G5 rather than the plan's list."""
+    files = [(t.get("repo"), f) for t in tasks for f in t.get("files", [])]
+    files += [c if isinstance(c, tuple) else (None, c) for c in changed]
+    repos = {t.get("repo") for t in tasks} | {r for r, _ in files}
+    lanes = [product] + [lane_of_repo[r] for r in repos if r in lane_of_repo]
     if any(lane.data_class in ("phi", "payments") for lane in lanes):
         return "regulated"
     from ..dependencies import is_manifest
 
-    for task in tasks:
-        lane = lane_of_repo.get(task.get("repo"), product)
-        if any(f.startswith(p) for f in task.get("files", []) for p in lane.high_risk_paths):
+    for repo, f in files:
+        lane = lane_of_repo.get(repo, product)
+        if any(f.startswith(p) for p in lane.high_risk_paths):
             return "high"
         # Dependency manifests: what a change brings in is a person's decision (G5), for every product.
-        if any(is_manifest(f) for f in task.get("files", [])):
+        if is_manifest(f):
             return "high"
-    if agent_instructions([f for t in tasks for f in t.get("files", [])] + list(changed)):
+    if agent_instructions([f for _, f in files]) or not inventory_complete:
         return "high"
     return "low"
 
@@ -1489,17 +1613,33 @@ def make_phase_node(phase: str, services):
         # This phase's share of the budget, with what earlier phases left (valxel_sdlc.budgets).
         left, reason = budgets.over(phase, state, spent=spent, budget=budget,
                                     base=float(state.get("budget_base_usd") or budget), shares=product.budget_shares)
-        if reason:
+        read: dict = {}  # what this run could read of the record, once it has tried
+
+        def stop(why: str) -> dict:
             return {"phase_status": {phase: "escalated"},
-                    "escalations": {phase: {"phase": phase, "reason": reason, "findings": []}},
-                    "events": [event(phase, "escalated", reason)]}
+                    "escalations": {phase: {"phase": phase, "reason": why, "findings": []}},
+                    "events": [event(phase, "escalated", why)], **read}
+
+        if reason:
+            return stop(reason)
 
         ctx = feature_ctx(services, state, phase)
+        # What binds this work must fit before any agent starts on it (ADR 0019).
         ctx["budget_remaining_usd"] = left
+        read = {"knowledge_read": {phase: read_by(services, ctx)}}
+        agents = [(spec.role, spec.skills), *([("reviewer", spec.critic_skills)] if phase == "build" else [])]
+        for c in [for_task(ctx, t) for t in ctx["tasks"]] if phase == "build" else [ctx]:
+            for role, skills in agents:
+                chosen = for_agent(services, c, role, skills)
+                if chosen is not None and chosen.unresolved:
+                    keep(services, chosen, c, phase=phase, role=role, escalated=True)
+                    return stop(unresolved_reason(chosen))
         all_tasks = list(ctx["tasks"])
         if phase == "build" and state.get("rerun_repos"):
             # CI failed in some repos: only their tasks go back to the coder, with the failures.
             ctx["tasks"] = [t for t in all_tasks if t["repo"] in set(state["rerun_repos"])] or all_tasks
+            if len(ctx["tasks"]) < len(all_tasks):  # the other tasks' work stands, with what it was done without
+                read = {"knowledge_read": {phase: read_by(services, ctx, state)}}
         out = sub.invoke({
             "phase": phase, "ctx": ctx, "attempt": 0, "max_loops": product.max_loops,
             "threshold": product.critic_threshold, "budget_remaining_usd": left,
@@ -1507,6 +1647,7 @@ def make_phase_node(phase: str, services):
 
         status, usage = out["status"], out.get("usage") or {}
         delta: dict = {
+            **read,
             "phase_status": {phase: status},
             "scores": {phase: float(out.get("score", 0.0))},
             "findings": {phase: list(out.get("findings") or [])},
@@ -1528,6 +1669,9 @@ def make_phase_node(phase: str, services):
                 delta["diagrams"] = [diagram]
             if ev:
                 delta["events"].append(ev)
+        if phase == "spec" and out.get("draft") and ctx.get("knowledge"):
+            delta["rules"] = {"basis": business.basis(out["draft"]["content"], ctx["knowledge"]),
+                              "unread": business.unread_sources(ctx["knowledge"])}
         if out.get("draft") and phase != "build":
             notes = diary.parse(out["draft"]["content"])
             delta["diaries"] = {phase: notes}
@@ -1540,9 +1684,9 @@ def make_phase_node(phase: str, services):
             )
             delta["artifacts"] = {spec.kind: ref}
             delta["trace_links"] = [[p, ref["id"]] for p in ctx["parent_ids"]]
-        if phase in evals.DOC_PHASES and out.get("draft") and getattr(services, "evals", None) is not None:
+        if phase in eval_case.DOC_PHASES and out.get("draft") and getattr(services, "evals", None) is not None:
             try:  # an eval case: what the agent was given, what it wrote and the critic's verdict
-                services.evals.capture(evals.case_from(state, phase, ctx, out,
+                services.evals.capture(eval_case.case_from(state, phase, ctx, out,
                                                        config_version=getattr(services.gateway, "config_version", "")))
             except Exception:
                 log.warning("%s %s: eval case not kept", state["feature_id"], phase, exc_info=True)
@@ -1575,16 +1719,35 @@ def make_phase_node(phase: str, services):
             prs = {**(state.get("pull_requests") or {}), **delta["pull_requests"]}
             repos = sorted({(p["role"], p["repo"]) for p in prs.values() if p.get("role")},
                            key=lambda x: (REPO_ORDER.get(x[0], 9), x[1]))
-            # What the pull requests actually changed, beyond the plan: instruction files the coder touched.
-            changed = [f for tid, r in (out.get("task_results") or {}).items() for f in r.get("files") or []]
+            # What the pull requests actually changed, beyond the plan: risk counts unplanned files too.
+            repo_of = {t.get("id"): t.get("repo") for t in all_tasks}
+            changed = [(repo_of.get(tid), f) for tid, r in (out.get("task_results") or {}).items()
+                       for f in r.get("files") or []]
+            from ..integrations.github import listing_complete
+
+            unlisted = []
             for rv in reviews.values():
+                repo, number = rv["pr"]["repo"], rv["pr"]["number"]
                 try:
-                    changed += [f["path"] for f in services.github.pr_files(repo=rv["pr"]["repo"],
-                                                                            number=rv["pr"]["number"]) or []]
-                except Exception:  # unknown files: the plan's list still decides
-                    log.warning("%s: couldn't list the files of %s", state["feature_id"], rv["pr"].get("url"))
-            delta["risk_tier"] = risk_tier(snap.lane_of_repo(), product, all_tasks, changed)
-            touched = agent_instructions(changed)
+                    listed = services.github.pr_files(repo=repo, number=number)
+                    complete = listing_complete(listed, services.github.pull_request(repo=repo, number=number))
+                except Exception:
+                    listed, complete = None, False
+                changed += [(repo, f["path"]) for f in listed or []]
+                if not complete:  # unknown or cut-off files: a person decides at G5, not the plan's list
+                    log.warning("%s: couldn't list every file of %s", state["feature_id"], rv["pr"].get("url"))
+                    unlisted.append(rv["pr"].get("url") or f"{repo}#{number}")
+            delta["risk_tier"] = risk_tier(snap.lane_of_repo(), product, all_tasks, changed,
+                                           inventory_complete=not unlisted)
+            if unlisted:
+                delta["events"].append(event("build", "change_inventory_incomplete",
+                                             "couldn't list the files these pull requests change, so people "
+                                             "approve it at G5: " + ", ".join(unlisted[:10])))
+            unsigned = {rv["pr"]["repo"]: rv["unsigned"] for rv in reviews.values() if rv.get("unsigned")}
+            if unsigned:
+                delta["events"].append(event("build", "commits_unsigned", "the agents' commits aren't signed: "
+                                             + "; ".join(f"{r}: {why}" for r, why in sorted(unsigned.items()))))
+            touched = agent_instructions([f for _, f in changed])
             if touched:
                 delta["events"].append(event("build", "agent_instructions_changed",
                                              "changes files coding agents read as instructions, so people approve "
@@ -1676,6 +1839,7 @@ def _knowledge_writeback(services, state: FeatureState, ctx: dict) -> list[dict]
         "release": state.get("change_set", {}).get("id"),
     })
     events = [event("operate", "capability_registered", cap_id)]
+    events += at_release(services, state, cap_id)
     hld_ref = state.get("artifacts", {}).get(PHASE_SPECS["architecture"].kind)
     if hld_ref and getattr(services, "knowledge", None) is not None:
         from ..knowledge.writeback import propose_record_update
@@ -1687,12 +1851,14 @@ def _knowledge_writeback(services, state: FeatureState, ctx: dict) -> list[dict]
                 events.append(event("operate", "architecture_record_pr", pr["url"], files=pr["files"]))
         except Exception as exc:  # the record update is a proposal; never fail a released feature on it
             events.append(event("operate", "architecture_record_failed", f"{type(exc).__name__}: {exc}"))
+    events += _offer(services, state, hld_ref)
     try:
         pr = _propose_capacity(services, state)
         if pr:
             events.append(event("operate", "capacity_pr", pr["url"], files=pr["files"]))
     except Exception as exc:  # a proposal; never fail a released feature on it
         events.append(event("operate", "capacity_failed", f"{type(exc).__name__}: {exc}"))
+    events += _propose_roles(services, state, hld_ref)
     ux_ref = state.get("artifacts", {}).get("UX")
     if ux_ref:
         from ..design_record import propose_after_release
@@ -1704,6 +1870,20 @@ def _knowledge_writeback(services, state: FeatureState, ctx: dict) -> list[dict]
         except Exception as exc:
             events.append(event("operate", "design_record_failed", f"{type(exc).__name__}: {exc}"))
     return events
+
+
+def _propose_roles(services, state: FeatureState, hld_ref) -> list[dict]:
+    """After release: the APIs and roles G4 approved, to the product's access record (access_model.py)."""
+    from ..access_model import propose_record
+
+    if not hld_ref:
+        return []
+    try:
+        pr = propose_record(services, state["product_id"], services.artifacts.load(hld_ref),
+                            feature_id=state["feature_id"])
+    except Exception as exc:  # noqa: BLE001 - a proposal; never fail a released feature on it
+        return [event("operate", "roles_failed", f"{type(exc).__name__}: {exc}")]
+    return [event("operate", "roles_pr", pr["url"], files=pr["files"])] if pr else []
 
 
 def _propose_capacity(services, state: dict) -> dict | None:
@@ -1782,6 +1962,19 @@ def publish_diagram(services, state: FeatureState, content: str) -> tuple[str, d
     ref = {**ref, "at": now()}
     return (content.rstrip() + "\n\n## Diagrams\n" + "\n".join(links) + "\n", ref,
             event("architecture", "diagram_published", ref["url"], provider=provider, version=version))
+
+
+def _offer(services, state, hld_ref) -> list[dict]:
+    """A released product template or service: offered by a governance pull request people merge."""
+    from ..offerings import propose_offering
+
+    if not hld_ref:
+        return []
+    try:
+        offered = propose_offering(services, dict(state), services.artifacts.load(hld_ref))
+        return [event("operate", "offering_pr", offered["url"])] if offered else []
+    except Exception as exc:  # noqa: BLE001 - a proposal; never fail a released feature on it
+        return [event("operate", "offering_failed", f"{type(exc).__name__}: {exc}")]
 
 
 def _governance_repo(services, state) -> str:

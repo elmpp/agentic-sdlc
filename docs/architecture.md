@@ -7,7 +7,8 @@ part; [How the design maps to code](contributors.md#how-the-design-maps-to-code)
 The tool is one Python service with one Postgres database. Agents do the work, people decide at
 gates, and each product's own governance repo sets the rules the tool must follow. Everything
 outside the dashed frame below belongs to the products or to third parties, and the tool reaches each
-through an interface with an offline stub, so the whole pipeline runs deterministically in tests.
+through an interface, configured per installation: the real system, or an offline mode in which the
+whole pipeline runs deterministically for evaluation and tests.
 
 ![Valxel SDLC: people, production signals and GitHub webhooks enter its API; the engine runs the roadmap, feature pipeline and incident workflows, which use agents through the model gateway and act under the production policy through GitHub, OpenChoreo, Flipt, PagerDuty, ServiceNow, Jira or OpenProject, Lucid or draw.io, AWS and the Backstage catalog. It reads governance pinned per feature and deploys products, which send signals back.](architecture.svg)
 
@@ -17,6 +18,29 @@ with GitHub Pages to view it in a browser.
 
 The GitHub Pages site also has a branded [high-level design](hld.html) and the
 [full architecture diagram](architecture-diagram.html), starting from [index.html](index.html).
+
+Where the parts run, on a laptop and in a customer's cluster, and what each may reach:
+[deployment diagrams](architecture/README.md).
+
+## How it's stacked
+
+The tool has three layers, and each builds only on the ones below it. The **root** holds the
+front doors (API, web console, A2A and MCP) and wires everything together. Four **seams** do the
+product work (intake, delivery, the roadmap and operations), each independent of the others. The
+**core** supplies what every layer shares: running agents, the model gateway, checks, workflow
+rules, governance, integrations, and ports to AWS, Azure and Google Cloud.
+
+![Valxel's capabilities in three stacked layers. Root: front doors, feature engine, service wiring, self-evaluation, lite hosting. Seams: intake (guided intake, product inception), delivery (pipeline and gates, design previews, build, merge and release, repos and records), roadmap (initiatives and releases, outcome loop) and ops (incidents and signals, costs and inventory, security upkeep). Core: agent runtime, model gateway, checks and quality policy, workflow rules, governance and records, components and resources, production rules, integrations, cloud ports for AWS, Azure and Google Cloud, trust and access.](architecture/capability-layers.png)
+
+The same layers with what each capability does:
+[capability-layers-detailed.png](architecture/capability-layers-detailed.png). To go a level
+down, the [module map](https://valxel-platform.github.io/agentic-sdlc/module-map.html) ([module-map.html](module-map.html) here) places all of the
+tool's modules in these capabilities and shows how they import each other: pick a capability or a module
+to see what it uses and what uses it.
+
+The rule that keeps them apart is enforced, not only drawn: `config/seams.yaml` places every module
+in a layer and `tests/test_seams.py` fails on any import that points upward or across seams
+([ADR 0005](adr/0005-one-deployable-with-enforced-seams.md)).
 
 ## How work moves through it
 
@@ -75,10 +99,16 @@ The GitHub Pages site also has a branded [high-level design](hld.html) and the
   release, when the policy allows it and the analysis agrees.
 - **Threads survive restarts.** LangGraph checkpoints every step in Postgres, so waits on people,
   CI and deploys resume after a restart.
-- **Every integration is an interface.** Stub mode runs offline and deterministically; live mode
-  swaps in Claude Code, the Claude API and the real systems one interface at a time.
+- **Every integration is an interface.** Configuration picks what each one reaches: Claude Code,
+  the Claude API and the real systems in live mode, one interface at a time, or the offline mode,
+  deterministic for evaluation and tests.
 
 ## Keeping this current
 
 Update this page, `architecture.svg` and `architecture.html` in the same pull request as any change
-that adds, removes or moves a part of the tool shown here.
+that adds, removes or moves a part of the tool shown here. A new or moved capability also updates
+the [capability layers](architecture/README.md#capability-layers): edit the two HTML sources and
+re-render the PNGs. The module map regenerates from the code: run
+`uv run python scripts/module_map.py` after adding, moving or splitting modules
+(`tests/test_module_map.py` fails until a new module has a capability in its `CAPS`). The [deployment diagrams](architecture/README.md) follow the
+same rule for changes to the Compose bundles, the Helm chart or the network policy.

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from valxel_sdlc import evals
+from valxel_sdlc import eval_case, evals
 from valxel_sdlc.ops import incident as incident_mod
 from valxel_sdlc.ops import remediation
 
@@ -119,7 +119,7 @@ def test_once_earned_the_tool_mitigates_by_itself_again(tmp_path, root):
 
 def _case(label, ctx_extra=None):
     return evals.EvalCase(id="CLN-INC-1:triage:1", product_id="CLN", feature_id="CLN-INC-1", phase="triage",
-                          data_class="phi", at=evals.now(), config_version="", output="",
+                          data_class="phi", at=eval_case.now(), config_version="", output="",
                           status="passed", label=label, ctx={"tail": "t", "stub": "", "component": "cln-api",
                                                               **(ctx_extra or {})})
 
@@ -136,6 +136,21 @@ def test_a_replayed_triage_is_scored_against_what_fixed_the_incident():
     assert evals.triage_score(none, quiet) == (True, False)
     assert evals.triage_score(flag, quiet) == (False, True)
     assert evals.triage_score(flag, {"recovered": False}) == (None, None)  # nothing says what was right
+
+
+def test_a_triage_replays_with_the_record_it_had(tmp_path, root, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    _, svc = make(tmp_path, root)
+    asked = []
+    monkeypatch.setattr("valxel_sdlc.roadmap.graphs.run_agent",
+                        lambda *a, **k: (asked.append(k["about"]), SimpleNamespace(text=""))[1])
+    then = {"title": "500s", "repo": "cln-api", "knowledge": {"architecture": {"adrs": []}}}
+    evals.replay(svc, _case(None, {"record_for": then}))
+    evals.replay(svc, _case(None))  # kept before triage saw the record
+    evals.replay(svc, _case(None, {"record_for": {"title": "500s"}}))  # kept while the selector was off
+    evals.replay(svc, _case(None, {"about": "a corpus case's note"}))
+    assert asked == [{**then, "replay": True}, None, None, None]
 
 
 def test_a_config_whose_triage_picks_wrong_actions_fails_the_comparison(tmp_path, root, monkeypatch):

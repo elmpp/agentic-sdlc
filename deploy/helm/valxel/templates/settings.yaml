@@ -14,17 +14,68 @@ data:
   VALXEL_DELIVERY: live
   VALXEL_GOVERNANCE_SOURCE: github
   VALXEL_PUBLIC_URL: {{ .Values.publicUrl | trimSuffix "/" | quote }}
+  # The image every replica runs: /healthz says it, and the post-deploy check expects it.
+  VALXEL_IMAGE: {{ include "valxel.image" . | quote }}
   HOME: /tmp
-  AWS_REGION: {{ .Values.awsRegion | quote }}
+  VALXEL_CLOUD: {{ include "valxel.cloud" . | quote }}
+  {{- if eq (include "valxel.cloud" .) "aws" }}
+  AWS_REGION: {{ include "valxel.cloudRegion" . | quote }}
+  {{- else if eq (include "valxel.cloud" .) "gcp" }}
+  VALXEL_GCP_PROJECT: {{ .Values.cloud.project | quote }}
+  GOOGLE_CLOUD_PROJECT: {{ .Values.cloud.project | quote }}
+  {{- with .Values.cloud.serviceAccount }}
+  VALXEL_GCP_SERVICE_ACCOUNT: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.cloud.workspaceProject }}
+  VALXEL_GCP_WORKSPACE_PROJECT: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.cloud.billingDataset }}
+  VALXEL_GCP_BILLING_DATASET: {{ . | quote }}
+  {{- end }}
+  {{- else if eq (include "valxel.cloud" .) "azure" }}
+  VALXEL_AZURE_SUBSCRIPTION: {{ .Values.cloud.subscription | quote }}
+  VALXEL_AZURE_KEY_VAULT: {{ .Values.cloud.keyVault | trimSuffix "/" | quote }}
+  {{- with .Values.cloud.federationIssuer }}
+  VALXEL_AZURE_FEDERATION_ISSUER: {{ . | quote }}
+  VALXEL_AZURE_FEDERATION_SUBJECT: {{ printf "system:serviceaccount:%s:%s" $.Release.Namespace (include "valxel.name" $) | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if .Values.planes.enabled }}
+  # Products' data planes on Google Cloud and Azure, built by the tool (dataplanes.py).
+  VALXEL_PLANE_BUILDER_IMAGE: {{ required "planes.builderImage: platform-foundation's plane-builder, by digest" .Values.planes.builderImage | quote }}
+  VALXEL_PLANE_BUILDER_NAMESPACE: {{ .Release.Namespace | quote }}
+  VALXEL_PLANE_BUILDER_SERVICE_ACCOUNT: {{ include "valxel.name" . | quote }}
+  VALXEL_PLANE_DOMAIN: {{ required "planes.domain: planes answer at <plane>.<this>" .Values.planes.domain | quote }}
+  VALXEL_CONTROL_PLANE_DOMAIN: {{ required "planes.controlPlaneDomain: OpenChoreo's control plane" .Values.planes.controlPlaneDomain | quote }}
+  VALXEL_PLANE_ACME_EMAIL: {{ required "planes.acmeEmail" .Values.planes.acmeEmail | quote }}
+  VALXEL_PLANE_ADMIN_CIDRS: {{ required "planes.adminCidrs: the tool's egress addresses" (join "," .Values.planes.adminCidrs) | quote }}
+  VALXEL_DB_LOGINS_IMAGE: {{ required "planes.dbLoginsImage: platform-resources' db-logins, by digest" .Values.planes.dbLoginsImage | quote }}
+  VALXEL_PLANE_OBSERVER_SECRET: {{ printf "%s/%s" (required "planes.observerSecret.name: the Secret with the observer's client secret" .Values.planes.observerSecret.name) (.Values.planes.observerSecret.key | default "observer") | quote }}
+  {{- end }}
   # Sign-in.
   VALXEL_AUTH: {{ .Values.auth.mode | quote }}
   {{- if eq .Values.auth.mode "github" }}
   VALXEL_GITHUB_OAUTH_CLIENT_ID: {{ required "auth.githubOAuthClientId: the tool's GitHub OAuth app" .Values.auth.githubOAuthClientId | quote }}
-  {{- else }}
+  {{- else if eq .Values.auth.mode "cognito" }}
   VALXEL_COGNITO_DOMAIN: {{ required "auth.cognito.domain" .Values.auth.cognito.domain | quote }}
   VALXEL_COGNITO_CLIENT_ID: {{ required "auth.cognito.clientId" .Values.auth.cognito.clientId | quote }}
   VALXEL_COGNITO_ISSUER: {{ required "auth.cognito.issuer" .Values.auth.cognito.issuer | quote }}
   VALXEL_COGNITO_GOOGLE: {{ .Values.auth.cognito.google | toString | quote }}
+  {{- end }}
+  {{- if or (eq .Values.auth.mode "oidc") .Values.auth.oidc.issuer }}
+  VALXEL_OIDC_ISSUER: {{ required "auth.oidc.issuer: the identity provider's issuer, https://..." .Values.auth.oidc.issuer | quote }}
+  VALXEL_OIDC_CLIENT_ID: {{ required "auth.oidc.clientId" .Values.auth.oidc.clientId | quote }}
+  VALXEL_OIDC_LABEL: {{ .Values.auth.oidc.label | quote }}
+  VALXEL_OIDC_EMAIL_VERIFIED: {{ .Values.auth.oidc.emailVerified | quote }}
+  {{- with .Values.auth.oidc.groupsClaim }}
+  VALXEL_OIDC_GROUPS_CLAIM: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.auth.oidc.stepUpAcr }}
+  VALXEL_OIDC_STEP_UP_ACR: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.auth.oidc.strongAcr }}
+  VALXEL_OIDC_STRONG_ACR: {{ join "," . | quote }}
+  {{- end }}
   {{- end }}
   # The delivery GitHub App signs through KMS: no key material in the process.
   VALXEL_GITHUB_APP_ID: {{ required "github.appId: the delivery GitHub App's id" .Values.github.appId | quote }}
@@ -55,16 +106,26 @@ data:
   VALXEL_SESSION_EXECUTOR: kubernetes
   VALXEL_SESSION_NAMESPACE: {{ .Values.sessions.namespace | quote }}
   VALXEL_SESSION_POOL: agent-session
+  # Sessions' git goes through the egress proxy's broker with a pass; the key is a secret file.
+  VALXEL_GIT_BROKER_URL: {{ include "valxel.egressProxyUrl" . | quote }}
   # Model calls through the gateway: the tool and its sessions hold gateway keys, never a model key.
   VALXEL_LLM_GATEWAY_URL: {{ include "valxel.gatewayUrl" . | quote }}
+  {{- if .Values.estateMapper.enabled }}
+  # Estate Mapper (templates/estate-mapper.yaml): the tool scales it from 0 while mappings run. Its key for
+  # Estate Mapper, VALXEL_ESTATE_MAPPER_API_KEY, is in the tool's secret.
+  VALXEL_ESTATE_MAPPER_URL: "http://estate-mapper:8080"
+  VALXEL_ESTATE_MAPPER_DEPLOYMENT: {{ printf "%s/estate-mapper" .Release.Namespace | quote }}
+  VALXEL_ESTATE_MAPPER_MAX_PODS: {{ .Values.estateMapper.maxPods | quote }}
+  VALXEL_ESTATE_MAPPER_IDLE_S: {{ mul .Values.estateMapper.idleMinutes 60 | quote }}
+  {{- end }}
   # The tool's own audit records go to Kafka beside the gateway's; the sink keeps both.
   VALXEL_AUDIT_SINK: kafka
   VALXEL_AUDIT_KAFKA_BOOTSTRAP: {{ include "valxel.kafkaBootstrap" . | quote }}
   VALXEL_AUDIT_TOPIC: {{ .Values.kafka.topic | quote }}
   # The password is a secret file (VALXEL_AUDIT_KAFKA_PASSWORD), never in this config.
   VALXEL_AUDIT_KAFKA_CONFIG: {{ dict "security.protocol" "SASL_SSL" "sasl.mechanisms" "SCRAM-SHA-512" "sasl.username" (include "valxel.kafkaUsername" (dict "root" . "user" "tool")) "ssl.ca.location" "/etc/audit-kafka/ca.crt" | toJson | quote }}
-  VALXEL_AUDIT_ANCHOR_BUCKET: {{ required "archives.auditAnchorBucket: an Object Lock bucket for the audit chains' heads" .Values.archives.auditAnchorBucket | quote }}
-  VALXEL_CHECKPOINT_ARCHIVE_BUCKET: {{ required "archives.checkpointBucket: an Object Lock bucket for regulated lanes' history" .Values.archives.checkpointBucket | quote }}
+  VALXEL_AUDIT_ANCHOR_BUCKET: {{ include "valxel.bucket" (dict "root" . "what" "archives.auditAnchorBucket" "value" (required "archives.auditAnchorBucket: a locked bucket for the audit chains' heads" .Values.archives.auditAnchorBucket)) | quote }}
+  VALXEL_CHECKPOINT_ARCHIVE_BUCKET: {{ include "valxel.bucket" (dict "root" . "what" "archives.checkpointBucket" "value" (required "archives.checkpointBucket: a locked bucket for regulated lanes' history" .Values.archives.checkpointBucket)) | quote }}
   VALXEL_CHECKPOINT_ARCHIVE_RETENTION_DAYS: {{ .Values.archives.checkpointRetentionDays | quote }}
   {{- with .Values.tool.governanceRepo }}
   VALXEL_GOVERNANCE_REPO: {{ . | quote }}
@@ -72,14 +133,30 @@ data:
   {{- with .Values.tool.configRepo }}
   VALXEL_CONFIG_REPO: {{ . | quote }}
   {{- end }}
+  {{- with .Values.tool.evalInstall }}
+  VALXEL_EVAL_INSTALL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.tool.registryRepo }}
+  VALXEL_REGISTRY_REPO: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.tool.registryConfigMap }}
+  VALXEL_REGISTRY_FILE: /etc/valxel/registry/registry.yaml
+  {{- end }}
+  {{- with .Values.tool.releaseRepo }}
+  VALXEL_RELEASE_REPO: {{ . | quote }}
+  {{- end }}
   {{- with .Values.tool.openchoreo.tokenUrl }}
   VALXEL_OPENCHOREO_TOKEN_URL: {{ . | quote }}
   {{- end }}
   {{- with .Values.tool.openchoreo.consoleUrl }}
   VALXEL_OPENCHOREO_CONSOLE_URL: {{ . | quote }}
   {{- end }}
-  {{- with .Values.tool.otelEndpoint }}
-  VALXEL_OTEL_ENDPOINT: {{ . | quote }}
+  VALXEL_INDEPENDENT_REVIEW: {{ ternary "on" "off" .Values.tool.independentReview | quote }}
+  VALXEL_TRACE_ENVIRONMENT: {{ .Values.tool.traceEnvironment | default "production" | quote }}
+  {{- if .Values.tool.otelEndpoint }}
+  VALXEL_OTEL_ENDPOINT: {{ .Values.tool.otelEndpoint | quote }}
+  {{- else if .Values.agentTelemetry.enabled }}
+  VALXEL_OTEL_ENDPOINT: {{ printf "http://%s-otel-collector.%s.svc.cluster.local:4318" (include "valxel.name" .) .Release.Namespace | quote }}
   {{- end }}
   {{- range $k, $v := .Values.tool.extraSettings }}
   {{- if regexMatch "_(SECRET|PASSWORD|API_KEY|TOKEN|PRIVATE_KEY)$" $k }}

@@ -2,6 +2,10 @@
 
 **Where they come from** (VALXEL_SECRET_STORE), behind one small interface, `SecretStore`:
 
+    gcp    Google Secret Manager, the same names with `__` for `/` (valxel_sdlc.cloud.gcp.secrets),
+           in VALXEL_GCP_PROJECT; the newest enabled version is current, the one before it previous.
+    azure  Azure Key Vault (VALXEL_AZURE_KEY_VAULT), the same names with `--` for `/` and `-` for `_`
+           (valxel_sdlc.cloud.azure.secrets); newest enabled version current, the one before previous.
     aws    AWS Secrets Manager, read when needed and cached briefly. Each secret is
            `<prefix>/platform/<NAME>`, or `<prefix>/products/<product>/<NAME>` for a product's own
            (Flipt, ServiceNow, metrics), or `<prefix>/orgs/<org>/<NAME>`, so access policies can be
@@ -30,10 +34,10 @@ import hmac
 import os
 import re
 import threading
-import time
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import Protocol
+
+from .cloud.ports import SecretStore  # the port (ADR 0010)
 
 # Values published in this repository or its docs: never acceptable outside a laptop.
 PUBLISHED = frozenset({
@@ -48,7 +52,7 @@ SECRET_NAMES = frozenset({
     "VALXEL_SENTRY_CLIENT_SECRET", "VALXEL_SIGNALS_TOKEN", "VALXEL_OPENCHOREO_CLIENT_SECRET",
     "VALXEL_SMTP_PASSWORD", "VALXEL_PAGERDUTY_ROUTING_KEYS", "VALXEL_GLITCHTIP_TOKENS", "VALXEL_LANGFUSE_PUBLIC_KEY",
     "VALXEL_LANGFUSE_SECRET_KEY", "VALXEL_GITHUB_TOKEN", "VALXEL_GITHUB_APP_PRIVATE_KEY",
-    "VALXEL_GITHUB_PROVISIONER_PRIVATE_KEY", "VALXEL_OTEL_HEADERS",
+    "VALXEL_GITHUB_PROVISIONER_PRIVATE_KEY", "VALXEL_OTEL_HEADERS", "VALXEL_GIT_BROKER_KEY", "VALXEL_GRADER_KEY",
     "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
 })
 PER_PRODUCT = ("VALXEL_FLIPT_TOKEN_", "VALXEL_SERVICENOW_AUTH_", "VALXEL_METRICS_DSN_", "VALXEL_PROMETHEUS_TOKEN_",
@@ -60,10 +64,6 @@ _SECRET_SHAPE = re.compile(r"_(MCP_AUTH|API_KEY|CLIENT_SECRET|PASSWORD)$")
 def is_secret(name: str) -> bool:
     return (name in SECRET_NAMES or name.startswith(PER_PRODUCT) or name.startswith(PER_ORG)
             or bool(_SECRET_SHAPE.search(name)))
-
-
-class SecretStore(Protocol):
-    def versions(self, name: str) -> list[str]: ...  # [current] or [current, previous]; [] if unset
 
 
 class EnvStore:
@@ -92,46 +92,8 @@ def secret_id(name: str, prefix: str = "valxel") -> str:
     return f"{prefix}/platform/{name}"
 
 
-class AwsSecretsManagerStore:
-    """AWS Secrets Manager: AWSCURRENT and AWSPREVIOUS of `secret_id(name)`, cached for `ttl` seconds.
-    Credentials come from the process's AWS role, never from a secret."""
-
-    def __init__(self, *, prefix: str = "valxel", client=None, region: str = "", ttl: float = 60.0,
-                 clock: Callable[[], float] = time.monotonic) -> None:
-        if client is None:
-            import boto3  # lazy: pip install .[aws]
-
-            client = boto3.client("secretsmanager", **({"region_name": region} if region else {}))
-        self.client, self.prefix, self.ttl, self.clock = client, prefix, ttl, clock
-        self._cache: dict[str, tuple[float, list[str]]] = {}
-        self._lock = threading.Lock()
-
-    def _get(self, sid: str, stage: str) -> str:
-        try:
-            got = self.client.get_secret_value(SecretId=sid, VersionStage=stage)
-        except Exception as exc:  # botocore ClientError: not found, or no such stage
-            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code", "")
-            if code in ("ResourceNotFoundException", "InvalidRequestException"):
-                return ""
-            raise
-        return str(got.get("SecretString") or "")
-
-    def versions(self, name: str) -> list[str]:
-        now = self.clock()
-        with self._lock:
-            hit = self._cache.get(name)
-            if hit and hit[0] > now:
-                return list(hit[1])
-        sid = secret_id(name, self.prefix)
-        current = self._get(sid, "AWSCURRENT")
-        found = [current, self._get(sid, "AWSPREVIOUS") if current else ""]
-        with self._lock:
-            self._cache[name] = (now + self.ttl, found)
-        return found
-
-
-STORES = ("env", "files", "aws")
-_aws: dict[tuple[str, str], AwsSecretsManagerStore] = {}
+STORES = ("env", "files", "aws", "gcp", "azure")
+_aws: dict[tuple[str, str], SecretStore] = {}
 
 
 def store_kind(env: Mapping[str, str] | None = None) -> str:
@@ -150,7 +112,27 @@ def store_for(env: Mapping[str, str] | None = None) -> SecretStore:
     if kind == "aws":
         key = (env.get("VALXEL_SECRET_PREFIX", "") or "valxel", env.get("AWS_REGION", ""))
         if key not in _aws:
+            from .cloud.aws.secrets import AwsSecretsManagerStore
+
             _aws[key] = AwsSecretsManagerStore(prefix=key[0], region=key[1])
+        return _aws[key]
+    if kind == "gcp":
+        from .cloud.gcp import project
+
+        key = (env.get("VALXEL_SECRET_PREFIX", "") or "valxel", "gcp:" + project(env))
+        if key not in _aws:
+            from .cloud.gcp.secrets import GcpSecretStore
+
+            _aws[key] = GcpSecretStore(prefix=key[0], project=key[1].removeprefix("gcp:"))
+        return _aws[key]
+    if kind == "azure":
+        from .cloud.azure import key_vault
+
+        key = (env.get("VALXEL_SECRET_PREFIX", "") or "valxel", key_vault(env))
+        if key not in _aws:
+            from .cloud.azure.secrets import AzureSecretStore
+
+            _aws[key] = AzureSecretStore(prefix=key[0], vault_url=key[1])
         return _aws[key]
     return EnvStore(env)
 
@@ -278,3 +260,12 @@ def weak_password(password: str) -> str:
     if len(password) < 16:
         return "shorter than 16 characters"
     return ""
+
+
+def __getattr__(name: str):
+    """Names that moved to valxel_sdlc.cloud.aws.secrets (ADR 0010), still importable from here."""
+    if name in ("AwsSecretsManagerStore",):
+        from .cloud.aws import secrets
+
+        return getattr(secrets, name)
+    raise AttributeError(name)

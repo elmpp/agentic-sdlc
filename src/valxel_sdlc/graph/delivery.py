@@ -7,9 +7,19 @@ from langgraph.types import Command, interrupt
 
 from ..integrations.openchoreo import PIPELINE
 from ..state import FeatureState
+from ..trace_links import deployed_image
 from ..waits import STORE_TIMEOUT_S
 from .phase import event, now
-from .infra import _apply_capacity, _ensure_alert_rules, _staging_targets, bind_resource, env_for, oc_target
+from .infra import (
+    _apply_capacity,
+    _ensure_alert_rules,
+    _staging_targets,
+    bind_resource,
+    env_for,
+    oc_target,
+    realm_redirects,
+    uptime_addresses,
+)
 from .merge_train import _people_said, _quality_update, external, fix_or_ask, quality_packet, report_to_github, security_review
 from .rollout import acceptance_targets, datasets_staging, instrumentation_staging
 from .routing import after_ci, release_store_app
@@ -70,8 +80,9 @@ def make_cs_build_wait(services):
         if res["status"] == "success":
             return Command(goto="cs_deploy", update={"change_set": cs, "events": [
                 event("cs_build_wait", "passed", f"{len(todo)} pull request heads built for {env['name']}")]})
-        return fix_or_ask(services, state, "build", res, lambda: _people_said(
-            state, "build", res, ok="cs_deploy", retry="cs_env", extra={"change_set": cs}), extra={"change_set": cs})
+        return fix_or_ask(services, state, "build", res, lambda triage=None: _people_said(
+            state, "build", res, triage=triage, ok="cs_deploy", retry="cs_env", extra={"change_set": cs}),
+            extra={"change_set": cs})
 
     return cs_build_wait, ("cs_deploy", "cs_env", "cs_build_wait", "build", END)
 
@@ -152,8 +163,8 @@ def make_cs_wait(services):
             return Command(goto=nxt, update={"delivery": {"change_set": res}, **_quality_update(res),
                                              "events": [event("cs_wait", "passed",
                                                               f"the change set works together in {env['name']}")]})
-        return fix_or_ask(services, state, "change_set", res, lambda: _people_said(
-            state, "change_set", res, ok=nxt, retry="cs_deploy"))
+        return fix_or_ask(services, state, "change_set", res, lambda triage=None: _people_said(
+            state, "change_set", res, triage=triage, ok=nxt, retry="cs_deploy"))
 
     return cs_wait, ("g5", "merge_train", "cs_wait", "cs_deploy", "build", END)
 
@@ -175,8 +186,9 @@ def make_build_wait(services):
             return Command(goto="deploy_dev", update={"delivery": {"build": res}, "change_set": cs, **_quality_update(res),
                                                       "events": [event("build_wait", "passed",
                                                                        f"{len(todo)} OpenChoreo builds succeeded")]})
-        return fix_or_ask(services, state, "build", res, lambda: _people_said(
-            state, "build", res, ok="deploy_dev", retry="merge_train", extra={"change_set": cs, **_quality_update(res)}))
+        return fix_or_ask(services, state, "build", res, lambda triage=None: _people_said(
+            state, "build", res, triage=triage, ok="deploy_dev", retry="merge_train",
+            extra={"change_set": cs, **_quality_update(res)}))
 
     return build_wait, ("deploy_dev", "merge_train", "build_wait", "build", END)
 
@@ -212,9 +224,10 @@ def make_deploy(stage: str, services, nxt: str):
                                                   actor_type="agent", project=t["project"],
                                                   namespace=t["namespace"], pipeline=t["pipeline"])
                 sized = _apply_capacity(services, snap, t, env, repo=repo, role=role, ref=run.get("sha", ""))
-                deps[repo] = {"repo": repo, **t, "pipeline": list(t["pipeline"]), "env": env,
+                image = deployed_image(services.openchoreo, t, rec)
+                deps[repo] = {"repo": repo, **t, "pipeline": list(t["pipeline"]), "env": env, "deployed_at": now(),
                               "release": rec.get("release", ""), "role": role, "sha": run.get("sha", ""),
-                              **({"capacity": sized} if sized else {})}
+                              **({"image": image} if image else {}), **({"capacity": sized} if sized else {})}
             except Exception as exc:
                 failures.append({"repo": repo, "component": t["component"], "state": "failure",
                                  "message": f"{type(exc).__name__}: {exc}"})
@@ -235,6 +248,59 @@ def make_deploy(stage: str, services, nxt: str):
     return deploy, (f"{stage}_wait", nxt, f"deploy_{stage}", END)
 
 
+def _realm_redirects(services, state: FeatureState, stage: str) -> list[dict]:
+    """The realm's sign-in addresses in this environment (infra.realm_redirects), as the events to
+    show; never stops the wait."""
+    try:
+        note = realm_redirects(services, state, stage)
+    except Exception as exc:  # noqa: BLE001 - shown, and sign-in there waits for the next deploy
+        note = f"sign-in addresses not set in {stage}: {type(exc).__name__}: {exc}"
+    return [event(f"{stage}_wait", "sign_in", note)] if note else []
+
+
+def _uptime_addresses(services, state: FeatureState, stage: str) -> list[dict]:
+    """Each uptime check's address in this environment (infra.uptime_addresses), as the events to
+    show; never stops the wait."""
+    try:
+        note = uptime_addresses(services, state, stage)
+    except Exception as exc:  # noqa: BLE001 - shown, and the check starts with the next deploy
+        note = f"uptime check addresses not set in {stage}: {type(exc).__name__}: {exc}"
+    return [event(f"{stage}_wait", "uptime", note)] if note else []
+
+
+def _repo_of(state: FeatureState, component: str) -> str:
+    """The feature's repo a component name points at, when one does."""
+    for repo in (state.get("deployments") or {}):
+        if component and repo.rsplit("/", 1)[-1] == component:
+            return repo
+    return component
+
+
+def _with_silent_failures(services, state: FeatureState, stage: str, res: dict) -> dict:
+    """Errors the new build raised in the environment, though its tests passed, fail the stage like
+    a failed test: triaged, then back to the coders or to people."""
+    silent = _silent_failures(services, state, stage) if res.get("status") == "success" else []
+    if not silent:
+        return res
+    return {**res, "status": "failed", "reason": f"the new build raised errors in {stage} that no test caught",
+            "results": [*(res.get("results") or []),
+                        *({"repo": _repo_of(state, e["component"]), "state": "failed",
+                           "message": f"{e['title']} ({e['source']}, {e['url'] or e['fingerprint']})"}
+                          for e in silent)]}
+
+
+def _silent_failures(services, state: FeatureState, stage: str) -> list[dict]:
+    """Error-tracker issues the new build raised in this environment since it was deployed."""
+    from ..ops import test_triage
+
+    releases = {str(d.get(k) or "") for d in (state.get("deployments") or {}).values() if isinstance(d, dict)
+                for k in ("sha", "release")}
+    since = max((e.get("at") or "" for e in state.get("events") or [] if e.get("node") == f"deploy_{stage}"),
+                default="")
+    return test_triage.silent_failures(getattr(services, "cluster", None), state["product_id"], stage, since,
+                                       {r for r in releases if r})
+
+
 def make_env_wait(services, stage: str, ok: str, retry: str):
     def env_wait(state: FeatureState) -> Command:
         targets = [{"repo": d["repo"], "component": d["component"], "project": d.get("project"),
@@ -245,6 +311,7 @@ def make_env_wait(services, stage: str, ok: str, retry: str):
                    if d.get("env") == env_for(stage, tuple(d.get("pipeline") or PIPELINE))]
         if not targets:
             return Command(goto=ok)
+        signin = _realm_redirects(services, state, stage) + _uptime_addresses(services, state, stage)
         runs = (state.get("change_set") or {}).get("runs") or {}
         roles = {t["repo"]: t.get("role") for t in state.get("tasks") or []}
         perf = state.get("performance") or {}
@@ -270,7 +337,7 @@ def make_env_wait(services, stage: str, ok: str, retry: str):
                    if getattr(services.feature_snapshot(state), "capacity", None) else {})}}
         if any(t.get("kind") == "store" for t in targets):
             packet["timeout_s"] = max(packet["timeout_s"], STORE_TIMEOUT_S[stage])
-        res = interrupt(packet)
+        res = _with_silent_failures(services, state, stage, interrupt(packet))
         report_to_github(services, state, stage, res)
         if res["status"] == "security":
             return fix_or_ask(services, state, stage, res, lambda: security_review(
@@ -279,6 +346,7 @@ def make_env_wait(services, stage: str, ok: str, retry: str):
             # Staging passed: the next failure starts a fresh count of tries.
             reset = {"fix_retries": 0, "fix_branch": ""} if stage == "staging" else {}
             evs = [event(f"{stage}_wait", "passed", f"{len(targets)} components ready in {stage}")]
+            evs += signin
             if stage == "staging":
                 # Did the events that measure the feature's goal fire? G6 shows the answer.
                 reset["instrumentation_check"] = check = instrumentation_staging(services, state)
@@ -289,7 +357,7 @@ def make_env_wait(services, stage: str, ok: str, retry: str):
                                      missing=list(check.get("missing") or [])))
                 # Did every event published reach every consumer, with none breaking its contract?
                 reset["datasets_check"] = recon = datasets_staging(services, state)
-                if recon.get("datasets"):
+                if recon.get("datasets") or recon.get("pulls") or recon.get("transforms"):
                     from ..reconcile import describe as describe_datasets
 
                     evs.append(event("staging_wait", "datasets", describe_datasets(recon),
@@ -299,11 +367,11 @@ def make_env_wait(services, stage: str, ok: str, retry: str):
                             "results": [*(res.get("results") or []),
                                         *({"repo": p["repo"], "state": "failed", "message": p["message"]}
                                           for p in recon["problems"])]}
-                    return fix_or_ask(services, state, stage, held, lambda: _people_said(
-                        state, stage, held, ok=ok, retry=retry, extra={"datasets_check": recon}),
+                    return fix_or_ask(services, state, stage, held, lambda triage=None: _people_said(
+                        state, stage, held, triage=triage, ok=ok, retry=retry, extra={"datasets_check": recon}),
                         extra={"datasets_check": recon})
             return Command(goto=ok, update={"delivery": {stage: res}, **_quality_update(res), **reset, "events": evs})
-        return fix_or_ask(services, state, stage, res, lambda: _people_said(
-            state, stage, res, ok=ok, retry=retry, extra=_quality_update(res)))
+        return fix_or_ask(services, state, stage, res, lambda triage=None: _people_said(
+            state, stage, res, triage=triage, ok=ok, retry=retry, extra=_quality_update(res)))
 
     return env_wait, (ok, retry, f"{stage}_wait", "build", END)

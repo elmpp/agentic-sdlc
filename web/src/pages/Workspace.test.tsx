@@ -194,7 +194,6 @@ describe("WorkspacesPage", () => {
       expect(vi.mocked(api.createWorkspace)).toHaveBeenCalledWith({
         id: "acme-farms",
         name: "Acme Farms",
-        plan: "lite",
       }),
     );
     expect(await screen.findByRole("heading", { name: "Acme Farms" })).toBeInTheDocument();
@@ -216,6 +215,19 @@ describe("WorkspacePage people tab", () => {
   function mockWorkspace(fixture: WorkspaceView = workspaceFixture()) {
     vi.mocked(api.workspace).mockResolvedValue(fixture);
   }
+
+  it("offers the signed-in person to link their own GitHub account, and shows who has", async () => {
+    const fx = workspaceFixture();
+    fx.members = fx.members.map((m) => (m.github_login === "sam" ? { ...m, github_id: 7 } : m));
+    mockWorkspace(fx);
+    renderWorkspace();
+    expect(await screen.findByRole("link", { name: "Link your GitHub account" })).toHaveAttribute(
+      "href",
+      "/api/me/github/link",
+    );
+    expect(screen.getAllByRole("link", { name: "Link your GitHub account" })).toHaveLength(1); // only my row
+    expect(screen.getByText(/@sam · GitHub linked/)).toBeInTheDocument();
+  });
 
   it("renders nothing while loading and an alert on load error", async () => {
     let resolve!: (v: WorkspaceView) => void;
@@ -954,7 +966,7 @@ describe("WorkspacePage extra branches", () => {
     expect(screen.queryByRole("tab", { name: "Audit log" })).not.toBeInTheDocument();
   });
 
-  it("creates a workspace with the chosen plan", async () => {
+  it("creates a workspace with no plan to choose: the server uses the plan it offers", async () => {
     const user = userEvent.setup();
     vi.mocked(api.workspaces).mockResolvedValue([]);
     vi.mocked(api.createWorkspace).mockResolvedValue({ id: "acme", name: "Acme", role: "owner" });
@@ -962,13 +974,12 @@ describe("WorkspacePage extra branches", () => {
     renderWorkspace("/workspaces");
     await screen.findByRole("heading", { name: "New workspace" });
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Acme" } });
-    await user.selectOptions(screen.getByLabelText("Plan"), "full");
+    expect(screen.queryByLabelText("Plan")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Create workspace" }));
     await waitFor(() =>
       expect(vi.mocked(api.createWorkspace)).toHaveBeenCalledWith({
         id: "acme",
         name: "Acme",
-        plan: "full",
       }),
     );
   });

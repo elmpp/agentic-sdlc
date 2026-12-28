@@ -1,6 +1,6 @@
 ---
 name: platform
-version: 1.7.0
+version: 1.9.0
 ---
 # Valxel platform constitution
 
@@ -24,6 +24,7 @@ Agentic features in products (repos with the `agent` and `mcp-server` roles):
 - **VX-12** Product agents reach models only through the product's LLM gateway and tools only through MCP servers on an allowlist; they hold no provider keys. (Policy)
 - **VX-13** A product agent's changes to records are approved by a person before they happen, unless an ADR names the action as safe to automate; every tool that changes data is annotated, scoped and idempotent. (Policy, Test)
 - **VX-14** Product agents ship with evals that gate every pull request and run against the real model after each deployment to dev. (Test)
+- **VX-21** A product agent never carries a domain model of its own: no ontology, taxonomy or knowledge graph is written for it. When the product already maintains a domain standard and a service that checks against it, the design names them on the agent's tools line, approved at G4, and every change the agent proposes is checked there first; a change the check finds false is never proposed, and one it can't decide reaches the reviewer as unknown. Each answer records the tool results it came from. (Policy, Test)
 
 Audit:
 
@@ -43,4 +44,5 @@ Apps on people's devices:
 
 Cloud services:
 
-- **VX-19** A feature uses a managed AWS service only from the platform catalog (`aws-resources.yaml`), declared in its design with what it is for, who may read or write it, and why the platform defaults don't serve; G4 approves the services, their access and their cost. Each component reaches only what it declared, through its own identity and never with keys. Resources are created and changed only through OpenChoreo, per environment, in the product's own AWS account and allowed regions; production changes follow G6, and deleting or replacing stored data needs a person. (Policy, Test)
+- **VX-19** A feature uses a managed service of its installation's cloud only from the platform catalog's managed services (`catalog.yaml`), declared in its design with what it is for, who may read or write it, and why the platform defaults don't serve; G4 approves the services, their access and their cost. Each component reaches only what it declared, through its own identity and never with keys. Resources are created and changed only through OpenChoreo, per environment, in the product's own cloud account or project and allowed regions; production changes follow G6, and deleting or replacing stored data needs a person. (Policy, Test)
+- **VX-20** The SDLC tool reaches a customer's cloud only through roles the customer's own account grants it (the stack or Tofu the customer runs), limited to resources tagged for their workspace and removable by the customer at any time; with those roles it may deploy to every environment, production after G6. Its agents keep to VX-3. The platform holds no customer data and no long-lived customer secrets: the tool reads only metadata, tags and costs, never data; platform components in the data plane sign in to the customer's services with their own identity; and database logins, the platform's included, are made without passwords the platform stores, wherever the cloud supports it. (Policy)

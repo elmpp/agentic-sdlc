@@ -26,6 +26,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import os
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,6 +115,9 @@ class TelemetryConfig:
     content: dict = field(default_factory=dict)
     content_store_baa: bool = False
     trace_url: str = ""
+    # "production" for real work; "test" for eval replays, canary trials in the staging cluster and
+    # dev installs. The collector sends "test" to Langfuse's test project (ADR 0011).
+    environment: str = "production"
 
     def level(self, data_class: str) -> str:
         lvl = self.content.get(data_class, "none")
@@ -153,8 +157,45 @@ def load_config(config_dir: Path | str, env=None) -> TelemetryConfig:
         # environment (strict mode, files/AWS store) can still authenticate the exporter.
         headers=_headers(secret_ring.get(raw.get("headers_env") or "VALXEL_OTEL_HEADERS", env=env)),
         service_name=str(raw.get("service_name") or "valxel-sdlc"),
-        content=content, content_store_baa=bool(raw.get("content_store_baa")),
-        trace_url=env.get(raw.get("trace_url_env") or "VALXEL_TRACE_URL", ""))
+        content=content, content_store_baa=_strict_bool(raw.get("content_store_baa", False), "content_store_baa"),
+        trace_url=env.get(raw.get("trace_url_env") or "VALXEL_TRACE_URL", ""),
+        environment=_environment(env.get(raw.get("environment_env") or "VALXEL_TRACE_ENVIRONMENT", "")))
+
+
+def _strict_bool(value, name: str) -> bool:
+    """A YAML true/false only: a quoted "false" is a non-empty string, and bool() would read it as yes."""
+    if not isinstance(value, bool):
+        raise ValueError(f"telemetry.yaml: {name} must be true or false, not {value!r}")
+    return value
+
+
+def _mark_failed(span, error: BaseException) -> None:
+    """A failure on a span by its error's type only: an exception's message and stack trace can carry
+    a record's values (a key in a constraint error, a prompt echoed by a provider), so neither is
+    exported, whatever the data class."""
+    from opentelemetry.trace import Status, StatusCode
+
+    span.set_attribute("error.type", type(error).__name__)
+    span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+
+
+@contextmanager
+def _failure_type_only(span):
+    """Mark a span failed by type when an exception leaves it (OpenTelemetry's own recording is off)."""
+    try:
+        yield
+    except BaseException as exc:
+        if not isinstance(exc, GeneratorExit):
+            _mark_failed(span, exc)
+        raise
+
+
+def _environment(raw: str) -> str:
+    """The deployment environment traces carry: lowercase letters, digits and dashes."""
+    value = (raw or "production").strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", value):
+        raise ValueError(f"VALXEL_TRACE_ENVIRONMENT: {raw!r} is not an environment name (e.g. production, test)")
+    return value
 
 
 def _otlp_provider(cfg: TelemetryConfig):
@@ -170,7 +211,8 @@ def _otlp_provider(cfg: TelemetryConfig):
         log.warning("VALXEL_OTEL_ENDPOINT is set but the OpenTelemetry SDK isn't installed "
                     "(pip install '.[telemetry]'): agent sessions aren't traced")
         return None
-    provider = TracerProvider(resource=Resource.create({"service.name": cfg.service_name}))
+    provider = TracerProvider(resource=Resource.create({"service.name": cfg.service_name,
+                                                        "deployment.environment.name": cfg.environment}))
     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=f"{cfg.endpoint}/v1/traces",
                                                                     headers=cfg.headers or None)))
     return provider
@@ -213,7 +255,9 @@ class Telemetry:
             attrs["gen_ai.request.model"] = model.split("/", 1)[-1]
         if provider:
             attrs["gen_ai.provider.name"] = provider
-        with self._tracer.start_as_current_span(f"valxel.agent {task.phase}/{task.role}", attributes=attrs) as span:
+        with (self._tracer.start_as_current_span(f"valxel.agent {task.phase}/{task.role}", attributes=attrs,
+                                                 record_exception=False, set_status_on_exception=False) as span,
+              _failure_type_only(span)):
             yield span
 
     def traceparent(self) -> str:
@@ -229,8 +273,10 @@ class Telemetry:
         with joined(traceparent):
             from opentelemetry.trace import SpanKind
 
-            with self._tracer.start_as_current_span(f"{method} {route}", kind=SpanKind.SERVER, attributes={
-                    "http.request.method": method, "http.route": route}) as span:
+            with (self._tracer.start_as_current_span(f"{method} {route}", kind=SpanKind.SERVER, attributes={
+                    "http.request.method": method, "http.route": route},
+                    record_exception=False, set_status_on_exception=False) as span,
+                  _failure_type_only(span)):
                 yield span
 
     def subprocess_env(self, task, runtime: str) -> dict:
@@ -244,7 +290,7 @@ class Telemetry:
             "OTEL_EXPORTER_OTLP_ENDPOINT": self.cfg.endpoint,
             "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
             "OTEL_SERVICE_NAME": f"{self.cfg.service_name}-{runtime.replace('_', '-')}",
-            "OTEL_RESOURCE_ATTRIBUTES": _attr_list(attrs),
+            "OTEL_RESOURCE_ATTRIBUTES": _attr_list(attrs | {"deployment.environment.name": self.cfg.environment}),
         }
         if self.cfg.headers:
             env["OTEL_EXPORTER_OTLP_HEADERS"] = ",".join(f"{k}={v}" for k, v in self.cfg.headers.items())
@@ -273,7 +319,8 @@ class Telemetry:
         level = self.cfg.level(task.tags.data_class)
         headers = ", ".join(f'"{k}" = "{v}"' for k, v in self.cfg.headers.items())
         hdr = f"\nheaders = {{ {headers} }}" if headers else ""
-        return (f'\n[otel]\nenvironment = "valxel"\nlog_user_prompt = {"true" if level == "full" else "false"}\n'
+        prompts = "true" if level == "full" else "false"
+        return (f'\n[otel]\nenvironment = "{self.cfg.environment}"\nlog_user_prompt = {prompts}\n'
                 f'\n[otel.exporter.otlp-http]\nendpoint = "{self.cfg.endpoint}/v1/logs"\nprotocol = "binary"{hdr}\n'
                 f'\n[otel.trace_exporter.otlp-http]\nendpoint = "{self.cfg.endpoint}/v1/traces"\nprotocol = "binary"{hdr}\n')
 
@@ -289,10 +336,7 @@ class Telemetry:
             if getattr(result, "extra_skills", ()):
                 span.set_attribute("valxel.extra_skills", list(result.extra_skills))
         if error is not None:
-            from opentelemetry.trace import Status, StatusCode
-
-            span.record_exception(error)
-            span.set_status(Status(StatusCode.ERROR, f"{type(error).__name__}: {str(error)[:200]}"))
+            _mark_failed(span, error)
         if content and self.cfg.level(task.tags.data_class) == "full":
             prompt, reply = content
             span.add_event("gen_ai.content", {"gen_ai.prompt": str(prompt)[:CONTENT_MAX],
@@ -335,13 +379,21 @@ class TracedRuntime:
 
 
 def sessions(records, link=None, *, phases: tuple[str, ...] = ()) -> list[dict]:
-    """The feature's agent sessions from its ledger rows: one per trace (or per call when it wasn't
-    traced), with what it was for, what it cost and a link to its trace."""
+    """The feature's agent sessions from its ledger rows, with what each was for, what it cost and a
+    link to its trace. A feature run is one trace holding many sessions, so a session is its span:
+    the gateway writes each call's row inside the session's span. Rows from before span ids were
+    kept fall back to trace, role, task and attempt; untraced calls stand alone."""
     groups: dict[str, list] = {}
     for r in records:
         if phases and r.phase not in phases:
             continue
-        key = r.trace_id or f"call:{r.request_id or r.ts}"
+        span_id = getattr(r, "span_id", "")
+        if r.trace_id and span_id:
+            key = f"{r.trace_id}:{span_id}"
+        elif r.trace_id:
+            key = f"{r.trace_id}:{r.role}:{r.task_id}:{r.attempt}"
+        else:
+            key = f"call:{r.request_id or r.ts}"
         groups.setdefault(key, []).append(r)
     out = []
     for key, rows in groups.items():

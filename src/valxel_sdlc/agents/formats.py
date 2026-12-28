@@ -35,11 +35,21 @@ Extends: CAP-<id> (<name>)        or        New capability: <why nothing existin
 - <what this feature won't do>
 ## Acceptance criteria
 - AC-1 (G1): Given <context>, when <action>, then <observable result>     (the goal it serves in brackets)
+- AC-2 (G1, critical): ...    (a journey the product can't work without; product owners confirm at G2)
 ## Non-functional requirements
 - NFR-1 (performance, G1): p95 under 300 ms at 50 requests/second
                         a measurable target (a number, a percentile, a limit or a named standard); the
                         kind is in brackets before the goal, one of: @NFR_KINDS@
                         (or '- None: <why this feature adds no requirement beyond the product's own>')
+## Business rules              (what the business requires, whatever the implementation; approved with this PRD and
+                             binding on later features. How the system is built is a decision, not a rule)
+- BR-<feature id>-1: <one rule, in one sentence> (AC-1)
+    why: <the reason, naming the incident or decision behind it if there is one>
+- BR-<feature id>-2: <a rule that replaces one in force> (AC-2). Supersedes BR-<id>
+- Relies on BR-<id>              (a rule in force this feature depends on)
+                        (or '- None: <why>')
+## Terms                       (only words the business uses that the product hasn't defined yet; omit when none)
+- <term>: <meaning>
 ## Instrumentation             (the events that show whether the feature moves the brief's product goal)
 - <event_name> (GOAL-<id>): fires when <what happened>; properties: <property>, <property>
                         lowercase names; properties are categories and numbers, never a person's name,
@@ -68,12 +78,32 @@ Extends: CAP-<id> (<name>)        or        New capability: <why nothing existin
     "architecture": """# HLD: <title>
 ## Builds on
 - ADR-<id>: <title>     (accepted decisions this design relies on, or '- None: <why>')
+## Options                     (the rest of the HLD is the recommended option: the simplest that meets the need)
+- Option 1 (recommended): <the approach in a line: which templates, new components and cloud services>
+    fit: <how it meets the requirement and NFRs; what need each new component or service serves>; effort: <what gets built>; risk: <what could go wrong>
+    cost: <a month per environment, e.g. dev $40, staging $90, production $650>
+- Option 2: <only when a genuinely different approach exists, e.g. a managed service instead of a template>
+    fit: ...; effort: ...; risk: ...
+    cost: ...
+    why not: <why option 1 is recommended over it>
 ## ADRs
 - ADR-<feature id>-<n>: <decision>
+    context: <what made a decision necessary>
+    alternatives: <what else was weighed, and why not>
+    consequences: <what follows, good and bad>
+    owner: <org>/<repo>, or product     (the one component that must follow it; product only when every one must)
+## Rule owners                 (one line for each new rule in the PRD's Business rules; approved at G4)
+- BR-<feature id>-<n>: <org>/<repo>     (the component that enforces it, not every one the feature touches; add
+                                '; also <org>/<repo>' only for another that must enforce it too)
+- BR-<feature id>-<n>: product          (every component must keep it, such as patient privacy)
 ## Affected repos
-- <org>/<repo> (<role>)        role: provider, consumer, library, event-worker, knowledge, agent, mcp-server, bff, mobile, acceptance
+- <org>/<repo> (<role>)        role: one of the platform's roles (Repositories in the product context)
 ## New repos                   (only when a repo must be created)
 - <org>/<repo> (<role>): <purpose> [ADR-<feature id>-<n>]   (that ADR must name the repo)
+- <org>/<repo> (new: <role> as <kind>): <purpose> [ADR-<feature id>-<n>]
+    (a component no template fits: built on the nearest role's template, which brings the platform's
+     security, audit, observability and metrics; its ADR names the repo, why no template fits, and
+     what it adds or replaces, such as the language, a framework or a store)
 ## Dependency lanes            (only when a lane's repo changes)
 - <org>/<repo> (<lane>): <what changes>
 ## Contracts
@@ -103,25 +133,50 @@ sequenceDiagram
                                (numbers only, e.g. '15 3 * * * America/Chicago'; its work covers the time since its last
                                 success and must be safe to run twice. Choose a job for work due at a time; an
                                 event worker for work that reacts to events.)
+## Pipelines                   (only with a transform repo: what it reads and publishes; approved at G4)
+- <org>/<repo>: reads <dataset>[ as <table>], ...; warehouse postgres; marts <name>:<data class>, ...
+  [; shares <mart> with <destination>, ...]
+                               (each dataset is a contract under Datasets that lists the transform under consumers,
+                                and a reporting repo here loads it as <table> (default: the name after the product,
+                                emr.notes -> notes). A mart's class is the highest any of its columns may carry.
+                                Only a mart of class none is shared outside the product. The transform also needs
+                                its Schedules line, after the loads it reads. No Spark, streaming engines or
+                                orchestrators: flag the need instead.)
 ## Integrations                (only with a connector repo: who's on the other side and what may cross; approved at G4)
 - <org>/<repo>: <vendor>; data <general|payments|phi>; baa <yes|no>; webhooks <name, ...|none>; calls <host, ...|none>;
-  auth <oauth2-client-credentials|api-key|mtls|none>
+  auth <oauth2-client-credentials|api-key|mtls|none>[; pulls <name>:<http-cursor|object-store:<resource>>, ...]
                                (PHI needs baa yes. Hosts by name: no scheme, wildcard or IP. A connector with webhooks
                                 is external in Endpoints, only for /webhooks/<name>; without them, none. Only a
-                                connector talks to a third party: others reach it through data contracts.)
+                                connector talks to a third party: others reach it through data contracts. pulls:
+                                the sources it polls when the vendor can't call it; an http-cursor source is read
+                                through its 'calls' hosts, an object-store source reads an object-bucket in
+                                Resources with 'reads: <connector>' (a connector reads buckets, nothing else).
+                                Only http-cursor and object-store: anything else
+                                (SharePoint, Confluence, Drive, Spark, an orchestrator) is flagged, not improvised.)
 ## Channels                    (only with a channel repo: where people talk to the product and what's said there; approved at G4)
 - <org>/<repo>: <slack|teams|sms|email> <full|notice> [baa]; ...
                                (full sends the text; notice sends a sign-in notice. In a PHI product, full needs
                                 baa: a BAA with that provider. A channel repo is external in Endpoints: providers
                                 call its /channels/<kind> routes.)
 ## Agent tools                 (only with an agent repo: the MCP tools it may call; approved at G4)
-- <org>/<repo>: read <server>__<tool>, ...|none; propose <server>__<tool>|<server>__*, ...|none
+- <org>/<repo>: read <server>__<tool>, ...|none; propose <server>__<tool>|<server>__*, ...|none; domain none
                                (read tools run at once; proposed ones wait for a person to approve each
                                 call. Read tools are named exactly, never a wildcard, and only tools
-                                that change nothing.)
+                                that change nothing. Domain stays none unless the product already
+                                maintains a standard (FHIR, SNOMED, ISO 20022) and a service that checks
+                                a change against it: then '; domain <standard> check <server>__<tool>',
+                                the check also under read. Never invent a domain model.)
+## Access                      (with an API repo (provider, bff, mcp-server): who may call it; approved at G4,
+                                applied to the product's Keycloak realm)
+- <org>/<repo>: permissions <area>.<verb>, ...; calls <org>/<repo>, ...|none
+- role <Name>: <area>.<verb>, ...
+                               (every API repo has a line; an agent that calls APIs on a person's behalf has
+                                one with only calls. A role is the set of permissions a person is given: reuse
+                                the product's roles where one fits, a new role with the same permissions as an
+                                existing one is refused.)
 ## Documents                   (only with a document-intake repo: what people upload and what's read from it; approved at G4)
 - <org>/<repo>: <type>; formats <pdf, png, jpeg, tiff>; max <N> MB; keep <N> days; dataset <name>; fields <name>*, <name>
-                               (* marks a required field. The repo also needs two s3-buckets in Resources it reads,
+                               (* marks a required field. The repo also needs two object-buckets in Resources it reads,
                                 writes and deletes: a quarantine with expire_days of at most 7, and a clean bucket.
                                 Its Endpoints visibility is project: people reach it through the BFF.)
 ## Knowledge                   (only with a knowledge repo: what agents search, and the embedding model people decide at G4)
@@ -215,14 +270,20 @@ customProperties:
 - TC-1 (AC-1, happy): home page returns the heading -> TASK-1 tests/http/routes.test.ts::home_page_returns_200
 - TC-2 (AC-1, error): unknown id returns 404 -> TASK-1 tests/http/routes.test.ts::unknown_id_returns_404
 - TC-3 (NFR-1, performance): sustains the target rate -> suite performance
+- TC-4 (AC-2, happy, integration): the saved item's event reaches its reader -> TASK-2 tests/integration/events.test.ts::saved_event_reaches_reader
                         one line each; exactly one AC-<n> or NFR-<n> before the kind (never two ids).
                         kind is one of: @CASE_KINDS@
+                        level (optional, after the kind): unit (default), contract or integration for a
+                        repo's test; acceptance, suite, manual follow the test. Every event in the HLD
+                        and every call to or from a changed repo needs an integration or acceptance case
+                        naming it
                         the reference after '->' is 'TASK-n <file>::<name>', where <name> is a snake_case
                         identifier with no spaces or punctuation (its task's coder writes a test with that
                         name, in a file that fits the repo's existing test layout); or 'acceptance <file>
                         "<title>"', 'suite <quality suite>', or 'manual: <why>' (a person overrides at release)
 ## Acceptance tests            (when the product has an acceptance repo and the feature spans repos)
-- AC-1: extend <file> "<test title>"      or      - AC-1: add <file> covers: <component> <route or page>""",
+- AC-1: extend <file> "<test title>"      or      - AC-1: add <file> covers: <component> <route or page>
+- AC-2: extend <file> "<test title>" critical: <journey id>   (a critical criterion names its journey)""",
     "release": """# Release: <title>
 ## Checklist
 - [x] <item>                   (every item checked: '- [ ]' fails)

@@ -23,6 +23,8 @@ from __future__ import annotations
 import itertools
 import logging
 import threading
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
@@ -31,6 +33,22 @@ from .mcp_client import McpError, McpTools, fit_args, pick_tool
 log = logging.getLogger(__name__)
 
 PIPELINE = ("dev", "staging", "production")
+# Every product project is created with the platform's ClusterProjectType (platform/openchoreo/project-type.yaml).
+PROJECT_TYPE = "valxel"
+
+
+def untyped(project: dict) -> str:
+    """'' for a project of the platform's type, else what to say about it. A project's type can't
+    change after creation (OpenChoreo rejects it), so one made before the platform's type existed
+    (OpenChoreo's "default") stays outside the mesh rules until it's recreated."""
+    t = _get(project, "type", "spec.type")
+    if not isinstance(t, dict) or not t.get("name"):
+        return ""  # the server didn't say: nothing to report
+    if t.get("name") == PROJECT_TYPE and t.get("kind", "ClusterProjectType") == "ClusterProjectType":
+        return ""
+    return (f"exists, but as {t.get('kind', 'ClusterProjectType')} {t['name']}, not the platform's {PROJECT_TYPE}: "
+            "its environments don't get the mesh rules (mTLS, deny by default, declared calls). A project's "
+            "type can't change, so recreate the project to get them")
 
 
 class OpenChoreo(Protocol):
@@ -59,9 +77,26 @@ class OpenChoreo(Protocol):
     # the instance names added.
     def ensure_traits(self, *, component: str, traits: list[dict], project: str | None = None,
                       namespace: str | None = None) -> list[str]: ...
+    # Merges `parameters` into the component's type parameters, keeping the others; the change takes
+    # effect with the component's next release, promoted like any other. Returns "updated" or "unchanged".
+    def set_parameters(self, *, component: str, parameters: dict, project: str | None = None,
+                       namespace: str | None = None) -> str: ...
     # Operations: what a component is doing in an environment, and putting its previous release back.
     def observe(self, *, component: str, env: str, project: str | None = None, namespace: str | None = None,
-                minutes: int = 60) -> dict: ...  # {"available", "logs": [str], "metrics": {...}}
+                minutes: int = 60, search: str = "",
+                until: datetime | None = None) -> dict: ...  # {"available", "logs": [str], "metrics": {...}}
+    # until: the window's end (default now); the window is [until - minutes, until].
+    # A component's HTTP metrics over days, hourly, for tuning its targets (ops/tuning.py):
+    # {"available", "series": {name: [{"timestamp", "value"}, ...]}}.
+    def http_history(self, *, component: str, env: str, project: str | None = None, namespace: str | None = None,
+                     days: int = 28) -> dict: ...
+    # One request's trace from the observability plane (OpenChoreo 1.3's observer): its spans,
+    # [{"span_id", "name", "kind", "parent", "start", "end", "duration_ms", "status", "message"}],
+    # and one span's attributes. available=False when the observer can't say.
+    def trace_spans(self, *, trace_id: str, env: str, project: str | None = None, namespace: str | None = None,
+                    minutes: int = 360) -> dict: ...  # {"available", "spans": [...]}
+    def span_details(self, *, trace_id: str, span_id: str, env: str | None = None,
+                     namespace: str | None = None) -> dict: ...  # {"attributes", "resource"}
     def rollback(self, *, component: str, env: str, actor: str, actor_type: str, project: str | None = None,
                  namespace: str | None = None) -> dict: ...  # {"from", "to"}
     # Managed services (VX-19).
@@ -70,7 +105,8 @@ class OpenChoreo(Protocol):
                        namespace: str | None = None) -> dict: ...  # {"name", "release", "change": created|updated|unchanged}
     def bind_resource(self, *, name: str, env: str, size: str, actor: str, actor_type: str, project: str,
                       namespace: str | None = None, pipeline: tuple[str, ...] = PIPELINE,
-                      retain: bool = False) -> dict: ...  # retain: keep the data if the binding goes
+                      retain: bool = False, configs: dict | None = None) -> dict: ...
+    # retain: keep the data if the binding goes; configs: the type's other per-environment settings
     def resource_status(self, *, name: str, env: str, project: str,
                         namespace: str | None = None) -> dict: ...  # {"state": ready|progressing|failed|absent, "message"}
     # A product's own environments (valxel_sdlc.environments): created at the product gate on the
@@ -123,6 +159,7 @@ class StubOpenChoreo:
         self.run_tasks: dict[str, list[dict]] = {}  # component -> build steps
         self.components: dict[str, dict] = {}  # registered by provisioning
         self.observations: dict[tuple[str, str], dict] = {}  # (component, env) -> what observe returns
+        self.http_histories: dict[tuple[str, str], dict] = {}  # (component, env) -> what http_history returns
         self.rollbacks: list[dict] = []
         self.resources: dict[str, dict] = {}  # name -> {"type", "parameters", "project", "releases": n}
         self.resource_bindings: list[dict] = []
@@ -149,6 +186,16 @@ class StubOpenChoreo:
                                                    "repo_url": repo_url, "branch": branch,
                                                    "parameters": dict(parameters or {})})
         return "created" if new else "exists"
+
+    def set_parameters(self, *, component, parameters, project=None, namespace=None) -> str:
+        with self._lock:
+            c = self.components.get(component)
+            if c is None:
+                raise LookupError(f"no component {component!r}")
+            merged = {**c["parameters"], **parameters}
+            changed = merged != c["parameters"]
+            c["parameters"] = merged
+        return "updated" if changed else "unchanged"
 
     def ensure_traits(self, *, component, traits, project=None, namespace=None) -> list[str]:
         from ..ops.alert_rules import missing
@@ -197,8 +244,9 @@ class StubOpenChoreo:
     def ensure_project(self, *, project, pipeline, namespace=None) -> str:
         with self._lock:
             new = project not in self.projects
-            self.projects.setdefault(project, {"pipeline": pipeline, "namespace": namespace})
-        return "created" if new else "exists"
+            self.projects.setdefault(project, {"pipeline": pipeline, "namespace": namespace,
+                                               "type": {"kind": "ClusterProjectType", "name": PROJECT_TYPE}})
+        return "created" if new else (untyped(self.projects[project]) or "exists")
 
     def ensure_environment(self, *, name, data_plane, production, actor, namespace=None, labels=None) -> str:
         if production and not str(actor).startswith("human:"):
@@ -257,8 +305,22 @@ class StubOpenChoreo:
         with self._lock:
             self.env_bindings.pop((component, env), None)
 
-    def observe(self, *, component, env, project=None, namespace=None, minutes=60) -> dict:
-        return dict(self.observations.get((component, env)) or {"available": True, "logs": [], "metrics": {}})
+    def observe(self, *, component, env, project=None, namespace=None, minutes=60, search="", until=None) -> dict:
+        got = dict(self.observations.get((component, env)) or {"available": True, "logs": [], "metrics": {}})
+        if search:
+            got["logs"] = [line for line in got.get("logs") or [] if search in line]
+        return got
+
+    def http_history(self, *, component, env, project=None, namespace=None, days=28) -> dict:
+        got = self.http_histories.get((component, env))
+        return dict(got) if got else {"available": False, "series": {}}
+
+    def trace_spans(self, *, trace_id, env, project=None, namespace=None, minutes=360) -> dict:
+        spans = (getattr(self, "traces", {}) or {}).get(trace_id)
+        return {"available": spans is not None, "spans": [dict(x) for x in spans or []]}
+
+    def span_details(self, *, trace_id, span_id, env=None, namespace=None) -> dict:
+        return dict((getattr(self, "span_attrs", {}) or {}).get((trace_id, span_id)) or {})
 
     def rollback(self, *, component, env, actor, actor_type, project=None, namespace=None) -> dict:
         if actor_type not in ROLLBACK_ACTORS:
@@ -286,14 +348,14 @@ class StubOpenChoreo:
             return {"name": name, "release": f"{name}-r{n}", "change": "updated" if prior else "created"}
 
     def bind_resource(self, *, name, env, size, actor, actor_type, project, namespace=None, pipeline=PIPELINE,
-                      retain=False) -> dict:
+                      retain=False, configs=None) -> dict:
         check_promotion(env, actor_type, pipeline)
         with self._lock:
             r = self.resources.get(name)
             if r is None:
                 raise ValueError(f"{name}: no such resource to bind")
             rec = {"name": name, "env": env, "size": size, "release": f"{name}-r{r['releases']}", "actor": actor,
-                   "actor_type": actor_type, "retain": retain}
+                   "actor_type": actor_type, "retain": retain, "configs": dict(configs or {})}
             self.resource_bindings.append(rec)
             return dict(rec)
 
@@ -367,15 +429,25 @@ def _get(d: Any, *paths: str) -> Any:
     return None
 
 
+# The keys lists come under. OpenChoreo 1.3's MCP handlers name each list for its kind
+# ({"resource_release_bindings": [...], "next_cursor": ...}); any other list of objects is taken too.
+LIST_KEYS = ("items", "data", "release_bindings", "releaseBindings", "bindings", "results",
+             "resource_release_bindings", "resources", "resource_releases", "releases", "environments",
+             "projects", "components", "workloads", "workflow_runs")
+
+
 def _list(res: Any) -> list[dict]:
     if isinstance(res, list):
         return [r for r in res if isinstance(r, dict)]
     if isinstance(res, dict):
-        for k in ("items", "data", "release_bindings", "releaseBindings", "bindings", "results"):
+        for k in LIST_KEYS:
             if isinstance(res.get(k), list):
                 return [r for r in res[k] if isinstance(r, dict)]
         if _get(res, "name", "metadata.name"):
             return [res]
+        lists = [v for v in res.values() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)]
+        if len(lists) == 1:
+            return list(lists[0])
     return []
 
 
@@ -395,6 +467,10 @@ def _condition(obj: dict, ctype: str) -> str | None:
     for c in _get(obj, "status.conditions", "conditions") or []:
         if isinstance(c, dict) and c.get("type") == ctype:
             return str(c.get("status"))
+    # OpenChoreo 1.3's list summaries carry no conditions, only `status`: "Ready", or the Ready
+    # condition's reason when it isn't.
+    if ctype == "Ready" and isinstance(obj, dict) and isinstance(obj.get("status"), str) and obj["status"]:
+        return "True" if obj["status"] == "Ready" else "False"
     return None
 
 
@@ -420,9 +496,19 @@ def tools_used() -> list[tuple[str, ...]]:
 
 class OpenChoreoMcp:
     def __init__(self, server: McpTools, *, default_namespace: str = "default", console_url: str = "",
-                 git_secret_ref: str = "", observer: McpTools | None = None) -> None:
+                 git_secret_ref: str = "", observer: McpTools | None = None,
+                 observers: Callable[[str], McpTools] | None = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.server = server
-        self.observer = observer  # the observability plane's MCP server (1.3: openchoreo-observer)
+        # The observability plane's MCP server (1.3: openchoreo-observer). Each environment's data plane
+        # names its own observability plane, whose observer answers for that plane only; `observers`
+        # opens a client for an observer URL, and `observer` is the one used when an environment's
+        # records don't name one (the laptop, an older control plane).
+        self.observer = observer
+        self._observers = observers
+        self._clock = clock
+        self._observer_urls: dict[tuple[str, str], tuple[str, float]] = {}
+        self._observer_clients: dict[str, McpTools] = {}
         self.default_namespace = default_namespace
         self.console_url = console_url.rstrip("/")
         # The SecretReference that holds GitHub credentials for builds of private repos (OpenChoreo
@@ -547,6 +633,17 @@ class OpenChoreoMcp:
                                               ("traits",): have + add})
         return [t["instanceName"] for t in add]
 
+    def set_parameters(self, *, component, parameters, project=None, namespace=None) -> str:
+        """patch_component replaces the whole parameters object, so read it and merge first."""
+        scope = self._scope(component, project, namespace)
+        comp = self._call(("get_component",), scope) or {}
+        have = dict(_get(comp, "spec.parameters", "parameters") or {})
+        merged = {**have, **parameters}
+        if merged == have:
+            return "unchanged"
+        self._call(("patch_component",), {_NS: scope[_NS], _COMPONENT: scope[_COMPONENT], ("parameters",): merged})
+        return "updated"
+
     def _latest_release(self, component, project, namespace) -> str:
         comp = self._call(("get_component",), self._scope(component, project, namespace))
         latest = _get(comp, "status.latestRelease.name", "latestRelease.name", "latest_release")
@@ -604,7 +701,8 @@ class OpenChoreoMcp:
         if b is None:
             return {"state": "absent"}
         ready = _condition(b, "Ready")
-        raw = str(_get(b, "status.status", "status.state", "state") or "").lower()
+        raw = str(_get(b, "status.status", "status.state", "state") or
+                  (b.get("status") if isinstance(b.get("status"), str) else "") or "").lower()
         if ready == "True" or raw in ("ready", "active", "deployed"):
             state = "ready"
         elif raw in ("failed", "error") or _condition(b, "Failed") == "True":
@@ -620,13 +718,23 @@ class OpenChoreoMcp:
                                                                    ("name", "data_plane", "dataplane", "data_plane_name"): name})
         except McpError:
             return {"state": "absent", "name": name}
-        return {"state": "ready" if dp else "absent", "name": name}
+        out = {"state": "ready" if dp else "absent", "name": name}
+        spec: dict = dp if isinstance(dp, dict) else {}
+        spec = spec["spec"] if isinstance(spec.get("spec"), dict) else spec
+        ref = spec.get("observabilityPlaneRef") or spec.get("observability_plane_ref")
+        if isinstance(ref, dict):  # only when the record says: absent from an older server's answer
+            out["observability"] = str(ref.get("name", ""))
+        return out
 
     def ensure_project(self, *, project, pipeline, namespace=None) -> str:
         scope = {**self._ns(namespace), _PROJECT: project}
-        if self._get_or_find(("get_project",), "list_projects", scope, project, namespace):
-            return "exists"
-        self._call(("create_project",), {**scope, ("deployment_pipeline", "deploymentPipeline", "pipeline"): pipeline})
+        found = self._get_or_find(("get_project",), "list_projects", scope, project, namespace)
+        if found:
+            return untyped(found) or "exists"
+        self._call(("create_project",), {**scope, ("deployment_pipeline", "deploymentPipeline", "pipeline"): pipeline,
+                                          # The platform's project type: each environment's namespace in the
+                                          # mesh, mTLS STRICT, deny by default (platform/openchoreo/project-type.yaml)
+                                          ("type_name",): PROJECT_TYPE, ("type_kind",): "ClusterProjectType"})
         return "created"
 
     def ensure_environment(self, *, name, data_plane, production, actor, namespace=None, labels=None) -> str:
@@ -737,16 +845,67 @@ class OpenChoreoMcp:
         with self._lock:
             return self._requested.get(component)
 
+    # -- the observer that answers for an environment
+    OBSERVER_URL_TTL = 600.0  # seconds; a plane's observer moves only when the plane is rebuilt
+
+    def observer_url(self, *, env: str, namespace: str | None = None) -> str:
+        """The MCP endpoint of the environment's observer, found as OpenChoreo's own clients find it
+        (occ's resolveObserverURL): environment -> dataPlaneRef -> the data plane's
+        observabilityPlaneRef -> its observerURL. '' when any link is missing or the control plane
+        won't say; kept for OBSERVER_URL_TTL either way."""
+        key = (namespace or self.default_namespace, env)
+        cached = self._observer_urls.get(key)
+        if cached and cached[1] > self._clock():
+            return cached[0]
+        url = ""
+        try:
+            url = self._resolve_observer_url(env, namespace)
+        except McpError:
+            log.info("%s: couldn't find its observer", env, exc_info=True)
+        self._observer_urls[key] = (url, self._clock() + self.OBSERVER_URL_TTL)
+        return url
+
+    def _resolve_observer_url(self, env: str, namespace: str | None) -> str:
+        rec = self._env(env, namespace) or {}
+        dp_ref = _get(rec, "dataPlaneRef", "spec.dataPlaneRef") or {}
+        if not isinstance(dp_ref, dict) or not dp_ref.get("name"):
+            return ""
+        dp = self._call(("get_dataplane", "get_data_plane"), self._plane_args(dp_ref, namespace)) or {}
+        op_ref = _get(dp, "spec.observabilityPlaneRef", "observabilityPlaneRef") or {}
+        if not isinstance(op_ref, dict) or not op_ref.get("name"):
+            return ""
+        op = self._call(("get_observability_plane",), self._plane_args(op_ref, namespace)) or {}
+        base = str(_get(op, "observerURL", "spec.observerURL") or "").rstrip("/")
+        return f"{base}/mcp" if base else ""  # the observer serves MCP at /mcp beside its REST API
+
+    def _plane_args(self, ref: dict, namespace: str | None) -> dict:
+        cluster = str(ref.get("kind") or "").startswith("Cluster")
+        return {("scope",): "cluster" if cluster else "namespace", ("name",): ref["name"],
+                **({} if cluster else {("namespace_name", "namespace"): namespace or self.default_namespace})}
+
+    def _observer_for(self, env: str | None, namespace: str | None) -> McpTools | None:
+        if self._observers is None or not env:
+            return self.observer
+        url = self.observer_url(env=env, namespace=namespace)
+        if not url:
+            return self.observer
+        with self._lock:
+            if url not in self._observer_clients:
+                self._observer_clients[url] = self._observers(url)
+            return self._observer_clients[url]
+
     # -- operations
-    def observe(self, *, component, env, project=None, namespace=None, minutes=60) -> dict:
+    def observe(self, *, component, env, project=None, namespace=None, minutes=60, search="", until=None) -> dict:
         """Recent logs and metrics from OpenChoreo's observability plane: its own MCP server in 1.3
         (openchoreo-observer), else tools on the main one. Neither: available=False, and triage works
-        from the alerts alone."""
-        if self.observer is not None:
-            return self._observe_observer(component=component, env=env, project=project, namespace=namespace,
-                                          minutes=minutes)
+        from the alerts alone. `search`: only log lines with it (a trace id, say)."""
+        observer = self._observer_for(env, namespace)
+        if observer is not None:
+            return self._observe_observer(observer, component=component, env=env, project=project, namespace=namespace,
+                                          minutes=minutes, search=search, until=until)
         scope = {**self._scope(component, project, namespace), _ENV: env,
-                 ("since_minutes", "minutes", "duration_minutes", "window_minutes"): minutes}
+                 ("since_minutes", "minutes", "duration_minutes", "window_minutes"): minutes,
+                 **({("search_phrase", "search", "query"): search} if search else {})}
         out: dict = {"available": False, "logs": [], "metrics": {}}
         try:
             res = self._call(("get_component_logs", "query_component_logs", "get_logs"),
@@ -764,10 +923,11 @@ class OpenChoreoMcp:
             pass
         return out
 
-    def _observe_observer(self, *, component, env, project, namespace, minutes) -> dict:
+    def _observe_observer(self, observer: McpTools, *, component, env, project, namespace, minutes, search="",
+                          until: datetime | None = None) -> dict:
         """OpenChoreo 1.3's observer: query_component_logs, query_resource_metrics and
-        query_http_metrics, each over [now - minutes, now]."""
-        end = datetime.now(UTC)
+        query_http_metrics, each over [until - minutes, until] (until: now by default)."""
+        end = until or datetime.now(UTC)
         start = end - timedelta(minutes=minutes)
         base = {"namespace": namespace or self.default_namespace, "project": project or "", "component": component,
                 "environment": env, "start_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -775,7 +935,8 @@ class OpenChoreoMcp:
         base = {k: v for k, v in base.items() if v}
         out: dict = {"available": False, "logs": [], "metrics": {}}
         try:
-            res = self.observer.call("query_component_logs", {**base, "limit": 200, "sort_order": "desc"})
+            res = observer.call("query_component_logs", {**base, "limit": 200, "sort_order": "desc",
+                                                              **({"search_phrase": search} if search else {})})
             entries = (res or {}).get("logs") if isinstance(res, dict) else _list(res)
             out["logs"] = [(f"{e.get('timestamp', '')} {e.get('level', '')} {e.get('log', '')}".strip()
                             if isinstance(e, dict) else str(e))[:500] for e in entries or []][:200]
@@ -784,7 +945,7 @@ class OpenChoreoMcp:
             log.info("%s: no logs from the observer", component, exc_info=True)
         for tool, key in (("query_resource_metrics", "resources"), ("query_http_metrics", "http")):
             try:
-                res = self.observer.call(tool, {**base, "step": "5m"})
+                res = observer.call(tool, {**base, "step": "5m"})
                 if isinstance(res, dict):
                     out["metrics"][key] = {name: series[-12:] for name, series in res.items()
                                            if isinstance(series, list)}  # the last hour at 5-minute steps
@@ -792,6 +953,68 @@ class OpenChoreoMcp:
             except McpError:
                 log.info("%s: no %s metrics from the observer", component, key, exc_info=True)
         return out
+
+    def http_history(self, *, component, env, project=None, namespace=None, days=28) -> dict:
+        """The observer's query_http_metrics over `days`, at hourly steps, every point kept (observe()
+        keeps only the last hour). For tuning a component's targets; available=False without an observer."""
+        observer = self._observer_for(env, namespace)
+        if observer is None:
+            return {"available": False, "series": {}}
+        end = datetime.now(UTC)
+        start = end - timedelta(days=days)
+        args = {"namespace": namespace or self.default_namespace, "project": project or "", "component": component,
+                "environment": env, "start_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_time": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "step": "1h"}
+        try:
+            res = observer.call("query_http_metrics", {k: v for k, v in args.items() if v})
+        except McpError:
+            log.info("%s: no HTTP history from the observer", component, exc_info=True)
+            return {"available": False, "series": {}}
+        series = {name: v for name, v in (res or {}).items() if isinstance(v, list)} if isinstance(res, dict) else {}
+        return {"available": True, "series": series}
+
+    def trace_spans(self, *, trace_id, env, project=None, namespace=None, minutes=360) -> dict:
+        """The observer's query_trace_spans: every span of one request's trace in the window."""
+        observer = self._observer_for(env, namespace)
+        if observer is None:
+            return {"available": False, "spans": []}
+        end = datetime.now(UTC)
+        start = end - timedelta(minutes=minutes)
+        args = {"trace_id": trace_id, "namespace": namespace or self.default_namespace, "project": project or "",
+                "environment": env, "start_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "end_time": end.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 200, "sort_order": "asc"}
+        try:
+            res = observer.call("query_trace_spans", {k: v for k, v in args.items() if v != ""})
+        except McpError:
+            log.info("%s: no spans from the observer", trace_id, exc_info=True)
+            return {"available": False, "spans": []}
+        raw = (res or {}).get("spans") if isinstance(res, dict) else _list(res)
+        spans = []
+        for x in raw or []:
+            if not isinstance(x, dict):
+                continue
+            raw_status = x.get("status")
+            status: dict = raw_status if isinstance(raw_status, dict) else {}
+            spans.append({"span_id": str(x.get("spanId") or ""), "name": str(x.get("spanName") or "")[:200],
+                          "kind": str(x.get("spanKind") or ""), "parent": str(x.get("parentSpanId") or ""),
+                          "start": str(x.get("startTime") or ""), "end": str(x.get("endTime") or ""),
+                          "duration_ms": round(int(x.get("durationNs") or 0) / 1e6, 1),
+                          "status": str(status.get("code") or "unset").lower(),
+                          "message": str(status.get("message") or "")[:300]})
+        return {"available": True, "spans": spans}
+
+    def span_details(self, *, trace_id, span_id, env=None, namespace=None) -> dict:
+        """The observer's get_span_details: a span's attributes and its resource attributes, from the
+        observer that answers for `env` (the one its spans came from)."""
+        observer = self._observer_for(env, namespace)
+        if observer is None:
+            return {}
+        try:
+            res = observer.call("get_span_details", {"trace_id": trace_id, "span_id": span_id})
+        except McpError:
+            return {}
+        res = res if isinstance(res, dict) else {}
+        return {"attributes": dict(res.get("attributes") or {}), "resource": dict(res.get("resourceAttributes") or {})}
 
     def rollback(self, *, component, env, actor, actor_type, project=None, namespace=None) -> dict:
         """Point the environment's release binding at the release before the current one."""
@@ -857,11 +1080,25 @@ class OpenChoreoMcp:
         return {"name": name, "release": self._latest(res), "change": "created"}
 
     def _resource_bindings(self, name, namespace) -> list[dict]:
-        return _list(self._call(("list_resource_release_bindings",),
-                                {**self._ns(namespace), ("resource_name", "name"): name}))
+        """The resource's bindings in full. OpenChoreo 1.3 lists a summary (no conditions, no
+        outputs), so each is read again with get_resource_release_binding where the server has it."""
+        found = _list(self._call(("list_resource_release_bindings",),
+                                 {**self._ns(namespace), ("resource_name", "name"): name}))
+        if "get_resource_release_binding" not in set(self.server.tool_names()):
+            return found
+        return [self._binding_detail(b, namespace) for b in found]
+
+    def _binding_detail(self, summary: dict, namespace) -> dict:
+        if _get(summary, "status.conditions", "conditions") is not None:
+            return summary
+        try:
+            return self._call(("get_resource_release_binding",), {
+                **self._ns(namespace), ("name", "binding_name"): _get(summary, "name", "metadata.name")}) or summary
+        except McpError:
+            return summary  # the summary will do
 
     def bind_resource(self, *, name, env, size, actor, actor_type, project, namespace=None, pipeline=PIPELINE,
-                      retain=False) -> dict:
+                      retain=False, configs=None) -> dict:
         check_promotion(env, actor_type, pipeline)
         bindings = self._resource_bindings(name, namespace)
         existing = next((b for b in bindings if self._env_of(b) == env), None)
@@ -874,7 +1111,7 @@ class OpenChoreoMcp:
         if not release:
             raise ValueError(f"{name}: no release to bind to {env}")
         common = {**self._ns(namespace), ("resource_release",): release,
-                  ("resource_type_environment_configs",): {"size": size},
+                  ("resource_type_environment_configs",): {**(configs or {}), "size": size},
                   ("retain_policy",): "Retain" if retain else "Delete"}
         if existing:
             self._call(("update_resource_release_binding",),
@@ -914,7 +1151,8 @@ class OpenChoreoMcp:
                                                                   "key": str(ref.get("key", ""))}})
             out.append({"env": self._env_of(b), "release": str(_get(b, "spec.resourceRelease", "resourceRelease") or ""),
                         "state": self._state_of(b), "binding": str(_get(b, "name", "metadata.name") or ""),
-                        "size": str(_get(b, "spec.resourceTypeEnvironmentConfigs.size") or ""), "outputs": outputs})
+                        "size": str(_get(b, "spec.resourceTypeEnvironmentConfigs.size",
+                                            "resourceTypeEnvironmentConfigs.size") or ""), "outputs": outputs})
         return out
 
     def resource_status(self, *, name, env, project, namespace=None) -> dict:

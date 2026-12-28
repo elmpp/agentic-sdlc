@@ -13,7 +13,19 @@ from ...web.auth import (
     User,
     can_decide,
 )
-from ..models import InitiativeIn, StartCandidateIn, InceptionIn, ReleaseIn, NotifyIn, WatchIn, RequestIn, StartIn, ShipIn
+from ..models import (
+    InceptionIn,
+    InitiativeIn,
+    MappingIn,
+    NotifyIn,
+    ProgramIn,
+    ReleaseIn,
+    RequestIn,
+    ShipIn,
+    StartCandidateIn,
+    StartIn,
+    WatchIn,
+)
 
 
 def build(ctx: SimpleNamespace) -> APIRouter:
@@ -22,6 +34,10 @@ def build(ctx: SimpleNamespace) -> APIRouter:
     current_user = ctx.current_user
     founder_of = ctx.founder_of
     member_of = ctx.member_of
+    lanes_for = ctx.lanes_for
+    may_start = ctx.may_start
+    role_in = ctx.role_in
+    admin_of = ctx.admin_of
 
     @api.post("/initiatives", status_code=201)
     def create_initiative(body: InitiativeIn, user: User = Depends(current_user)) -> dict:
@@ -33,6 +49,106 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         except GovernanceError as exc:
             raise HTTPException(424, f"Product governance could not be loaded: {exc}") from exc
         return {"feature_id": iid}
+
+    # --- programs: initiatives across a workspace's domains (ADR 0016) ---
+    def _program_workspaces(user: User) -> list[str]:
+        """Workspaces whose programs the person sees: those of the products they see."""
+        reg = eng().services.settings.registry
+        return sorted({reg[p].workspace for p in lanes_for(user) if p in reg})
+
+    @api.post("/programs", status_code=201)
+    def create_program(body: ProgramIn, user: User = Depends(current_user)) -> dict:
+        from ...estate import EstateError, domains_in
+        from ...integrations.estate_mapper import EstateMapperError
+        from ...roadmap.sequence import SequenceError
+
+        mine = [p for p in domains_in(eng().services.settings, body.workspace) if p in lanes_for(user)]
+        if not mine:  # not a member of any of its products: as if it didn't exist
+            raise HTTPException(404, f"Unknown workspace {body.workspace}")
+        may_start(user, mine[0])  # viewers see programs but don't start them
+        try:
+            pid = eng().create_program(workspace=body.workspace, title=body.title, request=body.request,
+                                       changes=[c.model_dump() for c in body.changes],
+                                       contracts=[c.model_dump() for c in body.contracts],
+                                       plans=[p.model_dump() for p in body.plans],
+                                       created_by=user.login, background=True)
+        except EstateError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except SequenceError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except EstateMapperError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {"program_id": pid}
+
+    @api.get("/programs")
+    def programs(user: User = Depends(current_user)) -> list[dict]:
+        return eng().program_summaries(_program_workspaces(user))
+
+    @api.get("/programs/{program_id}")
+    def program(program_id: str, user: User = Depends(current_user)) -> dict:
+        try:
+            v = eng().program_view(program_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if v["workspace"] not in _program_workspaces(user):
+            raise HTTPException(404, f"Unknown program {program_id}")
+        return v
+
+    # --- mappings: reading a workspace's existing systems with Estate Mapper (ADR 0016) ---
+    def _member_workspaces(user: User) -> list[str]:
+        """Workspaces the person belongs to, whether or not they have products yet."""
+        return sorted(w for w, role in (user.roles or {}).items() if role)
+
+    @api.post("/mappings", status_code=201)
+    def create_mapping(body: MappingIn, user: User = Depends(current_user)) -> dict:
+        from ...integrations.estate_mapper import EstateMapperError
+
+        if not role_in(user, body.workspace):  # not a member: as if it didn't exist
+            raise HTTPException(404, f"Unknown workspace {body.workspace}")
+        if not user.matches(f"group:{body.workspace}/architecture"):
+            admin_of(user, body.workspace)  # its admins or Architecture start one; another architect approves it
+        try:
+            rid = eng().create_mapping(workspace=body.workspace, repos=body.repos, prefix=body.prefix,
+                                        estate_org=body.estate_org, created_by=user.login, background=True)
+        except EstateMapperError as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"mapping_id": rid}
+
+    @api.get("/mappings")
+    def mappings(user: User = Depends(current_user)) -> list[dict]:
+        return eng().mapping_summaries(_member_workspaces(user))
+
+    @api.get("/mappings/coverage")
+    def mapping_coverage(workspace: str, user: User = Depends(current_user)) -> list[dict]:
+        """The repos already mapped in a workspace: what the next batch needn't name."""
+        if not role_in(user, workspace):
+            raise HTTPException(404, f"Unknown workspace {workspace}")
+        return eng().mapped_repos(workspace)
+
+    @api.get("/mappings/to-set-up")
+    def domains_to_set_up(workspace: str, user: User = Depends(current_user)) -> list[dict]:
+        """A workspace's domains raised above L0 with no product yet: each is set up by an inception."""
+        from ...estate import to_set_up
+
+        if not role_in(user, workspace):
+            raise HTTPException(404, f"Unknown workspace {workspace}")
+        try:
+            return [{k: d.get(k) for k in ("id", "name", "org", "level", "purpose", "repos")}
+                    for d in to_set_up(eng().services, workspace)]
+        except Exception as exc:  # the estate can't be read now
+            raise HTTPException(502, f"The estate can't be read: {exc}") from exc
+
+    @api.get("/mappings/{mapping_id}")
+    def mapping(mapping_id: str, user: User = Depends(current_user)) -> dict:
+        try:
+            v = eng().mapping_view(mapping_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        if not role_in(user, v["workspace"]):
+            raise HTTPException(404, f"Unknown mapping {mapping_id}")
+        return v
 
     @api.get("/me/notifications")
     def my_notifications(user: User = Depends(current_user)) -> dict:
@@ -202,6 +318,19 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         elif not can_decide(user, {"approvers": starters}):
             raise HTTPException(403, f"Only {', '.join(starters) or 'the inception starters'} can start a product inception")
         existing = bool(body.product_id) and body.product_id in settings.registry
+        setup_text = ""
+        if body.domain:  # set up a mapped domain: its map entry and what Estate Mapper found go to the agents
+            from ...agents import untrusted
+            from ...estate import EstateError, setup_context
+
+            if existing or not body.workspace:
+                raise HTTPException(422, "A domain is set up as a new product in its workspace")
+            try:
+                entry, text = setup_context(eng().services, body.workspace, body.domain)
+            except EstateError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            body.org = body.org or entry.get("org", "")
+            setup_text = "What Estate Mapper found in the domain's code:\n" + untrusted.wrap("estate-mapper", text)
         if existing:
             member_of(user, body.product_id)
             org = settings.entry(body.product_id).governance.org
@@ -212,8 +341,15 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         v = Vision(name=body.name, org=org, vision=body.vision, goals=body.goals, users=body.users,
                    constraints=body.constraints, budget_usd=body.budget_usd, product_id=body.product_id,
                    existing=existing, research_depth=body.research, data_class=body.data_class,
-                   workspace="" if existing else body.workspace)
-        return {"feature_id": eng().create_inception(v, created_by=user.login, background=True)}
+                   workspace="" if existing else body.workspace,
+                   estate_org=body.estate_org, architects=list(body.architects), domain=body.domain,
+                   attachments_text=setup_text)
+        from ...estate import EstateError
+
+        try:
+            return {"feature_id": eng().create_inception(v, created_by=user.login, background=True)}
+        except EstateError as exc:  # its workspace's second domain, and no estate yet (ADR 0016)
+            raise HTTPException(409, str(exc)) from exc
 
     @api.get("/inceptions")
     def inceptions(user: User = Depends(current_user)) -> list[dict]:

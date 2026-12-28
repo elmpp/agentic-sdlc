@@ -65,7 +65,8 @@ def test_managed_repos_come_from_governance_the_registry_and_the_platform_list(s
     assert ts["valxel-platform/template-service"].kind == "template" and ts["valxel-platform/template-service"].plan["is_template"]
     assert ts["valxel-platform/agentic-sdlc"].plan["ruleset"]["required_checks"] == ["test", "web"]
     assert ts["valxel-platform/agentic-sdlc"].plan["visibility"] == "public"
-    assert all(t.plan["visibility"] == "public" for t in ts.values())  # every repo is public
+    # Every repo is public, but the deployment's own config (sdlc-config).
+    assert {r for r, t in ts.items() if t.plan["visibility"] != "public"} == {"valxel-platform/sdlc-config"}
     assert ts["valxel-platform/template-agent"].plan["ruleset"]["required_checks"] == ["unit", "evals", "CodeQL"]
     gov = ts["acme-clinic/cln-governance"].plan
     assert gov["ruleset"]["required_checks"] == [] and gov["tag_ruleset"] == {}
@@ -400,8 +401,11 @@ def test_managed_workflows_that_differ_or_are_missing_come_back_by_pull_request(
         gh.files[(lane, "main", f"contracts/events/{name}.schema.json")] = rs.standard_file(f"contracts/{name}.schema.json")
     assert not [d for d in rs.reconcile(gh, target(svc, lane), apply=False).drift if d.area == "workflows"]
     # The platform's copy changes later: a new branch and pull request, never the merged one again.
-    original = rs.standard_file
-    monkeypatch.setattr(rs, "standard_file", lambda name: original(name) + ("# v2\n" if name == "report.py" else ""))
+    from valxel_sdlc import repo_files  # where the platform's copies are read (the core's)
+
+    original = repo_files.standard_file
+    monkeypatch.setattr(repo_files, "standard_file",
+                        lambda name: original(name) + ("# v2\n" if name == "report.py" else ""))
     rs.reconcile(gh, target(svc, lane), apply=True)
     [newer] = [p for p in gh.prs.values() if p["repo"] == lane and p["state"] == "open"
                and p["branch"].startswith("valxel/managed-files-")]
@@ -424,6 +428,17 @@ def test_semgrep_runs_with_metrics_off_and_gitleaks_says_what_it_found():
     assert "safe.directory" in text  # the semgrep container runs as another user
     for name in ("security.yml", "governance-secrets.yml"):
         assert "--verbose" in rs.standard_file(name)
+
+
+def test_the_managed_security_workflow_scans_infrastructure_code_for_the_iac_suite():
+    import yaml
+
+    job = yaml.safe_load(rs.standard_file("security.yml"))["jobs"]["iac"]
+    steps = job["steps"]
+    assert any("trivy config" in (s.get("run") or "") and "--exit-code 0" in s["run"] for s in steps)
+    [upload] = [s for s in steps if "upload-sarif" in (s.get("uses") or "")]
+    assert upload["with"]["category"] == "iac" and upload["if"] == "always()"
+    assert job["permissions"]["security-events"] == "write"
 
 
 def test_the_managed_workflows_are_prettier_clean():
@@ -636,25 +651,32 @@ def test_must_pass_cases_fail_the_status_whatever_the_pass_rate(tmp_path):
 
 
 def test_repos_never_checks_the_example_products_on_github(monkeypatch, tmp_path):
-    """The tool's own registry lists fictional products: on GitHub, the deployment's config is required."""
-    monkeypatch.delenv("VALXEL_CONFIG_DIR", raising=False)
+    """The tool's own registry lists fictional products: on GitHub, the deployment's registry is required."""
+    monkeypatch.delenv("VALXEL_REGISTRY_FILE", raising=False)
     monkeypatch.setenv("VALXEL_GOVERNANCE_SOURCE", "github")
-    with pytest.raises(SystemExit, match="VALXEL_CONFIG_DIR"):
+    with pytest.raises(SystemExit, match="VALXEL_REGISTRY_FILE"):
         main(["repos", "check"], github=StubGitHub())
 
 
-def test_a_deployment_config_keeps_only_what_it_changes(tmp_path):
-    """Files a deployment doesn't carry come from the tool: no stale copies of the golden path."""
+def test_the_config_holds_what_steers_the_agents_and_the_tool_keeps_the_rest(tmp_path, monkeypatch):
+    """ADR 0018: the config image (sdlc-config) is the one copy of what steers the agents; the golden
+    path and the files checked against the code stay with the tool; the registry is the deployment's."""
     import shutil
 
-    from valxel_sdlc.config import _repo_root, config_file, load_settings
+    from valxel_sdlc.config import _repo_root, config_file, default_config_dir, load_settings
 
-    for name in ("registry.yaml", "models.yaml"):
-        shutil.copy(_repo_root() / "config" / name, tmp_path / name)
-    settings = load_settings(mode="stub", database_url="", config_dir=tmp_path)
-    assert config_file(tmp_path, "repos.yaml") == _repo_root() / "config" / "repos.yaml"
-    assert config_file(tmp_path, "registry.yaml") == tmp_path / "registry.yaml"
-    assert "channel" in settings.repos.roles and settings.config_dir == tmp_path
+    shutil.copytree(default_config_dir(), tmp_path / "config")
+    (tmp_path / "registry.yaml").write_text((_repo_root() / "config" / "registry.yaml").read_text())
+    monkeypatch.setenv("VALXEL_REGISTRY_FILE", str(tmp_path / "registry.yaml"))
+    settings = load_settings(mode="stub", database_url="", config_dir=tmp_path / "config")
+    assert config_file(tmp_path / "config", "repos.yaml") == _repo_root() / "config" / "repos.yaml"
+    assert settings.registry_file == tmp_path / "registry.yaml" and settings.config_dir == tmp_path / "config"
+    assert "channel" in settings.repos.roles
+    for name in ("models.yaml", "tools.yaml", "evals.yaml", "personas/critic.md"):
+        assert not (_repo_root() / "config" / name).exists(), name  # no second copy in the tool
+    (tmp_path / "config" / "tools.yaml").unlink()  # a config without one doesn't fall back to a stale copy
+    with pytest.raises(FileNotFoundError):
+        load_settings(mode="stub", database_url="", config_dir=tmp_path / "config")
 
 
 def test_a_products_lanes_keep_its_contracts_and_the_platforms_repos_keep_the_platforms(svc):
@@ -691,3 +713,75 @@ def test_the_platforms_repos_follow_the_platforms_contracts(svc):
     [d] = [d for d in rs.managed_drift(gh, t) if "audit" in d.item]
     assert d.item == "contracts/audit/valxel.audit.v1.schema.json" and d.have == "missing"
     assert rs.remote_source("github:" + sink + "/" + owner_path) == (sink, owner_path)
+
+
+def test_the_platforms_infrastructure_config_and_company_repos_are_on_the_standards():
+    """Gap 1 of the governance assessment: these had no branch rules at all."""
+    from valxel_sdlc.repo_policy import _platform_plan, load_standards
+
+    std = load_standards(Path(__file__).parent.parent / "config" / "repos.yaml")
+    platform = std.platform_repos
+    for repo in ("platform-foundation", "platform-resources", "sdlc-config", "template-security",
+                 "template-transform", "valxel-web-app", "valxel-site"):
+        assert f"valxel-platform/{repo}" in platform, repo
+    pf = "valxel-platform/platform-foundation"
+    p = _platform_plan(std, pf, platform[pf])
+    assert p["ruleset"]["required_checks"] == ["production-lock", "tofu", "checkov", "gitops", "signatures"]
+    assert p["ruleset"]["gates_check"] is None  # the pipeline doesn't deliver to the platform's repos
+    cfg = "valxel-platform/sdlc-config"
+    assert _platform_plan(std, cfg, platform[cfg])["visibility"] == "private"
+def test_signed_commits_rule_is_required_and_its_removal_is_drift():
+    from valxel_sdlc.integrations.github import ruleset_body
+    from valxel_sdlc.repo_standards import _rules_differ
+
+    want = ruleset_body({"name": "valxel-default-branch", "signed_commits": True})
+    assert {"type": "required_signatures"} in want["rules"]
+    assert all(r["type"] != "required_signatures"
+               for r in ruleset_body({"name": "valxel-default-branch"})["rules"])
+    # Someone turns the rule off on GitHub: the check reports it, and apply would put it back.
+    have = {**want, "rules": [r for r in want["rules"] if r["type"] != "required_signatures"]}
+    assert _rules_differ(want, have) == ["rule required_signatures"]
+    assert _rules_differ(want, want) == []
+
+
+def test_the_standards_require_signed_commits_with_squash_only_merges():
+    import yaml
+
+    d = yaml.safe_load((Path(__file__).parent.parent / "config" / "repos.yaml").read_text())["defaults"]
+    assert d["ruleset"]["signed_commits"] is True
+    # GitHub signs the squash commit; it can't sign the ones a merge commit or a rebase brings along.
+    merge = d.get("merge") or {}
+    assert merge.get("squash", True) and not merge.get("merge_commit") and not merge.get("rebase")
+
+
+def test_a_roles_managed_files_add_platform_code_in_the_components_own_package(svc):
+    ts = {t.repo: t for t in rs.targets(svc)}
+    managed = ts["valxel-platform/template-agent"].plan["managed_files"]
+    assert managed["src/agent/flags.py"] == "python/flags.py" and managed["src/agent/errors.py"] == "python/errors.py"
+    assert managed[".github/workflows/security.yml"] == "security.yml"  # the defaults stay
+    assert "src/job/flags.py" in ts["valxel-platform/template-transform"].plan["managed_files"]
+    assert not [p for p in ts["valxel-platform/template-service"].plan["managed_files"] if p.startswith("src/")]
+    for name in ("python/flags.py", "python/errors.py"):
+        text = rs.standard_file(name)
+        assert text.startswith("# Managed by the Valxel SDLC") and "from .settings import Settings" in text
+        assert "from agent" not in text and '"agent.' not in text  # no template's package: one file for all
+
+
+def test_a_product_uses_one_version_of_the_platform_library():
+    gh = StubGitHub()
+
+    def pinned(repo: str, product: str, ref: str | None) -> rs.Target:
+        if ref:
+            gh.files[(repo, "main", "pyproject.toml")] = (
+                f'dependencies = ["valxel[kafka] @ git+https://github.com/valxel-platform/valxel-py@{ref}"]\n')
+        return rs.Target(repo, "lane", product, {})
+
+    ts = [pinned("a/agent", "cln", "v0.1.0"), pinned("a/job", "cln", "v0.2.0"), pinned("a/web", "cln", None),
+          pinned("b/agent", "pay", "v0.3.0"), rs.Target("a/gov", "governance", "cln", {})]
+    drift = rs.library_drift(gh, ts)
+    assert [d.have for d in drift[0]] == ["v0.1.0 here, v0.2.0 elsewhere"] and drift[0][0].fix == "manual"
+    assert [d.have for d in drift[1]] == ["v0.2.0 here, v0.1.0 elsewhere"]
+    assert drift[2] == drift[3] == drift[4] == []  # no pin, another product, not code
+    assert not rs.Report("a/agent", "lane", drift=drift[0]).ok
+    gh.files[("a/job", "main", "pyproject.toml")] = gh.files[("a/agent", "main", "pyproject.toml")]
+    assert rs.library_drift(gh, ts) == [[], [], [], [], []]

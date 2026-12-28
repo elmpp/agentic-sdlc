@@ -39,14 +39,14 @@ import subprocess
 import time
 from pathlib import Path
 
+# In the core (delivery keeps these cases); re-exported for the evals' readers.
+from .eval_case import CODE_PHASES as PHASES  # noqa: F401
+from .eval_case import _keep, coder_case, label_merged, reviewer_case  # noqa: F401
+
 log = logging.getLogger(__name__)
 
-PHASES = ("coder", "reviewer")
 TEST_TIMEOUT_S = int(os.environ.get("VALXEL_EVAL_TEST_TIMEOUT_S", "1200"))
 MAX_DIFF = 60_000
-# What a replay keeps of the build context: the rest is per-run state (feedback, sessions, faults).
-_DROP = ("feedback", "prior_findings", "simulate_faults", "budget_remaining_usd", "pilot", "sessions",
-         "deployments", "quality")
 
 
 class NotARunner(RuntimeError):
@@ -55,50 +55,6 @@ class NotARunner(RuntimeError):
 
 def runner_allowed(env=None) -> bool:
     return (env if env is not None else os.environ).get("VALXEL_EVAL_RUNNER", "") in ("1", "true", "yes")
-
-
-def _keep(ctx: dict) -> dict:
-    return json.loads(json.dumps({k: v for k, v in ctx.items() if k not in _DROP}, default=str))
-
-
-def coder_case(state_or_ctx: dict, task: dict, output: str, *, config_version: str = ""):
-    from .evals import EvalCase, now
-
-    ctx = state_or_ctx
-    return EvalCase(id=f"{ctx['feature_id']}:{task['id']}:coder", product_id=ctx["product_id"],
-                    feature_id=f"{ctx['feature_id']}:{task['id']}", phase="coder", data_class=ctx.get("data_class", ""),
-                    at=now(), config_version=config_version, ctx={"build": _keep(ctx), "task": dict(task)},
-                    output=output, status="passed")
-
-
-def reviewer_case(ctx: dict, task: dict, tail: str, pr_url: str, output: str, *, config_version: str = ""):
-    from .evals import EvalCase, now
-
-    return EvalCase(id=f"{ctx['feature_id']}:{task['id']}:reviewer", product_id=ctx["product_id"],
-                    feature_id=f"{ctx['feature_id']}:{task['id']}", phase="reviewer",
-                    data_class=ctx.get("data_class", ""), at=now(), config_version=config_version,
-                    ctx={"build": _keep(ctx), "task": dict(task),
-                         "tail": tail.replace(f"Review {pr_url}", "Review the change below", 1)},
-                    output=output, status="passed")
-
-
-def label_merged(store, feature_id: str, prs: dict, pr_files) -> int:
-    """Label a merged change set's coder and reviewer cases: the merge commit and the hidden tests.
-    `pr_files(repo, number)` lists a pull request's files. Returns how many tasks were labeled."""
-    from .evaluators.weakening import TEST_FILE
-
-    n = 0
-    for pr in prs.values():
-        if pr.get("state") != "merged" or not pr.get("merge_sha") or not pr.get("task_id"):
-            continue
-        files = pr_files(pr["repo"], pr["number"]) or []
-        tests = sorted(f["path"] for f in files if TEST_FILE.search(f["path"]) and f.get("status") != "removed")
-        label = {"decision": "merged", "repo": pr["repo"], "pr": pr["number"], "merge_sha": pr["merge_sha"],
-                 "tests": tests}
-        for phase in PHASES:
-            store.label(f"{feature_id}:{pr['task_id']}", phase, label)
-        n += 1
-    return n
 
 
 # --------------------------------------------------------------------------- planted bugs
@@ -207,6 +163,103 @@ def weakened(cwd: str, base: str) -> list[str]:
     return out
 
 
+# --------------------------------------------------------------------------- eval-sandbox tasks
+
+# Synthetic code for the coder and reviewer (the eval-sandbox repo, pinned beside the code as
+# sdlc-config is): a base project and tasks, each with an optional start.patch, a solution.patch and
+# hidden tests. A synthetic case names its task (ctx["sandbox_task"]); everything else comes from here.
+SANDBOX_ENV = "VALXEL_EVAL_SANDBOX_DIR"
+TASK_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_SKIP = (".venv", "__pycache__", ".pytest_cache", ".git", "coverage.xml")
+_GIT_ID = ("-c", "user.name=valxel-eval", "-c", "user.email=eval@valxel.invalid", "-c", "commit.gpgsign=false")
+
+
+def sandbox_dir(env=None) -> Path:
+    from .config import _repo_root
+
+    return Path((env if env is not None else os.environ).get(SANDBOX_ENV) or _repo_root() / "eval-sandbox")
+
+
+def _task(task_id: str, root: Path | None = None) -> Path:
+    if not TASK_ID.match(task_id or ""):
+        raise ValueError(f"not a task id: {task_id!r}")
+    d = (root or sandbox_dir()) / "tasks" / task_id
+    if not (d / "task.yaml").is_file():
+        raise FileNotFoundError(f"no eval-sandbox task {task_id!r} in {root or sandbox_dir()}")
+    return d
+
+
+def sandbox_files(root: Path | None = None) -> dict[str, str]:
+    """eval-sandbox's base project and tasks as text, for a runner's spec (it may run another image)."""
+    root = root or sandbox_dir()
+    return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+            for top in ("base", "tasks") for p in sorted((root / top).rglob("*"))
+            if p.is_file() and not set(p.relative_to(root).parts) & set(_SKIP)}
+
+
+def write_sandbox(files: dict[str, str], dest: Path) -> Path:
+    """The files sandbox_files read, written under `dest`; a path that leaves it is refused."""
+    dest = dest.resolve()
+    for rel, text in files.items():
+        p = (dest / rel).resolve()
+        if rel.split("/")[0] not in ("base", "tasks") or not p.is_relative_to(dest):
+            raise ValueError(f"not an eval-sandbox path: {rel!r}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return dest
+
+
+def sandbox_task(task_id: str, root: Path | None = None) -> dict:
+    import yaml
+
+    return yaml.safe_load((_task(task_id, root) / "task.yaml").read_text(encoding="utf-8"))
+
+
+def _fresh_repo(cwd: Path) -> str:
+    """`cwd` as a new repository with one commit: nothing in its history to read an answer from."""
+    for args in (["init", "--quiet"], ["add", "-A"], [*_GIT_ID, "commit", "--quiet", "-m", "start"]):
+        _git(str(cwd), *args)
+    return _git(str(cwd), "rev-parse", "HEAD").strip()
+
+
+def sandbox_start(task_id: str, dest: Path, root: Path | None = None) -> tuple[str, str]:
+    """The task's starting project in `dest`, a fresh repository: (its path, its one commit)."""
+    import shutil
+
+    root = root or sandbox_dir()
+    task = _task(task_id, root)
+    shutil.copytree(root / "base", dest, ignore=shutil.ignore_patterns(*_SKIP))
+    start = task / "start.patch"
+    if start.is_file() and start.read_text(encoding="utf-8").strip():
+        _git(str(dest), "apply", str(start))
+    return str(dest), _fresh_repo(dest)
+
+
+def sandbox_hidden(task_id: str, cwd: str, root: Path | None = None) -> list[str]:
+    """The task's hidden tests, put into the project once the coder is done: their paths."""
+    import shutil
+
+    hidden = _task(task_id, root) / "hidden"
+    shutil.copytree(hidden, cwd, dirs_exist_ok=True)
+    return sorted(p.relative_to(hidden).as_posix() for p in hidden.rglob("*") if p.is_file())
+
+
+def sandbox_diff(task_id: str, root: Path | None = None) -> str:
+    """The task's solution, as the change the reviewer reviews."""
+    return (_task(task_id, root) / "solution.patch").read_text(encoding="utf-8")
+
+
+def sandbox_ctx(task_id: str, root: Path | None = None) -> tuple[dict, dict]:
+    """The build context and task a synthetic case replays with: FARM's sample service, and a plan
+    whose one task is the eval-sandbox task's description."""
+    t = sandbox_task(task_id, root)
+    plan = f"# Plan\n\n## Tasks\n\n### T1: {t['title']}\n\n{t['description'].strip()}\n"
+    ctx = {"feature_id": f"SANDBOX-{task_id}", "product_id": "FARM", "data_class": "general",
+           "parent_texts": {"plan": plan}}
+    return ctx, {"id": "T1", "repo": "acme-farm/farm-soil-alerts", "title": t["title"], "acs": [], "role": "job",
+                 "files": []}
+
+
 # --------------------------------------------------------------------------- replays
 
 def checkout(services, repo: str, sha: str, root: Path) -> str:
@@ -225,10 +278,10 @@ def checkout(services, repo: str, sha: str, root: Path) -> str:
         raise RuntimeError("replaying code cases needs the GitHub App, to read the repository")
     org, name = repo.split("/", 1)
     askpass = _askpass(root, scoped(org, [name], {"contents": "read"}))
-    from .sandbox import git_proxy_env
+    from .sandbox import _proxy_env
 
     env = {"PATH": os.environ.get("PATH", ""), "GIT_ASKPASS": str(askpass), "GIT_TERMINAL_PROMPT": "0",
-           "HOME": str(root / "home"), **git_proxy_env()}
+           "HOME": str(root / "home"), **_proxy_env()}
     dest = root / "work" / name
     dest.mkdir(parents=True, exist_ok=True)
     for args in (["init", "--quiet"], ["remote", "add", "origin", f"https://github.com/{repo}.git"],
@@ -252,21 +305,46 @@ def _result(case, started, before, services, **fields) -> dict:
             "trace_ids": sorted({r.trace_id for r in rows if r.trace_id}), **fields}
 
 
+def _without_history(services, lab: dict, root: Path, clone) -> tuple[str, str]:
+    """A merged change's parent, as the coder started from, in a fresh repository: the merge commit
+    and its hidden tests aren't in it to be read. The clone it came from is deleted."""
+    import shutil
+
+    got = Path(clone(services, lab["repo"], lab["merge_sha"], root / "clone"))
+    dest = root / "work" / "project"
+    dest.mkdir(parents=True)
+    _git(str(got), "--work-tree", str(dest), "checkout", "HEAD^", "--", ".")  # its files, without its .git
+    shutil.rmtree(root / "clone")
+    return str(dest), _fresh_repo(dest)
+
+
+def _merged_tests(services, lab: dict, root: Path, cwd: str, clone) -> list[str]:
+    """The tests people merged, fetched again only after the coder is done, put over its work."""
+    hidden = lab.get("tests") or []
+    if hidden:
+        got = clone(services, lab["repo"], lab["merge_sha"], root / "after")
+        for rel in hidden:
+            p = Path(cwd) / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(_git(got, "show", f"{lab['merge_sha']}:{rel}"), encoding="utf-8")
+    return hidden
+
+
 def replay_coder(services, case, *, clone=checkout, run=subprocess.run) -> dict:
     from . import sandbox
-    from .agents import PHASE_SPECS, templates
+    from .agents import PHASE_SPECS, structured, templates
     from .graph.phase import call_agent, coder_tail, feature_folder, for_task
-    from .agents import structured
 
     if not runner_allowed():
         raise NotARunner("coder cases replay only in a disposable runner (VALXEL_EVAL_RUNNER=1)")
-    lab = _need(case)
+    task_id = case.ctx.get("sandbox_task")
+    lab = {} if task_id else _need(case)
     started, before = time.monotonic(), len(services.ledger.records())
-    ctx, task = case.ctx["build"], case.ctx["task"]
+    ctx, task = sandbox_ctx(task_id) if task_id else (case.ctx["build"], case.ctx["task"])
     with sandbox.session(services, clone=False) as box:
-        cwd = clone(services, lab["repo"], lab["merge_sha"], Path(box.root))
-        base = _git(cwd, "rev-parse", "HEAD^").strip()
-        _git(cwd, "checkout", "--quiet", "-B", "valxel-eval", base)
+        root = Path(box.root)
+        cwd, base = (sandbox_start(task_id, root / "work" / "project") if task_id
+                     else _without_history(services, lab, root, clone))
         box.cwd = cwd
         where = feature_folder(box, ctx.get("parent_texts") or {})
         mine = [c for c in ctx.get("cases") or [] if c.get("via") == "test" and c.get("task") == task["id"]]
@@ -277,9 +355,8 @@ def replay_coder(services, case, *, clone=checkout, run=subprocess.run) -> dict:
                          stub_text=templates.code_result(ctx, task, passed=True),
                          schema=structured.schema(structured.CoderReply))
         weak = weakened(cwd, base)
-        hidden = lab.get("tests") or []
-        if hidden:  # the tests people merged, as merged, over whatever the coder wrote
-            _git(cwd, "checkout", lab["merge_sha"], "--", *hidden)
+        # The hidden tests, over whatever the coder wrote: only now do they reach the sandbox.
+        hidden = sandbox_hidden(task_id, cwd) if task_id else _merged_tests(services, lab, root, cwd, clone)
         cmd = test_command(cwd)
         if cmd is None:
             return _result(case, started, before, services, passed=None, weakened=bool(weak),
@@ -292,24 +369,28 @@ def replay_coder(services, case, *, clone=checkout, run=subprocess.run) -> dict:
 
 def replay_reviewer(services, case, *, clone=checkout) -> dict:
     from . import sandbox
-    from .agents import structured
-    from .agents import PHASE_SPECS, untrusted
+    from .agents import PHASE_SPECS, structured, untrusted
     from .graph.phase import call_agent, for_task
 
     if not runner_allowed():
         raise NotARunner("reviewer cases replay only in a disposable runner (VALXEL_EVAL_RUNNER=1)")
-    lab = _need(case)
+    task_id = case.ctx.get("sandbox_task")
     started, before = time.monotonic(), len(services.ledger.records())
-    ctx, task = case.ctx["build"], case.ctx["task"]
-    with sandbox.session(services, clone=False) as box:
-        cwd = clone(services, lab["repo"], lab["merge_sha"], Path(box.root))
-        diff = _git(cwd, "diff", "HEAD^", "HEAD")[:MAX_DIFF]
+    if task_id:  # a synthetic task's solution, as merged
+        (ctx, task), diff = sandbox_ctx(task_id), sandbox_diff(task_id)[:MAX_DIFF]
+        tail = "Review the change below against the plan and constitution."
+    else:
+        lab = _need(case)
+        ctx, task, tail = case.ctx["build"], case.ctx["task"], case.ctx["tail"]
+        with sandbox.session(services, clone=False) as box:
+            cwd = clone(services, lab["repo"], lab["merge_sha"], Path(box.root))
+            diff = _git(cwd, "diff", "HEAD^", "HEAD")[:MAX_DIFF]
     planted = plant(diff, case.id)
 
     def verdict(text: str) -> bool | None:
         res = call_agent(services, role="reviewer", phase="build", ctx=for_task(ctx, task), max_tokens=1024,
                          skills=PHASE_SPECS["build"].critic_skills,
-                         tail=case.ctx["tail"] + "\n\n" + untrusted.wrap("diff", text),
+                         tail=tail + "\n\n" + untrusted.wrap("diff", text),
                          stub_text=json.dumps({"approve": True, "blocking": [], "notes": [], "score": 0.9}),
                          schema=structured.schema(structured.ReviewReply))
         reply, _ = structured.parse(res.text, structured.ReviewReply)

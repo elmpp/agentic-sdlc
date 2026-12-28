@@ -3,96 +3,47 @@
 # Rules: a seam uses the core and itself; the core uses no seam; seams don't use each other. The
 # root wires them together and may use any of them.
 seams:
-  intake: [intake, duplicates, inception, attachments]
+  intake: [intake, inception, attachments]
+  # roadmap.programs (ADR 0016) reaches domains only through records: intake, MCP and status events.
   roadmap: [roadmap, outcomes.read, outcomes.readouts, outcomes.review]  # reading and reviewing goals' metrics
-  delivery: [graph, provisioning, provision_queue, repo_standards, changeset_env, environments, acceptance,
-             records, drafts, traceability, design_record, fit, mockups, sketch, prototype, preview, current_screens, screens, scaffolding, sandboxes, jobs,
-             dependencies, quality, standard_files, agent_tools, performance, capacity,
+  delivery: [graph, provisioning, provision_queue, repo_standards, standards_upkeep, break_glass, changeset_env,
+             records, drafts, traceability, fit, mockups, sketch, prototype, preview, current_screens, screens, scaffolding,
+             dependencies, quality.sonar, quality.sources, standard_files,
              waits, reconcile, pilot, confidence, independent_review]
-  ops: [ops, finops, upkeep]
+  ops: [ops, finops, upkeep.alerts, upkeep.register, upkeep.service]
 # Shared definitions several seams read, which use no seam themselves: the core's, though their
 # files sit with the seam that first needed them. (Moving the files is churn for no change in what
-# depends on what.) Only add a module here if it imports nothing from a seam.
-core: [template_contract, resources, outcomes, inception.formats, roadmap.record, ops.changes, ops.alert_rules]
+# depends on what.) Only add a module here if it imports nothing from a seam. A module that acts
+# (opens a PR, turns a flag off) does so only through the services it's handed, never a store or
+# client of its own. `quality` and `upkeep` are the packages' own modules (their policy): their
+# sources and services stay in delivery and ops.
+core: [template_contract, eval_install, resources, outcomes, estate, inception.formats, roadmap.record, ops.changes, ops.alert_rules,
+       capacity, repo_policy, repo_files, error_tracking_policy, governance.prs, duplicates, performance,
+       sandboxes, jobs, agent_tools, acceptance, ops.cohorts, quality, upkeep, ops.rollout,
+       environments, product_security, design_record, ops.remediation, ops.correlate, ops.cost_plan, ops.firing,
+       ops.observability, ops.tuning, ops.tuning_review, ops.test_triage, ops.signal_tokens, ops.evals, ops.agent_evals,
+       finops.records, finops.views]
 # The root also holds the evals: they replay every seam's agents (evals, code_evals, injection cases);
-# and the tool's health, which measures every seam's agents on real work.
+# the tool's health, which measures every seam's agents on real work; and the release rehearsal,
+# which starts the whole tool against a copy of its database (and replays cases at release: release_evals); and the post-deploy check, which
+# watches the deployed tool through its engine.
 root: [engine, engine_parts, api, web, cli, services, strict, worksync, run_queue, watcher_jobs, checkpoint_archive,
-       lite, evals, code_evals, code_eval_runner, coder_injection, injection, health, drift, what_changed]
-# The burn-down: at most this many known breaks by each date (one target a sprint, about ten fewer
-# each). tests/test_seams.py fails once a date has come and the count is still above it: fix breaks
-# to meet it (move the shared piece into the core, or pass it in from the root); don't move the target.
+       lite, evals, code_evals, code_eval_runner, coder_injection, injection, health, flows, drift, what_changed,
+       rehearsal, release_evals, post_deploy, grader]
+# The cloud rule (ADR 0010): a cloud's SDK is imported only in cloud/<provider>/, that cloud's
+# adapters; the core reaches a cloud through valxel_sdlc.cloud.ports. `known` would list debt; there
+# is none (CP-101 moved the last boto3 calls into cloud/aws/), and tests/test_seams.py fails on a new one.
+cloud_sdk:
+  packages:
+    aws: [boto3, botocore, aioboto3, mypy_boto3]
+    gcp: [google.cloud, google.auth, google.api_core, googleapiclient]
+    azure: [azure]
+  known: []
+# The burn-down (T-140) reached 0 on 2026-11-24, ahead of the 2027-02-28 plan. The one target left
+# holds it there: tests/test_seams.py fails on any break, since none is known debt any more.
 targets:
-  - {by: 2026-12-06, at_most: 55}
-  - {by: 2026-12-20, at_most: 45}
-  - {by: 2027-01-03, at_most: 35}
-  - {by: 2027-01-17, at_most: 25}
-  - {by: 2027-01-31, at_most: 15}
-  - {by: 2027-02-14, at_most: 5}
-  - {by: 2027-02-28, at_most: 0}
-# Imports that break the rules today: known debt. tests/test_seams.py fails on a new one, and on one
-# listed here that's gone (delete its line). Fix one by moving the shared piece into the core, or
-# by passing it in from the root (services.py) instead of importing it.
-known_breaks:
-  - "agents.templates -> acceptance"  # core -> delivery
-  - "config -> provisioning"  # core -> delivery
-  - "config -> quality"  # core -> delivery
-  - "design_record -> roadmap"  # delivery -> roadmap
-  - "evaluators.checks -> acceptance"  # core -> delivery
-  - "evaluators.checks -> agent_tools"  # core -> delivery
-  - "evaluators.checks -> design_record"  # core -> delivery
-  - "evaluators.checks -> jobs"  # core -> delivery
-  - "evaluators.checks -> provisioning"  # core -> delivery
-  - "evaluators.checks -> repo_standards"  # core -> delivery
-  - "evaluators.checks -> sandboxes"  # core -> delivery
-  - "governance.loader -> capacity"  # core -> delivery
-  - "governance.loader -> ops.error_tracking"  # core -> ops
-  - "governance.loader -> ops.remediation"  # core -> ops
-  - "governance.manifest -> performance"  # core -> delivery
-  - "governance.manifest -> provisioning"  # core -> delivery
-  - "governance.manifest -> quality"  # core -> delivery
-  - "governance.manifest -> upkeep"  # core -> ops
-  - "graph.gates -> ops.cost"  # delivery -> ops
-  - "graph.gates -> ops.rollout"  # delivery -> ops
-  - "graph.infra -> finops.views"  # delivery -> ops
-  - "graph.infra -> ops.alarms"  # delivery -> ops
-  - "graph.merge_train -> code_evals"  # delivery -> root
-  - "graph.phase -> code_evals"  # delivery -> root
-  - "graph.phase -> evals"  # delivery -> root
-  - "graph.phase -> roadmap"  # delivery -> roadmap
-  - "graph.rollout -> ops.cohorts"  # delivery -> ops
-  - "graph.rollout -> ops.remediation"  # delivery -> ops
-  - "graph.rollout -> ops.rollout"  # delivery -> ops
-  - "inception.checks -> capacity"  # intake -> delivery
-  - "inception.graph -> graph.pipeline"  # intake -> delivery
-  - "inception.run -> capacity"  # intake -> delivery
-  - "inception.run -> graph.phase"  # intake -> delivery
-  - "inception.setup -> capacity"  # intake -> delivery
-  - "inception.setup -> design_record"  # intake -> delivery
-  - "inception.setup -> environments"  # intake -> delivery
-  - "inception.setup -> repo_standards"  # intake -> delivery
-  - "inception.templates -> capacity"  # intake -> delivery
-  - "intake -> evals"  # intake -> root
-  - "knowledge -> design_record"  # core -> delivery
-  - "knowledge.sources -> roadmap"  # core -> roadmap
-  - "lessons -> graph.phase"  # core -> delivery
-  - "ops.incident -> evals"  # ops -> root
-  - "ops.incident -> graph"  # ops -> delivery
-  - "ops.incident -> roadmap"  # ops -> roadmap
-  - "ops.incident -> roadmap.graphs"  # ops -> roadmap
-  - "ops.rollout -> roadmap.graphs"  # ops -> roadmap
-  - "outcomes.review -> graph.pipeline"  # roadmap -> delivery
-  - "provision_queue -> inception.setup"  # delivery -> intake
-  - "quality -> upkeep"  # delivery -> ops
-  - "roadmap.graphs -> graph.pipeline"  # roadmap -> delivery
-  - "roadmap.graphs -> ops.cohorts"  # roadmap -> ops
-  - "roadmap.graphs -> ops.remediation"  # roadmap -> ops
-  - "roadmap.graphs -> ops.rollout"  # roadmap -> ops
-  - "roadmap.initiative -> duplicates"  # roadmap -> intake
-  - "roadmap.initiative -> inception.templates"  # roadmap -> intake
-  - "roadmap.views -> ops.correlate"  # roadmap -> ops
-  - "roadmap.views -> ops.signals"  # roadmap -> ops
-  - "session_runner -> code_eval_runner"  # core -> root
-  - "upkeep -> quality"  # ops -> delivery
-  - "upkeep.alerts -> quality"  # ops -> delivery
-  - "upkeep.service -> quality"  # ops -> delivery
-  - "upkeep.service -> repo_standards"  # ops -> delivery
+  - {by: 2026-11-24, at_most: 0}
+# Imports that break the rules: none. A new one fails tests/test_seams.py. Fix it by moving the shared
+# piece into the core, or by passing it in from the root (services.py) instead of importing it;
+# don't list it here.
+known_breaks: []

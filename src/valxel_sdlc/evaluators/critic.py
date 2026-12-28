@@ -85,6 +85,7 @@ def stub_verdict(content: str, phase: str = "", items: tuple[rubrics.Item, ...] 
     quote = lines[0][:80] if lines else ""
     short = len(content) <= 120
     items = [{"id": i.id, "met": not (short and n == 0), "evidence": "" if (short and n == 0) else quote}
+             | ({"location": "missing: the rest of the document", "severity": "high"} if short and n == 0 else {})
              for n, i in enumerate(rubrics.for_phase(phase) if items is None else items)]
     return json.dumps({"items": items, "score": 0.5 if short else 0.9, "notes": []})
 
@@ -101,35 +102,67 @@ def parse_verdict(text: str) -> tuple[float, list[str]]:
         return 0.0, ["Critic verdict was not valid JSON"]
 
 
+def located(location: str, content: str) -> str:
+    """'there' when the heading or id is in the document, 'missing' for a stated absence, 'nowhere'
+    when it names something the document doesn't have (an invented reason), '' when none is given."""
+    loc = (location or "").strip()
+    if not loc:
+        return ""
+    if loc.lower().startswith("missing"):
+        return "missing"
+    return "there" if quoted(loc.lstrip("#").strip(), content) else "nowhere"
+
+
 def judge(reply: structured.CriticReply, content: str, items: tuple[rubrics.Item, ...]) -> tuple[bool, list[dict], list[str]]:
-    """Pass or fail from the checklist; quotes not found in the document don't count."""
+    """Pass or fail from the checklist. A "met" counts only with a quote that's in the document; a
+    "not met" blocks unless it points at a heading or id the document doesn't have (ADR 0018)."""
     got = {i.id: i for i in reply.items}
     out, findings = [], []
     for item in items:
         a = got.get(item.id)
         met = bool(a and a.met and quoted(a.evidence, content))
+        where = located(a.location, content) if a is not None and not a.met else ""
         why = ("" if met else "not answered" if a is None else
                (a.note or "not met") if not a.met else "its quote isn't in the document")
-        out.append({"id": item.id, "must": item.must, "met": met, "evidence": a.evidence if a else "", "why": why})
-        if item.must and not met:
-            findings.append(f"Checklist: {item.text} ({why})")
+        blocks = item.must and not met and where != "nowhere"
+        out.append({"id": item.id, "must": item.must, "met": met, "evidence": a.evidence if a else "", "why": why,
+                    "location": a.location if a else "", "located": where,
+                    "severity": a.severity if a else "medium", "blocks": blocks})
+        if blocks:
+            findings.append(f"Checklist: {item.text} ({why}{'; ' + a.location if a and a.location else ''})")
     return not findings, out, findings
 
 
 def critique(services, *, phase: str, rubric_skills: tuple[str, ...], content: str, ctx: dict,
              role: str = "critic") -> CriticVerdict:
+    from ..agent_calls import layer_caps
+    from ..agents import PHASE_SPECS
+    from ..knowledge import rules
+    from ..knowledge.selector import for_agent
+
     snap = services.snapshot(ctx["product_id"], ctx.get("governance"))
     product = snap.product
     # The phase's checklist, plus the product's approved lessons marked to be checked.
-    items = rubrics.for_request(phase, ctx.get("description", "")) + lessons.checklist(snap.lessons, phase)
+    pack = ctx.get("knowledge") or {}
+    ruled = phase == "spec" and bool(rules.binding(pack, ctx["feature_id"]))
+    items = (rubrics.for_request(phase, ctx.get("description", ""), rules=ruled)
+             + lessons.checklist(snap.lessons, phase))
+    # What the writer was shown, so the critic can tell a design that ignores it.
+    writer = PHASE_SPECS.get(phase)
+    shown = for_agent(services, ctx, writer.role, writer.skills) if writer else None
+    unseen = rules.for_critic(pack, {r["id"] for r in shown.shown if r["kind"] == "rule"} if shown else set(), ctx
+                              ) if ruled else ""
     ask = (f"Check this {phase} document against the checklist below and the constitution. Try to refute it: "
            "assume an item isn't met until the document's own words show it is, and look for what is missing as "
            "hard as for what is wrong. For each item, say whether it is met; when it is, copy ONE short, exact, "
-           "contiguous quote from the document that shows it (evidence; no ellipses, no joining quotes); when it isn't, say specifically why, naming the section "
-           "or id (AC-2, TASK-3, M1). Also give your overall score from 0 to 1, and notes on what to improve (a "
+           "contiguous quote from the document that shows it (evidence; no ellipses, no joining quotes); when it "
+           "isn't, say specifically why, give its location: "
+           "the heading or id where the problem is (AC-2, TASK-3, '## Endpoints'), or 'missing: <what>' when "
+           "nothing in the document covers it; and its severity (high, medium or low). Also give your overall "
+           "score from 0 to 1, and notes on what to improve (a "
            "concern you can't tie to the document goes in notes, not as an unmet item)."
            "\n\nChecklist:\n" + rubrics.as_text(items) + "\n\n" + structured.instruction(structured.CriticReply)
-           + "\n\nThe document:\n" + untrusted.wrap(f"{phase}-document", content))
+           + (f"\n\n{unseen}" if unseen else "") + "\n\nThe document:\n" + untrusted.wrap(f"{phase}-document", content))
     tags = CallTags(
         product_id=ctx["product_id"], feature_id=ctx["feature_id"], phase=phase, role=role,
         data_class=product.data_class, workspace=product.workspace,
@@ -140,7 +173,8 @@ def critique(services, *, phase: str, rubric_skills: tuple[str, ...], content: s
         variant = ctx.get("config_variant", "")
         layers = build_layers(role="critic", skills=rubric_skills, constitution=snap.constitution, product=product,
                               product_context=snap.product_context, parent_texts=ctx.get("parent_texts", {}), tail=tail,
-                              skills_dir=skills_dir_of(services, variant), caps=services.settings.context_caps)
+                              selected=shown.text if shown else "",
+                              skills_dir=skills_dir_of(services, variant), caps=layer_caps(services, shown))
         runtime = services.runtime_for(role, variant) if variant else services.runtime_for(role)
         res = runtime.run(AgentTask(
             role=role, phase=phase, tags=tags, layers=layers, skills=tuple(rubric_skills), stub_text=stub_verdict(content, phase, items), max_tokens=CRITIC_MAX_TOKENS,

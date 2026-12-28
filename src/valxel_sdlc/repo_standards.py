@@ -23,22 +23,29 @@ Every apply is safe to repeat: it changes only what differs, and rulesets are up
 from __future__ import annotations
 
 import hashlib
-
+import re
 from dataclasses import dataclass, field
 
 from .integrations.github import GitHubError, repo_settings_body, ruleset_body
-from .provisioning import effective_standards, plan
+from .repo_files import (  # noqa: F401  (re-exported for delivery's readers)
+    REMOTE,
+    contracts_for,
+    managed_content,
+    remote_source,
+    standard_file,
+    standard_file_path,
+)
+from .repo_policy import (  # noqa: F401  (the core's; re-exported for delivery's readers)
+    Target,
+    _governance_plan,
+    _Lane,
+    _platform_plan,
+    effective_standards,
+    plan,
+    targets,
+)
 
 KINDS = ("lane", "governance", "template", "tool")
-
-
-@dataclass
-class Target:
-    repo: str
-    kind: str
-    product: str  # lane id, or "platform"
-    plan: dict  # what the standards ask for (valxel_sdlc.provisioning.plan, plus kind-specific settings)
-    error: str = ""  # why the lane's own repos couldn't be listed (its governance couldn't be read)
 
 
 @dataclass
@@ -68,107 +75,13 @@ class Report:
     @property
     def ok(self) -> bool:
         # A template missing a capability needs code, not an apply, but still fails the check.
-        return (self.exists and not [d for d in self.drift if d.fix == "apply" or d.area in ("capabilities", "copies")]
+        return (self.exists and not [d for d in self.drift
+                                     if d.fix == "apply" or d.area in ("capabilities", "copies", "libraries")]
                 and not self.errors)
 
     def as_dict(self) -> dict:
         return {"repo": self.repo, "kind": self.kind, "exists": self.exists, "ok": self.ok,
                 "drift": [d.__dict__ for d in self.drift], "applied": self.applied, "errors": self.errors}
-
-
-class _Lane:
-    """Just enough of a ProductConfig for plan() on repos outside a lane."""
-
-    def __init__(self, product_id: str, data_class: str, approvers: dict | None = None, high_risk_paths=()) -> None:
-        self.product_id, self.data_class = product_id, data_class
-        self.approvers, self.high_risk_paths = approvers or {}, tuple(high_risk_paths)
-
-
-def targets(services, only: list[str] | None = None) -> list[Target]:
-    """Every managed repo with its plan. Lanes whose governance can't be read are skipped (the
-    governance loader's error is the report for them)."""
-    std = services.settings.repos
-    out: dict[str, Target] = {}
-    for pid, entry in services.settings.registry.items():
-        gov = entry.governance.full_name
-        lane, error = None, ""
-        try:
-            lane = services.snapshot(pid).product
-        except Exception as exc:  # an unreadable lane still has a governance repo to keep on standards
-            error = f"couldn't read {pid}'s governance, so its repos weren't checked: {exc}"
-        out[gov] = Target(gov, "governance", pid, _governance_plan(std, gov, pid, entry.data_class,
-                                                                  lane.approvers if lane else {}), error)
-        if lane is None:
-            continue
-        standards = lane.repo_standards or effective_standards(std, lane.data_class, {})
-        contracts = contracts_for(std, gov if getattr(entry, "kind", "product") == "product" else None)
-        for r in lane.repos:
-            p = plan(lane, {"name": r.name, "role": r.role, "purpose": ""}, standards)
-            p["managed_files"] = {**p.get("managed_files", {}), **contracts}
-            out[r.name] = Target(r.name, "lane", pid, p)
-    for repo, spec in (std.platform_repos or {}).items():
-        p = _platform_plan(std, repo, spec)
-        if spec.get("kind", "tool") != "governance":
-            p["managed_files"] = {**p.get("managed_files", {}), **contracts_for(std, None)}
-        out[repo] = Target(repo, spec.get("kind", "tool"), spec.get("product", "platform"), p)
-    # The platform's GitHub App merges for the merge train once the pipeline's gates pass, so it
-    # may bypass the review rules (pull requests only) wherever the pipeline merges: lane repos.
-    import os
-
-    app_id = os.environ.get("VALXEL_GITHUB_APP_ID", "")
-    for t in out.values():
-        if app_id and t.kind == "lane":
-            t.plan["ruleset"]["bypass_app_id"] = app_id
-    wanted = set(only or [])
-    return [t for name, t in sorted(out.items()) if not wanted or name in wanted]
-
-
-def contracts_for(std, governance: str | None) -> dict:
-    """The contract files a repo keeps, and whose copy each must match: the platform's for the
-    platform's repos (governance None), the product's governance repo's for a product's lanes. A
-    product's contracts are its own: the platform never holds or compares against them."""
-    paths = dict((std.defaults or {}).get("contracts") or {})
-    if governance is None:
-        return paths
-    return {path: f"{REMOTE}{governance}/{path}" for path in paths}
-
-
-def _base(std, repo: str, product: str, data_class: str, approvers: dict, role: str) -> dict:
-    lane = _Lane(product, data_class, approvers)
-    return plan(lane, {"name": repo, "role": role, "purpose": ""}, effective_standards(std, data_class, {}))
-
-
-def _governance_plan(std, repo: str, pid: str, data_class: str, approvers: dict) -> dict:
-    p = _base(std, repo, pid, data_class, approvers, "governance")
-    p["ruleset"]["required_checks"] = []
-    p["ruleset"]["gates_check"] = None  # the pipeline doesn't deliver here
-    p["ruleset"]["code_scanning_merge_protection"] = None
-    p["security"]["code_scanning_default_setup"] = False  # no code to scan
-    p["tag_ruleset"] = {}
-    p["files"] = [f for f in p["files"] if f != ".github/dependabot.yml"]
-    p["codeowners"] = None  # owned by the lane's people, not generated
-    # No code: the secrets scan, and the check of the product's data contracts (datasets/).
-    p["managed_files"] = {".github/workflows/secrets.yml": "governance-secrets.yml",
-                          ".github/workflows/datasets.yml": "governance-datasets.yml",
-                          ".github/scripts/datasets.py": "datasets.py",
-                          ".github/scripts/odcs-json-schema-v3.2.0.json": "odcs-json-schema-v3.2.0.json"}
-    return p
-
-
-def _platform_plan(std, repo: str, spec: dict) -> dict:
-    kind = spec.get("kind", "tool")
-    if kind == "governance":
-        return _governance_plan(std, repo, spec.get("product", "platform"), "general", {})
-    role = spec.get("role") or "tool"
-    p = _base(std, repo, spec.get("product", "platform"), spec.get("data_class", "general"), {}, role)
-    checks = spec.get("required_checks") or (std.roles.get(role) or {}).get("required_checks") or []
-    p["ruleset"]["required_checks"] = list(checks)
-    p["ruleset"]["gates_check"] = None  # the pipeline doesn't deliver here
-    p["is_template"] = kind == "template"
-    p["codeowners"] = None
-    if spec.get("visibility"):
-        p["visibility"] = spec["visibility"]
-    return p
 
 
 # -- comparing ---------------------------------------------------------------------------
@@ -278,46 +191,6 @@ def compare(t: Target, state: dict | None) -> list[Drift]:
         if state["files"].get(f) is None:
             out.append(Drift("files", f, "present", "missing", "manual"))
     return out
-
-
-def standard_file_path(name: str):
-    """Where the platform's copy of a managed file is, for reading it in place."""
-    from pathlib import Path
-
-    return Path(__file__).with_name("standard_files") / name
-
-
-def standard_file(name: str) -> str:
-    """The platform's copy of a managed file (src/valxel_sdlc/standard_files/)."""
-    from importlib.resources import files
-
-    if name == "datasets.py":  # the module itself: governance CI runs the same checks as the evaluator
-        return (files("valxel_sdlc") / "datasets.py").read_text()
-    return (files("valxel_sdlc") / "standard_files" / name).read_text()
-
-
-REMOTE = "github:"  # a managed file whose owner is another repo: github:<owner>/<repo>/<path>
-
-
-def remote_source(name: str) -> tuple[str, str] | None:
-    """(repo, path) for a managed file another repo owns (the audit schema is ss-audit-sink's)."""
-    if not name.startswith(REMOTE):
-        return None
-    owner, repo, path = name[len(REMOTE):].split("/", 2)
-    return f"{owner}/{repo}", path
-
-
-def managed_content(gh, name: str) -> str | None:
-    """The copy a repo must carry: the platform's, or the owning repo's default branch (a product's
-    governance repo for its contracts). None if there's none to compare with (the product keeps no
-    such contract, or it can't be read now): no drift is reported for it then."""
-    src = remote_source(name)
-    if src is None:
-        return standard_file(name)
-    try:
-        return gh.get_file(repo=src[0], path=src[1], ref="")
-    except Exception:  # noqa: BLE001 - checked again next time
-        return None
 
 
 def managed_drift(gh, t: Target) -> list[Drift]:
@@ -447,8 +320,35 @@ def reconcile(gh, t: Target, *, apply: bool) -> Report:
 
 
 def run(services, gh, *, apply: bool, only: list[str] | None = None) -> list[Report]:
-    reports = [reconcile(gh, t, apply=apply) for t in targets(services, only)]
+    ts = targets(services, only)
+    reports = [reconcile(gh, t, apply=apply) for t in ts]
+    for rep, drift in zip(reports, library_drift(gh, ts), strict=True):
+        rep.drift += drift
     return reports + copy_reports(gh, only)
+
+
+LIBRARY_PIN = re.compile(r"github\.com/valxel-platform/valxel-py(?:\.git)?@([\w.\-]+)")
+
+
+def library_drift(gh, ts: list[Target]) -> list[list[Drift]]:
+    """One version of the platform library per product: a product built from several templates
+    never mixes them (the platform's templates count as one product). Per target, in order."""
+    pins: dict[int, str] = {}
+    for i, t in enumerate(ts):
+        if t.kind in ("lane", "template"):
+            try:
+                m = LIBRARY_PIN.search(gh.get_file(repo=t.repo, path="pyproject.toml", ref="") or "")
+            except GitHubError:
+                m = None  # unreadable now: checked again next time
+            if m:
+                pins[i] = m.group(1)
+    out: list[list[Drift]] = [[] for _ in ts]
+    for i, ref in pins.items():
+        others = sorted({r for j, r in pins.items() if ts[j].product == ts[i].product and r != ref})
+        if others:
+            out[i].append(Drift("libraries", "valxel-py", f"one version across {ts[i].product}",
+                                f"{ref} here, {', '.join(others)} elsewhere", fix="manual"))
+    return out
 
 
 def copy_reports(gh, only: list[str] | None = None) -> list[Report]:

@@ -28,58 +28,8 @@ import json
 import re
 from datetime import datetime, timezone
 
-import yaml
-
-PROVIDERS = ("sentry", "glitchtip")
-
-
-class PolicyError(ValueError):
-    pass
-
-
-def load_policy(text: str) -> dict:
-    if not (text or "").strip():
-        return {}
-    doc = yaml.safe_load(text) or {}
-    for r in doc.get("rules") or []:
-        for p in ([r["require"]] if r.get("require") else []) + list(r.get("allow") or []):
-            if p not in PROVIDERS:
-                raise PolicyError(f"error-tracking rule {r.get('name')}: unknown provider {p}")
-    return doc
-
-
-def _matches(when: dict, data_class: str, region: str) -> bool:
-    if "data_class" in when and data_class not in ([when["data_class"]] if isinstance(when["data_class"], str)
-                                                   else when["data_class"]):
-        return False
-    regions = when.get("region")
-    return not (regions is not None and region not in ([regions] if isinstance(regions, str) else regions))
-
-
-def check(runtime: dict | None, data_class: str, policy: dict) -> list[str]:
-    """Problems with a product's runtime.error_tracking under the platform's rules."""
-    choice = (runtime or {}).get("error_tracking")
-    if not choice or not policy:
-        return []
-    provider = str(choice.get("provider") or "")
-    if provider not in PROVIDERS:
-        return [f"runtime.error_tracking.provider must be one of {PROVIDERS}"]
-    problems = []
-    if provider == "glitchtip" and not re.fullmatch(r"https://[a-z0-9.-]+\.[a-z]{2,}", str(choice.get("url") or "")):
-        problems.append("runtime.error_tracking.url must be GlitchTip's https address, e.g. https://errors.pay.example.dev")
-    region = str(((runtime or {}).get("aws") or {}).get("region") or "")
-    for rule in policy.get("rules") or []:
-        if not _matches(rule.get("when") or {}, data_class, region):
-            continue
-        why = rule.get("why", "")
-        if rule.get("require") and provider != rule["require"]:
-            problems.append(f"error tracking must be {rule['require']} ({rule.get('name')}): {why}".rstrip(": "))
-        elif rule.get("allow") and provider not in rule["allow"]:
-            problems.append(f"error tracking may be {', '.join(rule['allow'])} ({rule.get('name')})")
-        elif provider == "sentry" and rule.get("sentry_needs") == "baa" and choice.get("baa") is not True:
-            problems.append(f"Sentry for {data_class} needs a signed BAA (runtime.error_tracking.baa: true): {why}")
-        break
-    return problems
+# The platform's rules and the check of a product's choice are the core's: error_tracking_policy.py.
+from ..error_tracking_policy import PROVIDERS, PolicyError, check, load_policy  # noqa: F401  (re-exported)
 
 
 def token_for(product_id: str, secret: str | None = None) -> str:
@@ -115,20 +65,29 @@ def from_glitchtip(payload: dict, product_id: str) -> list[dict]:
     }]
 
 
-def enrich(signal: dict, base_url: str, token: str, opener=None) -> dict:
-    """Read the issue's latest event (Sentry-compatible API) for its trace id, endpoint and
-    environment. The address is GlitchTip's configured one, never taken from the alert."""
+def latest_event(signal: dict, base_url: str, token: str, *, opener=None, timeout: float = 3) -> dict | None:
+    """The signal's issue's latest event (Sentry-compatible API), or None. The address is GlitchTip's
+    configured one, never taken from the alert."""
     issue = (signal.get("labels") or {}).get("issue", "")
     if not (issue.isdigit() and base_url and token):
-        return signal
+        return None
     from urllib.request import Request, build_opener
 
     req = Request(f"{base_url.rstrip('/')}/api/0/issues/{issue}/events/latest/",
                   headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
     try:
-        with (opener or build_opener()).open(req, timeout=3) as resp:  # inside a webhook: keep it short
-            event = json.loads(resp.read().decode("utf-8"))
+        with (opener or build_opener()).open(req, timeout=timeout) as resp:
+            got = json.loads(resp.read().decode("utf-8"))
     except Exception:
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def enrich(signal: dict, base_url: str, token: str, opener=None) -> dict:
+    """Read the issue's latest event (Sentry-compatible API) for its trace id, endpoint and
+    environment. The address is GlitchTip's configured one, never taken from the alert."""
+    event = latest_event(signal, base_url, token, opener=opener, timeout=3)  # inside a webhook: keep it short
+    if event is None:
         return signal
     tags = {}
     for t in event.get("tags") or []:
@@ -144,6 +103,35 @@ def enrich(signal: dict, base_url: str, token: str, opener=None) -> dict:
     if tags.get("environment"):
         out["env"] = tags["environment"]
     return out
+
+
+FRAMES = 6  # the innermost in-app frames triage sees
+
+
+def stack(signal: dict, base_url: str, token: str, *, with_message: bool, opener=None) -> dict:
+    """The issue's latest event, for triage: the exception's type, the innermost in-app frames
+    (file, function, line; never their variables or source) and, only when `with_message` (the
+    product's data class is general), the exception's message. {} if it can't be read."""
+    issue = (signal.get("labels") or {}).get("issue", "")
+    event = latest_event(signal, base_url, token, opener=opener, timeout=5)
+    if event is None:
+        return {}
+    for entry in event.get("entries") or []:
+        if not isinstance(entry, dict) or entry.get("type") != "exception":
+            continue
+        values = ((entry.get("data") or {}).get("values") or [])
+        if not values:
+            continue
+        exc = values[-1] if isinstance(values[-1], dict) else {}
+        frames = [f for f in ((exc.get("stacktrace") or {}).get("frames") or []) if isinstance(f, dict)]
+        mine = [f for f in frames if f.get("inApp")] or frames
+        out = {"issue": issue, "type": str(exc.get("type") or "")[:120],
+               "frames": [f"{f.get('filename') or f.get('module') or '?'}:{f.get('lineNo') or f.get('lineno') or '?'}"
+                          f" in {f.get('function') or '?'}" for f in mine[-FRAMES:]][::-1]}
+        if with_message and exc.get("value"):
+            out["message"] = str(exc["value"])[:300]
+        return out
+    return {}
 
 
 def api_token(product_id: str) -> str:

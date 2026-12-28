@@ -39,6 +39,12 @@ class GovernanceSnapshot:
     remediation: dict = field(default_factory=dict)  # what the tool may do in production by itself (ops/remediation.py)
     lessons: tuple = ()  # approved lessons from people's corrections (valxel_sdlc.lessons), pinned like the rest
     capacity: dict = field(default_factory=dict)  # runtime/capacity.yaml: the approved capacity plan (valxel_sdlc.capacity)
+    # The platform's observability templates and the product's approved plan (ops/observability.py, ADR 0013).
+    observability_catalog: dict = field(default_factory=dict)
+    observability: dict = field(default_factory=dict)
+    # The platform's eval policy and the product's approved agent eval plans (ops/evals.py, ADR 0017).
+    evals_policy: dict = field(default_factory=dict)
+    evals: dict = field(default_factory=dict)
 
     @property
     def version(self) -> str:
@@ -63,9 +69,13 @@ class GovernanceLoader:
         return {"org": pointer.org, "repo": pointer.repo, "ref": pointer.ref,
                 "sha": self.source.resolve(pointer.org, pointer.repo, pointer.ref)}
 
-    def current_pins(self, product_id: str) -> dict:
+    def current_pins(self, product_id: str, canary: bool = False) -> dict:
+        """The commits to pin now; `canary` pins the product's canary_ref instead of its ref (ADR 0018)."""
+        import dataclasses
+
         entry = self.settings.entry(product_id)
-        product_pin = self._pin(entry.governance)
+        g = entry.governance
+        product_pin = self._pin(dataclasses.replace(g, ref=g.canary_ref) if canary and g.canary_ref else g)
         manifest = self.source.read(product_pin["org"], product_pin["repo"], MANIFEST, product_pin["sha"])
         product, _ = parse_manifest(manifest, entry, self.settings.limits, self.settings.registry,
                                     self.settings.tools, self.settings.quality, self.settings.repos)
@@ -122,17 +132,40 @@ class GovernanceLoader:
                                             optional=True) or "")
         except ValueError as exc:
             raise GovernanceError(f"{entry.governance.full_name}/runtime/capacity.yaml: {exc}") from exc
+        from ..ops import observability as obs
+
+        try:
+            observability = obs.load_product(s.read(prod["org"], prod["repo"], "runtime/observability.yaml",
+                                                    prod["sha"], optional=True) or "")
+        except (obs.ObservabilityError, ValueError) as exc:
+            raise GovernanceError(f"{entry.governance.full_name}/runtime/observability.yaml: {exc}") from exc
+        try:
+            observability_catalog = obs.load_catalog(s.read(plat["org"], plat["repo"],
+                                                            self.settings.platform_observability_path,
+                                                            plat["sha"], optional=True) or "")
+        except (obs.ObservabilityError, ValueError) as exc:
+            raise GovernanceError(f"{plat['org']}/{plat['repo']}: {exc}") from exc
+        from ..ops import evals as evals_mod
+
+        try:
+            evals = evals_mod.load_product(s.read(prod["org"], prod["repo"], "runtime/evals.yaml", prod["sha"],
+                                                  optional=True) or "")
+            evals_policy = evals_mod.load_policy(s.read(plat["org"], plat["repo"], self.settings.platform_evals_path,
+                                                        plat["sha"], optional=True) or "")
+        except (evals_mod.EvalPlanError, ValueError) as exc:
+            raise GovernanceError(f"eval plan: {exc}") from exc
         from ..lessons import LessonError, load_dir
 
         try:
             lessons = load_dir(s, prod["org"], prod["repo"], prod["sha"], files.get("lessons", "lessons"))
         except LessonError as exc:
             raise GovernanceError(f"{entry.governance.full_name}: {exc}") from exc
-        from ..resources import CatalogError, check_aws, load_catalog
+        from ..resources import CatalogError, check_cloud, load_catalog, read_catalog
 
         try:
-            catalog = load_catalog(s.read(plat["org"], plat["repo"], self.settings.platform_resources_path,
-                                          plat["sha"], optional=True) or "")
+            catalog = load_catalog(read_catalog(lambda path: s.read(plat["org"], plat["repo"], path, plat["sha"],
+                                                                    optional=True),
+                                                self.settings.platform_resources_path))
         except (CatalogError, ValueError) as exc:
             raise GovernanceError(f"{plat['org']}/{plat['repo']}: {exc}") from exc
         from ..ops.alert_rules import AlertRulesError, load as load_rules
@@ -142,7 +175,7 @@ class GovernanceLoader:
                                             plat["sha"], optional=True) or "")
         except (AlertRulesError, ValueError) as exc:
             raise GovernanceError(f"{plat['org']}/{plat['repo']}: {exc}") from exc
-        from ..ops import error_tracking
+        from .. import error_tracking_policy as error_tracking
 
         try:
             tracking = error_tracking.load_policy(s.read(plat["org"], plat["repo"],
@@ -159,7 +192,17 @@ class GovernanceLoader:
         except (remediation_mod.PolicyError, ValueError) as exc:
             raise GovernanceError(f"{plat['org']}/{plat['repo']}: {exc}") from exc
         runtime = product.runtime or {}
-        problems = check_aws(runtime.get("aws"), product.data_class, list(runtime.get("pipeline") or []), catalog)
+        problems = check_cloud(runtime.get("cloud"), product.data_class, list(runtime.get("pipeline") or []), catalog)
+        from ..cloud import UnknownCloud, provider
+
+        own = (runtime.get("cloud") or {}).get("provider")
+        try:
+            here = provider()
+        except UnknownCloud:
+            here = ""  # strict mode says so; the product isn't the problem
+        if own and here and own != here:
+            problems.append(f"runtime.cloud.provider is {own}, but this installation runs on {here}: a product "
+                            "builds on its installation's cloud (ADR 0010)")
         problems += error_tracking.check(runtime, product.data_class, tracking)
         problems += remediation_mod.check(runtime)
         if problems:
@@ -170,6 +213,8 @@ class GovernanceLoader:
                   "dependencies": {d: dict(p) for d, p in deps_pins.items()} if not _as_dependency else {}},
             constitution_text=own_text, dependencies=dependencies, aws_catalog=catalog, alert_rules=alert_rules,
             lessons=lessons, capacity=capacity,
+            observability_catalog=observability_catalog, observability=observability,
+            evals_policy=evals_policy, evals=evals,
             remediation=remediation_mod.for_product(remediation, runtime, product.data_class,
                                                     self.settings.data_classes),
         )

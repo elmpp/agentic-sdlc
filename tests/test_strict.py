@@ -15,9 +15,11 @@ from valxel_sdlc.web.auth import AuthConfig
 # Secrets in a files store (as the deployment mounts them), never the environment.
 _SECRETS = tempfile.mkdtemp(prefix="strict-secrets-")
 Path(_SECRETS, "VALXEL_SERVICENOW_AUTH_CLN").write_text("Basic x")
+Path(_SECRETS, "VALXEL_GIT_BROKER_KEY").write_text("ab" * 32)
 LIVE = {"VALXEL_DELIVERY": "live", "VALXEL_PROVISIONING": "queue", "VALXEL_SECRET_STORE": "files",
         "VALXEL_SECRETS_DIR": _SECRETS, "VALXEL_TENANCY": "rls", "VALXEL_SESSION_EXECUTOR": "kubernetes",
-        "VALXEL_LLM_GATEWAY_URL": "http://llm-gateway", "VALXEL_AUDIT_SINK": "kafka", "VALXEL_AUDIT_ANCHOR_BUCKET": "valxel-audit-anchors", "VALXEL_RUN_QUEUE": "postgres", "VALXEL_CHECKPOINT_ARCHIVE_BUCKET": "valxel-checkpoints", "VALXEL_SIGNALS_TOKENS": "scoped", "VALXEL_GITHUB_APP_KMS_KEY_ID": "arn:aws:kms:us-east-2:1:key/app"}
+        "VALXEL_LLM_GATEWAY_URL": "http://llm-gateway", "VALXEL_AUDIT_SINK": "kafka", "VALXEL_AUDIT_ANCHOR_BUCKET": "valxel-audit-anchors", "VALXEL_RUN_QUEUE": "postgres", "VALXEL_CHECKPOINT_ARCHIVE_BUCKET": "valxel-checkpoints", "VALXEL_SIGNALS_TOKENS": "scoped", "VALXEL_GITHUB_APP_KMS_KEY_ID": "arn:aws:kms:us-east-2:1:key/app",
+        "VALXEL_GIT_BROKER_URL": "http://egress-proxy:3128"}
 
 
 class LiveTracker:
@@ -38,6 +40,9 @@ def live_ish(services):
     from valxel_sdlc.telemetry import Telemetry, TelemetryConfig
 
     services.telemetry = Telemetry(TelemetryConfig(endpoint="http://collector:4318"), provider=_Provider())
+    from valxel_sdlc.ops.paging import RecordingPager
+
+    services.pager = RecordingPager({"CLN": "cln-key"})
     return services
 
 
@@ -52,7 +57,8 @@ def test_the_default_setup_lists_every_stand_in(services):
     found = strict.stand_ins(services, auth_mode="dev", env={})
     assert "VALXEL_MODE is not live: agents return canned output" in found
     assert any(f.startswith("VALXEL_DELIVERY is not live") for f in found)
-    assert any(f.startswith("VALXEL_AUTH is not github") for f in found)
+    assert any(f.startswith("VALXEL_AUTH is dev") for f in found)
+    assert not any(f.startswith("VALXEL_AUTH") for f in strict.stand_ins(services, auth_mode="oidc", env={}))
     assert any(f.startswith("DATABASE_URL is not set") for f in found)
     assert "FARM: tools.work_tracking names jira, which has no server URL or credentials" in found
     assert "FARM: tools.diagrams names lucid, which has no server URL or credentials" in found
@@ -61,13 +67,14 @@ def test_the_default_setup_lists_every_stand_in(services):
 
 
 def test_a_fully_live_setup_passes_and_only_warns_about_known_gaps(services, monkeypatch, tmp_path):
-    monkeypatch.setenv("VALXEL_CONFIG_REPO", "valxel-platform/sdlc-config")
+    monkeypatch.setenv("VALXEL_REGISTRY_REPO", "valxel-platform/sdlc-register")
     monkeypatch.setenv("VALXEL_SECRET_STORE", "files")
     monkeypatch.setenv("VALXEL_SECRETS_DIR", str(tmp_path))
     (tmp_path / "VALXEL_SERVICENOW_AUTH_CLN").write_text("Basic x")
+    (tmp_path / "VALXEL_GIT_BROKER_KEY").write_text("cd" * 32)
     live_ish(services)
     env = {"VALXEL_DELIVERY": "live", "VALXEL_PROVISIONING": "queue", "VALXEL_SECRET_STORE": "files", "VALXEL_TENANCY": "rls", "VALXEL_SESSION_EXECUTOR": "kubernetes", "VALXEL_LLM_GATEWAY_URL": "http://llm-gateway", "VALXEL_AUDIT_SINK": "kafka", "VALXEL_AUDIT_ANCHOR_BUCKET": "valxel-audit-anchors", "VALXEL_RUN_QUEUE": "postgres", "VALXEL_CHECKPOINT_ARCHIVE_BUCKET": "valxel-checkpoints", "VALXEL_SIGNALS_TOKENS": "scoped", "VALXEL_GITHUB_APP_KMS_KEY_ID": "arn:aws:kms:us-east-2:1:key/app",
-           "VALXEL_SECRETS_DIR": str(tmp_path)}
+           "VALXEL_SECRETS_DIR": str(tmp_path), "VALXEL_GIT_BROKER_URL": "http://egress-proxy:3128"}
     gaps = strict.check(services, auth_mode="github", env=env)
     assert gaps == []
     from valxel_sdlc.telemetry import Telemetry
@@ -91,7 +98,7 @@ def test_a_fully_live_setup_passes_and_only_warns_about_known_gaps(services, mon
 
 
 def test_one_missing_token_is_enough_to_refuse(services, monkeypatch):
-    monkeypatch.setenv("VALXEL_CONFIG_REPO", "valxel-platform/sdlc-config")
+    monkeypatch.setenv("VALXEL_REGISTRY_REPO", "valxel-platform/sdlc-register")
     live_ish(services)
     services.trackers["jira"] = StubTracker("jira")  # the Jira token has a typo
     with pytest.raises(strict.StrictModeError) as err:
@@ -114,7 +121,7 @@ def test_one_missing_token_is_enough_to_refuse(services, monkeypatch):
 
 
 def test_live_mode_needs_a_secret_store(services, monkeypatch):
-    monkeypatch.setenv("VALXEL_CONFIG_REPO", "valxel-platform/sdlc-config")
+    monkeypatch.setenv("VALXEL_REGISTRY_REPO", "valxel-platform/sdlc-register")
     live_ish(services)
     env = {k: v for k, v in LIVE.items() if not k.startswith("VALXEL_SECRET")}
     with pytest.raises(strict.StrictModeError, match="VALXEL_SECRET_STORE is env"):
@@ -203,3 +210,27 @@ def test_on_a_vm_sessions_run_in_containers_and_the_app_key_is_a_file_secret(ser
     assert not any("SESSION_EXECUTOR" in f or "KMS_KEY_ID" in f or f.startswith("VALXEL_TIER") for f in found), found
     cluster = strict.stand_ins(services, auth_mode="github", env={**LIVE, "VALXEL_SESSION_EXECUTOR": "docker"})
     assert any("docker on the cluster tier" in f for f in cluster)
+
+
+def test_production_sessions_reach_github_only_through_the_broker(services):
+    """The engineering review's egress recommendation: sessions hold a pass, not GitHub tokens."""
+    live_ish(services)
+    env = {k: v for k, v in LIVE.items() if k != "VALXEL_GIT_BROKER_URL"}
+    assert any("VALXEL_GIT_BROKER_URL" in f for f in strict.stand_ins(services, auth_mode="github", env=env))
+    assert not any("GIT_BROKER" in f for f in strict.stand_ins(services, auth_mode="github", env=LIVE))
+    bad = strict.stand_ins(services, auth_mode="github", env={**LIVE, "VALXEL_GIT_BROKER_URL": "egress-proxy"})
+    assert any("must be http(s)" in f for f in bad)
+
+
+def test_strict_mode_names_the_installations_cloud():
+    """ADR 0010: VALXEL_CLOUD is a known cloud with adapters; aws is the default."""
+    from valxel_sdlc.cloud import strict_problems
+
+    assert strict_problems({}) == [] and strict_problems({"VALXEL_CLOUD": "AWS"}) == []
+    assert strict_problems({"VALXEL_CLOUD": "gcp"}) == []
+    emulated = strict_problems({"VALXEL_CLOUD": "aws", "AWS_ENDPOINT_URL": "http://moto:5000"})
+    assert len(emulated) == 1 and "AWS_ENDPOINT_URL" in emulated[0] and "http://moto:5000" in emulated[0]
+    assert strict_problems({"AWS_ENDPOINT_URL_S3": "http://localhost:5050"})[0].startswith("AWS_ENDPOINT_URL_S3")
+    assert strict_problems({"AWS_ENDPOINT_URL": ""}) == []
+    assert strict_problems({"VALXEL_CLOUD": "azure"}) == []
+    assert "not 'oracle'" in strict_problems({"VALXEL_CLOUD": "oracle"})[0]

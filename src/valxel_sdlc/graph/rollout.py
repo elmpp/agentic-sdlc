@@ -25,15 +25,21 @@ def _goal_events(services, state: FeatureState) -> list[dict]:
 
 
 def datasets_staging(services, state: FeatureState) -> dict:
-    """The design's data contracts, reconciled in staging (valxel_sdlc.reconcile)."""
+    """The design's data contracts and its connectors' pull sources, reconciled in staging
+    (valxel_sdlc.reconcile)."""
+    from ..connectors import pull_sources
     from ..datasets import parse_hld
+    from ..pipelines import parse_pipelines
     from ..reconcile import staging_check
 
     ref = (state.get("artifacts") or {}).get("HLD")
-    contracts = parse_hld(services.artifacts.load(ref))[0] if ref else []
+    hld = services.artifacts.load(ref) if ref else ""
+    contracts = parse_hld(hld)[0] if hld else []
     rt = services.feature_snapshot(state).product.runtime or {}
     env = env_for("staging", tuple(rt.get("pipeline") or PIPELINE)) or "staging"
-    return staging_check(services, state, contracts, env)
+    transforms = [p["repo"] for p in parse_pipelines(hld) if not p["problems"]] if hld else []
+    return staging_check(services, state, contracts, env, pulls=pull_sources(hld) if hld else {},
+                         transforms=transforms)
 
 
 def instrumentation_staging(services, state: FeatureState) -> dict:
@@ -97,7 +103,7 @@ def make_flag_rollout(services):
     """Widen a feature's flag step by step, per the plan G6 approved (ops/rollout.py)."""
     from ..ops import rollout as ro
     from ..ops.changes import new as new_change
-    from ..ops.remediation import ROLLOUT_AGENT
+    from ..ops.rollout import ROLLOUT_AGENT
 
     def record(state: FeatureState, release: dict, pct: float, *, by: str, approved: list[str], n: int,
                note: str) -> list[dict]:
@@ -213,6 +219,8 @@ def acceptance_targets(services, state: FeatureState, stage: str, deployed: list
 
 
 def first_step(state: FeatureState) -> str:
+    if state.get("eval_seed"):  # an eval install's seeded case (graph/briefs.make_eval_seed)
+        return "eval_seed"
     if state.get("track") == "hotfix":
         return "hotfix_brief"
     return "discovery" if profiles.get(state.get("profile")).starts_at == "discovery" else "profile_brief"

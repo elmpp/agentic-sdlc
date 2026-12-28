@@ -5,7 +5,9 @@
 # in the file that implements it. A template lists where each capability lives in
 # .valxel/capabilities.yaml (`<capability>: <path>`); `valxel repos check` reads that file from
 # every template in platform_repos and reports a capability its role needs that is missing,
-# points at a file that isn't there, or whose file lacks the marker. A new template starts from
+# points at a file that isn't there, or whose file lacks the marker. A capability the platform
+# library provides is declared as `<owner>/<repo>:<path>` (valxel-platform/valxel-py:src/valxel/audit.py),
+# and counts only if the template's pyproject.toml or package.json depends on that repo. A new template starts from
 # this list.
 #
 # The tool's own rules come from the same list: the coder is told to put changes behind the
@@ -14,9 +16,9 @@
 version: 1
 
 groups:
-  all: [provider, event-worker, knowledge, reporting, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff, mobile, library, acceptance]
+  all: [provider, event-worker, notifications, ledger, search, realtime, api-edge, site, sdk, knowledge, reporting, transform, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff, mobile, library, acceptance]
   # Built into an image and run by OpenChoreo.
-  deployed: [provider, event-worker, knowledge, reporting, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff]
+  deployed: [provider, event-worker, notifications, ledger, search, realtime, api-edge, site, knowledge, reporting, transform, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff]
 
 capabilities:
   # --- security
@@ -45,10 +47,28 @@ capabilities:
     roles: deployed
     says: "the image's SBOM, and a failed build on high or critical vulnerabilities with a fix"
     marker: "grype"
+  # VX-17 (ADR 0008, fixes 11 and 12): an agent's call to an MCP server carries a token for that one
+  # server, and the server refuses any call without it.
+  per-server-tokens:
+    area: security
+    roles: [agent]
+    says: "every MCP call carries a token exchanged for that one server (RFC 8693), checked in CI: only the tool host opens MCP connections, a deployed agent refuses a server without an audience, no fixed token in code"
+    marker: "TokenExchange"
+  caller-auth:
+    area: security
+    roles: [mcp-server]
+    says: "every call needs the workload's identity and a person's token for this server, with refusal tests for no token, another audience, a missing scope and another tenant's records"
+    marker: "require_caller"
+  # Fix 13 (ADR 0008): who may call a product's API is drawn up at G4 and checked in the API itself.
+  access-model:
+    area: security
+    roles: [provider, mcp-server]
+    says: "every endpoint (an MCP server's tools: TOOL <name>) needs the permission access.yaml names for it (or `public`), from the token's own client roles for this audience (resource_access.<audience>.roles; another API's roles and scopes alone don't count); anything missing from access.yaml is refused; the service won't start without the file or with another audience; refusal tests for no permission, another API's role and an unlisted endpoint"
+    marker: "access.yaml"
   supply-chain-pins:
     area: security
     roles: deployed
-    says: "every base image pinned to its digest, kept pinned weekly and on Dependabot's pull requests"
+    says: "every base image pinned to its digest, on Dependabot's pull requests; checked weekly (main is reported on, not changed: updates come through the tool)"
     marker: "supply-chain-pins"
 
   # --- observability
@@ -59,20 +79,20 @@ capabilities:
     marker: "(?i)opentelemetry"
   error-reports:
     area: observability
-    roles: [provider, event-worker, knowledge, reporting, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff, mobile]
+    roles: [provider, event-worker, notifications, knowledge, reporting, transform, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff, mobile, ledger, search, realtime, api-edge, site]
     says: "unhandled errors to Sentry or GlitchTip, tagged with the component so the tool routes the issue"
     marker: "(?i)sentry"
   json-logs:
     area: observability
     # A web app's container only serves files; its errors are reported from the browser (error-reports).
-    roles: [provider, event-worker, knowledge, reporting, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, bff]
+    roles: [provider, event-worker, notifications, knowledge, reporting, transform, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, bff, ledger, search, realtime, api-edge, site]
     says: "one JSON object a line, the exception under error.stack_trace (the platform's alert rules read it)"
     marker: "(?i)stack_trace|logstash|ecs"
   post-deploy:
     area: observability
     # Components people or other services call; the headless ones (event-worker, reporting, job)
     # are exercised by the product's acceptance tests and watched by their alert rules.
-    roles: [provider, knowledge, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff]
+    roles: [provider, knowledge, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, bff, realtime]
     says: "after each deploy, the stage's suite against the deployed component: integration, e2e, smoke"
     marker: "valxel-deployed"
 
@@ -80,12 +100,12 @@ capabilities:
   conformance:
     area: observability
     # A web app is static files served to a browser: its behaviour is its e2e suite's (post-deploy).
-    roles: [provider, event-worker, knowledge, reporting, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, bff]
+    roles: [provider, event-worker, notifications, knowledge, reporting, transform, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, bff, ledger, search, realtime, api-edge]
     says: "the built image, run as the platform runs it, emits a valid audit record, sends spans, counts product events and reads flags (conformance.yaml; CI's Conformance step)"
     marker: "conformance\\.py image"
   audit:
     area: audit
-    roles: [provider, knowledge, reporting, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, bff]
+    roles: [provider, notifications, knowledge, reporting, transform, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, bff, ledger, realtime, api-edge]
     says: "who did what to which records, as valxel.audit.v1 events to the product's audit topic, ids only"
     # The exact event type (audit_event.type below), so a template that sends another can't pass.
     marker: "valxel\\.audit\\.v1"
@@ -93,22 +113,32 @@ capabilities:
   # --- business metrics
   product-events:
     area: business-metrics
-    roles: [provider, event-worker, knowledge, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, mobile]
+    roles: [provider, event-worker, notifications, knowledge, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, mobile, ledger, search, realtime, api-edge, site]
     says: "the events a feature's goal counts (valxel.events), recorded where they happen"
     marker: "valxel\\.events|valxel_events_total|ProductEvents"
   flags:
     area: business-metrics
-    roles: [provider, event-worker, knowledge, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, mobile]
+    roles: [provider, event-worker, notifications, knowledge, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, mobile, ledger, search, realtime, site]
     says: "the feature's flag read through OpenFeature from the product's Flipt, default off"
     marker: "(?i)openfeature|ofrep"
   flag-cohorts:
     area: business-metrics
-    roles: [provider, event-worker, knowledge, job, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, mobile, bff]
+    roles: [provider, event-worker, notifications, knowledge, job, workflow, connector, document-intake, channel, mcp-server, code-sandbox, agent, consumer, mobile, bff, ledger, search, realtime]
     says: "users (or items) with the flag on against off, counted so the tool can stop a release that hurts"
     marker: "(?i)flag_cohorts|FlagCohort"
+  data-classes:
+    area: audit
+    roles: [transform]
+    says: "every model column's data class traced through its SQL; a downgrade fails the PR check and the run (transform-check)"
+    marker: "DEIDENTIFY"
+  run-evidence:
+    area: audit
+    roles: [transform]
+    says: "each run's manifest, results, data-class report and counts kept, and a valxel.transform.run line staging reconciles"
+    marker: "valxel\\.transform\\.run"
   dataset-counts:
     area: business-metrics
-    roles: [provider, event-worker, knowledge, reporting, connector, document-intake, channel]
+    roles: [provider, event-worker, knowledge, reporting, connector, document-intake, channel, ledger, search, realtime]
     says: "events published and received per data contract (valxel.datasets), for staging's reconciliation"
     marker: "valxel\\.datasets|DatasetCounts"
 
@@ -127,17 +157,12 @@ audit_event:
     valxel-shared-services/ss-audit-sink: src/audit_sink/records.py
     valxel-shared-services/ss-llm-gateway: src/llm_gateway/audit.py
     valxel-platform/agentic-sdlc: src/valxel_sdlc/audit_events.py   # the tool's own audit trail (T-113)
-    valxel-platform/template-agent: src/agent/audit.py
+    valxel-platform/valxel-py: src/valxel/audit.py   # every Python template's (the platform library)
     valxel-platform/template-bff: src/main/java/com/valxel/bff/SignInAudit.java
-    valxel-platform/template-channel: src/channel/audit.py
-    valxel-platform/template-code-sandbox: src/sandbox/audit.py
-    valxel-platform/template-document-intake: src/intake/audit.py
-    valxel-platform/template-integration: src/integration/audit.py
-    valxel-platform/template-job: src/job/audit.py
-    valxel-platform/template-knowledge: src/knowledge/audit.py
-    valxel-platform/template-mcp-server: src/mcp_server/audit.py
-    valxel-platform/template-reporting: src/reporting/audit.py
     valxel-platform/template-service: src/main/java/com/valxel/service/audit/Auditor.java
+    valxel-platform/template-ledger: src/main/java/com/valxel/worker/audit/Auditor.java
+    valxel-platform/template-realtime: src/main/java/com/valxel/service/audit/Auditor.java
+    valxel-platform/template-api-edge: src/main/java/com/valxel/edge/EdgeAudit.java
 
 # Files another repo keeps a copy of, byte for byte, because a rule there is generated from it.
 # `valxel repos check` reports a copy that differs from its source (RC1 of the engineering review:

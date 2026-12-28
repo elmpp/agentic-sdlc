@@ -29,12 +29,14 @@ from ..config import load_settings
 from ..engine import FeatureEngine, InMemoryIndex, PostgresIndex
 from ..gateway import InMemoryLedger, PostgresLedger
 from ..services import build_services
-from ..worksync import PostgresLinkStore, WorkSync
 from ..web.auth import AuthConfig, GitHubOAuth
+from ..worksync import PostgresLinkStore, WorkSync
 from .context import make_context
-from .routers import auth as auth_routes, evals, events, features, findings, intake, reports, signals, threads, workspaces
+from .routers import auth as auth_routes
+from .routers import evals, events, features, findings, intake, repo_governance, reports, signals, threads, workspaces
+from .routers import support as support_routes
+from .routers import traces as trace_routes
 from .routers.signals import record_review_effort  # noqa: F401 - importable from here as before
-
 
 WEB_DIST = Path(
     os.environ.get("VALXEL_WEB_DIST")
@@ -75,6 +77,7 @@ def _create_engine_from_env(*, delivery_github: bool = True) -> tuple[FeatureEng
 
         services = build_services(settings, ledger=PostgresLedger(pool), catalog=PostgresCatalog(pool),
                                   delivery_github=delivery_github)
+        services.db_pool = pool
         from ..evals import PostgresEvalStore
 
         services.evals = PostgresEvalStore(pool)
@@ -106,6 +109,12 @@ def _create_engine_from_env(*, delivery_github: bool = True) -> tuple[FeatureEng
         from ..confidence import PostgresOutcomeStore
 
         services.gate_outcomes = PostgresOutcomeStore(pool)
+        from ..knowledge.selector import PostgresSelectionStore
+
+        services.knowledge_selections = PostgresSelectionStore(pool)
+        from ..knowledge.links import PostgresRecordLinks
+
+        services.knowledge_links = PostgresRecordLinks(pool)
         from ..lessons import PostgresLessonStore
 
         services.lessons = PostgresLessonStore(pool)
@@ -128,7 +137,6 @@ def _create_engine_from_env(*, delivery_github: bool = True) -> tuple[FeatureEng
                         os.environ.get("VALXEL_PUBLIC_URL") or "http://localhost:8080")
         from ..cluster import PostgresCluster
         from ..events import PostgresBus
-
         from ..run_queue import PostgresRunQueue, mode
 
         # VALXEL_RUN_QUEUE=postgres: work is queued for `valxel worker` processes (run_queue.py).
@@ -160,6 +168,9 @@ def prepare(engine: FeatureEngine, pool: Any, *, auth_mode: str) -> None:
         from ..web.sessions import PostgresSessions
 
         PostgresSessions(pool)  # revoked sessions: the platform's, not a workspace's
+        from ..git_broker import PostgresEndedSessions, use_ended_store
+
+        use_ended_store(PostgresEndedSessions(pool))  # sessions whose git passes the proxy refuses (fix 6)
         # Every table exists now: turn row-level security on (VALXEL_TENANCY=rls) or off.
         tenancy.apply(pool, engine.services.settings.registry)
         if tenancy.enforced():
@@ -202,15 +213,24 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
             if state["pool"] is not None:
                 from ..intake import PostgresIntakeStore
                 from ..tenancy import PLATFORM, bound
+                from ..web.assistant_grants import PostgresGrants
                 from ..web.sessions import PostgresSessions
 
                 with bound(PLATFORM):
                     stores["intakes"] = PostgresIntakeStore(state["pool"])
                     stores["sessions"] = PostgresSessions(state["pool"])
+                    stores["assistant_grants"] = PostgresGrants(state["pool"])
+                    from ..web.oidc_provider import PostgresCodes, PostgresRefresh
+
+                    stores["oidc_codes"] = PostgresCodes(state["pool"])  # Grafana's and MLflow's sign-ins
+                    stores["oidc_refresh"] = PostgresRefresh(state["pool"])
             # Polls CI and OpenChoreo for features waiting on them; webhooks make it immediate. With a
             # run queue, API processes leave that to the workers (valxel worker): they run no agents.
             if os.environ.get("VALXEL_PROCESS", "").lower() != "api":
                 state["engine"].start_watcher(float(os.environ.get("VALXEL_WATCH_INTERVAL_S", "30")))
+        from .. import authz
+
+        authz.record_to(state["engine"].services.audit)  # shadow-mode disagreements (ADR 0015)
         if mcp_server is not None:  # the MCP sessions live as long as the app
             async with mcp_server.session_manager.run():
                 yield
@@ -228,8 +248,10 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
         """Each request sees the rows of the signed-in person's workspaces (valxel_sdlc.tenancy).
         A request nobody signed in to (sign-in, health, a webhook that checks its signature) does the
         platform's work, as it always has."""
-        from .. import tenancy
+        from .. import registry_reload, tenancy
 
+        if state["engine"] is not None:  # a merged registration, within a minute (ADR 0018)
+            registry_reload.maybe(state["engine"].services.settings)
         with tenancy.bound(tenancy.PLATFORM):  # who it is: memberships span workspaces
             who = ctx.signed_in(request) if state["engine"] is not None else None
             # Their products' workspaces, and every workspace they are a member of (one with no products
@@ -273,6 +295,195 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
             route = getattr(request.scope.get("route"), "path", "") or "unmatched"
             metrics.request(request.method, route if route.startswith("/api/") or route == "unmatched"
                             else "/api" + route, status, time.monotonic() - started)
+
+    @app.get("/internal/sessions/ended", include_in_schema=False)
+    def ended_sessions(request: Request, since: int = 0):
+        """Sessions that ended before their git passes expired, for the egress proxy (git_broker,
+        fix 6). The bearer is derived from the broker key, which only the tool and the proxy hold;
+        without the broker there is nothing here. Network policy lets only the proxy reach it."""
+        import hmac
+
+        from fastapi.responses import JSONResponse, Response
+
+        from ..git_broker import ended_store, ended_token, key
+
+        k = key()
+        got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not k:
+            return Response(status_code=404)
+        if not hmac.compare_digest(got.encode(), ended_token(k).encode()):
+            return Response(status_code=401)
+        rows, cursor = ended_store().since(max(0, int(since)))
+        return JSONResponse({"ended": rows, "cursor": cursor})
+
+    @app.get("/internal/grader/cases", include_in_schema=False)
+    def grader_cases(request: Request, after: int = 0, limit: int = 200):
+        """The grader's feed (valxel_sdlc.grader.feed, ADR 0018): eval cases in the order they were
+        written, read-only. The bearer is derived from VALXEL_GRADER_KEY, which only the tool and the
+        grader hold; without it there is nothing here. Network policy lets only the grader reach it."""
+        from fastapi.responses import JSONResponse, Response
+
+        from ..grader import feed
+
+        k = feed.key()
+        if not k:
+            return Response(status_code=404)
+        if not feed.allowed(request.headers.get("authorization", ""), k):
+            return Response(status_code=401)
+        store = getattr(state["engine"].services, "evals", None) if state["engine"] is not None else None
+        if store is None or not hasattr(store, "since"):
+            return Response(status_code=404)
+        return JSONResponse(feed.page(store, after, limit))
+
+    @app.post("/internal/grader/proposals", include_in_schema=False)
+    async def grader_proposals(request: Request):
+        """The grader flags stored cases for the tool's owners (ADR 0018, T-207): a flag, never a decision.
+        Same bearer as the feed; nothing here without VALXEL_GRADER_KEY."""
+        from fastapi.responses import JSONResponse, Response
+
+        from .. import evals
+        from ..grader import feed
+
+        k = feed.key()
+        if not k or state["engine"] is None:
+            return Response(status_code=404)
+        if not feed.allowed(request.headers.get("authorization", ""), k):
+            return Response(status_code=401)
+        store = state["engine"].services.evals
+        body = await request.json()
+        flagged = [p["case_id"] for p in (body.get("proposals") or [])[:100]
+                   if store is not None and evals.propose(store, str(p.get("case_id", "")), list(p.get("why") or []),
+                                                    str(p.get("cause") or ""))]
+        return JSONResponse({"flagged": flagged})
+
+    @app.post("/internal/grader/floors", include_in_schema=False)
+    async def grader_floors(request: Request):
+        """The grader's critic probes found these products' critics below their floor (ADR 0018). It only
+        adds scrutiny: a second critic, no quick reads, a blocking second opinion on code review."""
+        from fastapi.responses import JSONResponse, Response
+
+        from ..grader import feed
+        from ..safe_mode import FLOOR_NOTE
+
+        k = feed.key()
+        if not k or state["engine"] is None:
+            return Response(status_code=404)
+        if not feed.allowed(request.headers.get("authorization", ""), k):
+            return Response(status_code=401)
+        body = await request.json()
+        known = state["engine"].services.settings.registry
+        below = {str(key): float(v) for key, v in (body.get("below") or {}).items()
+                 if str(key).split("/", 1)[0] in known and 0.0 <= float(v) <= 1.0}
+        state["engine"].cluster.put(FLOOR_NOTE, below)
+        return JSONResponse({"below": below})
+
+    def _grader_only(request: Request):
+        from fastapi.responses import Response
+
+        from ..grader import feed
+
+        k = feed.key()
+        if not k or state["engine"] is None:
+            return Response(status_code=404)
+        if not feed.allowed(request.headers.get("authorization", ""), k):
+            return Response(status_code=401)
+        return None
+
+    @app.get("/internal/grader/requests", include_in_schema=False)
+    def grader_requests(request: Request):
+        """What the tool asks the grader to do (grader/requests.py)."""
+        from fastapi.responses import JSONResponse
+
+        from ..grader import requests as grader_requests
+
+        refused = _grader_only(request)
+        return refused or JSONResponse({"requests": grader_requests.pending(state["engine"].cluster)})
+
+    @app.post("/internal/grader/results", include_in_schema=False)
+    async def grader_results(request: Request):
+        """A request's result; the tool acts on it with its own credentials. A result for a request that
+        isn't queued is ignored, so the grader can't post a status the tool didn't ask for."""
+        from fastapi.responses import JSONResponse
+
+        from .. import safe_mode
+        from ..grader import requests as grader_requests
+
+        refused = _grader_only(request)
+        if refused is not None:
+            return refused
+        body = await request.json()
+        eng_ = state["engine"]
+        req = grader_requests.take(eng_.cluster, str(body.get("id") or ""))
+        if req is None:
+            return JSONResponse({"taken": False})
+        res = body.get("result") or {}
+        if req["kind"] == "safe_mode":
+            safe_mode.record_check(eng_.cluster, req["product_id"], source="replay",
+                                   normal=res.get("normal"), says=str(res.get("says") or "")[:500])
+        else:
+            ok = res.get("state") == "passed"
+            eng_.services.github.set_status(repo=req["repo"], sha=req["head"], context=grader_requests.STATUS,
+                                            state="success" if ok else "failure",
+                                            description=str(res.get("says") or "")[:140])
+        return JSONResponse({"taken": True})
+
+    def _eval_driver(request: Request):
+        """The driver's routes exist only in an eval install (eval_install.py) and answer only the
+        grader's bearer: elsewhere, and to anyone else, there is nothing here."""
+        from fastapi.responses import Response
+
+        from .. import eval_install as isolation
+        from ..grader import feed
+
+        k = feed.key()
+        if not k or not isolation.allowed() or state["engine"] is None:
+            return Response(status_code=404)
+        if not feed.allowed(request.headers.get("authorization", ""), k):
+            return Response(status_code=401)
+        return None
+
+    @app.post("/internal/evals/features", include_in_schema=False)
+    async def eval_seed_feature(request: Request):
+        """A feature from an eval case, seeded at its phase (ADR 0018, T-203), by the driver."""
+        from fastapi.responses import JSONResponse
+
+        from .. import eval_install as isolation
+
+        refused = _eval_driver(request)
+        if refused is not None:
+            return refused
+        body = await request.json()
+        fid = state["engine"].create(product_id=str(body["product_id"]), title=str(body.get("title") or "eval case"),
+                                     description=str(body.get("description") or ""), created_by=isolation.DRIVER,
+                                     not_duplicate_reason="an eval case", background=True,
+                                     eval_seed=body.get("seed") or None)
+        return JSONResponse({"feature_id": fid}, status_code=201)
+
+    @app.post("/internal/evals/features/{feature_id}/drive", include_in_schema=False)
+    async def eval_drive_feature(feature_id: str, request: Request):
+        """Decide what's waiting as the case says people did, as the test approver (eval install only)."""
+        from fastapi.responses import JSONResponse
+
+        from .. import eval_install as isolation
+
+        refused = _eval_driver(request)
+        if refused is not None:
+            return refused
+        body = await request.json()
+        busy = JSONResponse({"status": "running", "pending": [{"type": "running"}]})  # poll again
+        if state["engine"].is_running(feature_id):
+            return busy
+        try:
+            view = state["engine"].auto_drive(feature_id, approver=isolation.TEST_APPROVER,
+                                              decisions=body.get("decisions") or {},
+                                              max_steps=int(body.get("max_steps") or 5))
+        except KeyError:  # created in the background: its first state isn't saved yet
+            return JSONResponse({"status": "starting", "pending": [{"type": "starting"}]})
+        except RuntimeError:
+            if state["engine"].is_running(feature_id):  # it started between the check and the decision
+                return busy
+            raise
+        return JSONResponse({"status": view.get("status"), "pending": state["engine"].pending(feature_id)})
 
     @app.get("/metrics", include_in_schema=False)
     def prometheus_metrics(request: Request):
@@ -337,7 +548,8 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
             actor_type="user" if who else "service", resource=(rtype, list(params.values()) or [route]),
             outcome=outcome, workspace=params.get("workspace", ""), product=params.get("product_id", ""),
             client=str(session.get("client") or "") if via else "",
-            details={"route": route, "status": status, "via": via})
+            details={"route": route, "status": status, "via": via,
+                     **({"scope": str(session.get("scope") or "")} if via else {})})
 
     @app.middleware("http")
     async def trace_requests(request: Request, call_next):
@@ -376,7 +588,8 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
         return Response(status_code=status)
 
     api = APIRouter(prefix="/api")
-    for group in (auth_routes, signals, evals, features, findings, workspaces, reports, threads, intake, events):
+    for group in (auth_routes, signals, evals, features, findings, workspaces, reports, threads, intake, events,
+                  support_routes, trace_routes, repo_governance):
         api.include_router(group.build(ctx))
     app.include_router(api)
 
@@ -387,9 +600,12 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
     if mcp_settings is not None:
         from starlette.routing import Route
 
-        verifier = mcp_api.PersonVerifier(mcp_settings["issuer"], mcp_settings["domain"], mcp_settings["client_ids"])
+        verifier = mcp_api.PersonVerifier(mcp_settings["issuer"], mcp_settings["domain"], mcp_settings["client_ids"],
+                                          kind=mcp_settings["kind"], profile=mcp_settings["profile"],
+                                          audience=mcp_settings["audience"])
         mcp_server = mcp_api.build(app, ctx.signer, verifier, mcp_settings["resource"],
-                                   refused=lambda why: _refused_token("mcp", why))
+                                   refused=lambda why: _refused_token("mcp", why),
+                                   grants=lambda: ctx.stores["assistant_grants"])
         mcp_app = mcp_server.streamable_http_app(streamable_http_path="/mcp", stateless_http=True, json_response=True,
                                                  host=urlparse(auth.public_url).hostname or "127.0.0.1")
         # Its own routes (with its bearer-token middleware), ahead of the web app's catch-all.
@@ -401,9 +617,12 @@ def create_app(engine: FeatureEngine | None = None, auth: AuthConfig | None = No
     if a2a_settings is not None:
         from . import a2a
 
-        a2a_verifier = mcp_api.PersonVerifier(a2a_settings["issuer"], a2a_settings["domain"], a2a_settings["client_ids"])
+        a2a_verifier = mcp_api.PersonVerifier(a2a_settings["issuer"], a2a_settings["domain"],
+                                              a2a_settings["client_ids"], kind=a2a_settings["kind"],
+                                              profile=a2a_settings["profile"], audience=a2a_settings["audience"])
         app.router.routes[:0] = a2a.build(app, ctx.signer, a2a_verifier, auth.public_url, app.version,
-                                          refused=lambda why: _refused_token("a2a", why))
+                                          refused=lambda why: _refused_token("a2a", why),
+                                          grants=lambda: ctx.stores["assistant_grants"])
 
     # --- web app ---
     if web_dist and (web_dist / "index.html").is_file():

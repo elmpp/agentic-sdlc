@@ -2,7 +2,8 @@
 Sources are named in config/knowledge.yaml, so a product line can swap one (say, read ADRs from
 Backstage TechDocs or Confluence) without touching the pipeline.
 
-  architecture   the product's architecture record in its governance repo (Git, the system of record)
+  architecture   the product's architecture record, business rules and terms in its governance repo (Git,
+                 the system of record), all read at one commit
   contracts      each API repo's OpenAPI document, as merged on its default branch
   capabilities   the capability catalog: what is live, and which designs are approved and in flight
   features       the features the pipeline has run for the product, and where each got to
@@ -12,8 +13,10 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from . import owners
 from .contracts import parse_openapi
 from .record import parse_adr
+from .rules import parse_glossary, parse_rule
 
 
 class KnowledgeSource(Protocol):
@@ -21,8 +24,8 @@ class KnowledgeSource(Protocol):
 
 
 class GovernanceArchitecture:
-    """architecture/overview.md and architecture/decisions/*.md, read at the governance repo's
-    current head (not the feature's pin): design knowledge must be current, while the constitution
+    """architecture/overview.md, architecture/decisions/*.md, rules/*.yaml and glossary.yaml, read at the
+    governance repo's current head (not the feature's pin): design knowledge must be current, while the constitution
     stays pinned. The SHA read is returned so G4 records exactly what reviewers saw."""
 
     def __init__(self, services) -> None:
@@ -40,7 +43,40 @@ class GovernanceArchitecture:
                 adr = parse_adr(src.read(gov.org, gov.repo, path, sha) or "", path)
                 if adr:
                     adrs.append({**adr, "lane": lane.product_id})
-        return {"repo": gov.full_name, "sha": sha, "overview": overview, "adrs": sorted(adrs, key=lambda a: a["id"])}
+        rules, terms, unreadable = [], [], []
+        for path in src.list(gov.org, gov.repo, "rules", sha):
+            if path.endswith((".yaml", ".yml")):
+                try:
+                    rules.append(parse_rule(src.read(gov.org, gov.repo, path, sha) or "", path))
+                except ValueError as exc:  # one bad file doesn't hide the rest, and is never dropped unseen
+                    unreadable.append({"path": path, "error": str(exc)})
+        try:
+            terms = parse_glossary(src.read(gov.org, gov.repo, "glossary.yaml", sha, optional=True) or "")
+        except ValueError as exc:
+            unreadable.append({"path": "glossary.yaml", "error": str(exc)})
+        return {"repo": gov.full_name, "sha": sha, "overview": overview, "adrs": sorted(adrs, key=lambda a: a["id"]),
+                "rules": sorted(rules, key=lambda r: r["id"]), "terms": terms, "unreadable": unreadable}
+
+    def _components(self, lane) -> list[str] | None:
+        """The parts of repos catalog.yaml names, which can own a rule. None when it can't be read."""
+        import yaml
+
+        src, gov = self.services.governance.source, self.services.settings.entry(lane.product_id).governance
+        try:
+            text = src.read(gov.org, gov.repo, "catalog.yaml", src.resolve(gov.org, gov.repo, gov.ref), optional=True)
+            return [str(c["id"]) for c in (yaml.safe_load(text or "") or {}).get("components") or []]
+        except Exception:  # noqa: BLE001 - whoever needs a part says it couldn't be checked
+            return None
+
+    def _lost(self, snap, own: dict, components: list[str] | None) -> list[dict]:
+        """Records whose owner this product doesn't have: named as a gap, or their rule would reach nobody."""
+        if not any("/" in r["owner"] for r in [*own["rules"], *own["adrs"]]):
+            return []
+        # The records are read at the head, so a repo added since this feature was pinned counts too.
+        now = self.services.snapshot(snap.product.product_id).product.repos
+        repos = {r.name for r in [*snap.product.repos, *now]}
+        return [{"path": r["path"], "error": why} for r in [*own["rules"], *own["adrs"]]
+                if (why := owners.lost(r, repos, None if components is None else set(components)))]
 
     def collect(self, snap, cfg: dict) -> dict:
         own = self._lane(snap.product, cfg)
@@ -50,7 +86,9 @@ class GovernanceArchitecture:
                 deps[lane_id] = self._lane(dep.product, cfg)
             except Exception as exc:  # a dependency lane without a record must not block this product
                 deps[lane_id] = {"error": f"{type(exc).__name__}: {exc}", "adrs": [], "overview": ""}
-        return {**own, "dependencies": deps}
+        components = self._components(snap.product)
+        return {**own, "components": components, "dependencies": deps,
+                "unreadable": [*own["unreadable"], *self._lost(snap, own, components)]}
 
 
 class RepoOpenApi:
@@ -102,7 +140,7 @@ class ProductRoadmap:
         self.services = services
 
     def collect(self, snap, cfg: dict) -> dict:
-        from ..roadmap import read_roadmap
+        from ..roadmap.record import read_roadmap
 
         pid = snap.product.product_id
         record = read_roadmap(self.services, pid)
@@ -131,4 +169,5 @@ class CatalogCapabilities:
     def collect(self, snap, cfg: dict) -> dict:
         caps = self.services.catalog.lookup(snap.product.product_id)
         return {"live": [c for c in caps if c.get("status", "live") == "live"],
-                "in_design": [c for c in caps if c.get("status") == "in_design"]}
+                "in_design": [c for c in caps if c.get("status") == "in_design"],
+                "rules": self.services.catalog.rules(snap.product.product_id)}

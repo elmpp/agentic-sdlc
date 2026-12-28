@@ -37,6 +37,56 @@ PROVISIONING_PERMISSIONS = {"administration": "write", "contents": "write", "pul
                             "workflows": "write"}
 
 
+# Who an agent's commits say they are by (sandbox.py sets it in every checkout).
+CODER = ("valxel-coder", "valxel-coder@users.noreply.github.com")
+
+_MOVE_REF = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }"
+
+
+def _verified(commit: dict) -> bool:
+    return bool(commit["commit"]["verification"]["verified"])
+
+
+def _not_ours(commits: list[dict], head: str, app: str) -> str:
+    """Why the App shouldn't make the branch's unsigned commits again, or "". Its push alone doesn't say whose a
+    commit is: an agent can merge or fast-forward to someone else's branch and push that."""
+    listed, at, line = {c["sha"]: c for c in commits}, head, set()
+    while at in listed and at not in line:  # the branch's own line of work: first parents
+        line.add(at)
+        at = listed[at]["parents"][0]["sha"] if listed[at]["parents"] else ""
+    seen: set[str] = set()
+    again: set[str] = set()  # unsigned, or on top of one that is
+    for c in commits:
+        sha, parents = c["sha"], {p["sha"] for p in c["parents"]}
+        if parents & (listed.keys() - seen):
+            return "GitHub listed a commit before the one it follows"
+        seen.add(sha)
+        if _verified(c) and not parents & again:
+            continue
+        again.add(sha)
+        if sha not in line:
+            return f"{sha[:7]} is unsigned and came in by a merge, so the App can't tell whose it is"
+        by_app = _verified(c) and (c.get("author") or {}).get("login") == app
+        if not by_app and (c["commit"].get("committer") or {}).get("email") != CODER[1]:
+            return f"{sha[:7]} wasn't made by a Valxel agent"
+    return ""
+
+
+LIST_LIMIT = 3000  # GitHub lists at most 3,000 of a pull request's files
+
+
+def listing_complete(listed: list | None, pr: dict | None) -> bool:
+    """Whether `listed` (pr_files or pr_patches) is every file the pull request changes: compared
+    with GitHub's own count for it. Without that count, a list at GitHub's limit or an empty one
+    can't be told apart from a cut-off one, so it isn't complete."""
+    if listed is None:
+        return False
+    expected = (pr or {}).get("changed_files")
+    if expected is None:
+        return 0 < len(listed) < LIST_LIMIT
+    return len(listed) >= int(expected)
+
+
 class GitHubError(RuntimeError):
     def __init__(self, message: str, status: int = 0) -> None:
         super().__init__(message)
@@ -57,6 +107,10 @@ def ruleset_body(spec: dict, *, target: str = "branch") -> dict:
             rules.append({"type": "non_fast_forward"})
         if spec.get("linear_history"):
             rules.append({"type": "required_linear_history"})
+        if spec.get("signed_commits"):
+            # Every commit on the branch is signed. GitHub also checks a pull request's own commits, though
+            # it signs the squash: an unsigned one blocks the merge for whoever can't bypass the ruleset.
+            rules.append({"type": "required_signatures"})
         rules.append({"type": "pull_request", "parameters": {
             "required_approving_review_count": int(spec.get("required_approvals", 0)),
             "dismiss_stale_reviews_on_push": bool(spec.get("dismiss_stale_reviews", True)),
@@ -82,6 +136,9 @@ def ruleset_body(spec: dict, *, target: str = "branch") -> dict:
     # The merge train merges after the pipeline's own gates (G5 for high-risk changes).
     if spec.get("bypass_app_id"):
         bypass.append({"actor_id": int(spec["bypass_app_id"]), "actor_type": "Integration", "bypass_mode": "pull_request"})
+    # A break-glass merge, for its moment (break_glass.py).
+    bypass += [{"actor_id": int(app), "actor_type": "Integration", "bypass_mode": "pull_request"}
+               for app in spec.get("extra_bypass_app_ids") or [] if str(app) != str(spec.get("bypass_app_id") or "")]
     if spec.get("admin_bypass", "none") != "none" and target == "branch":
         bypass.append({"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": spec["admin_bypass"]})
     return {"name": spec.get("name", "valxel-default-branch" if target == "branch" else "valxel-release-tags"),
@@ -111,39 +168,59 @@ def repo_settings_body(merge: dict, default_branch: str, description: str | None
 
 
 class GitHub(Protocol):
-    def open_pr(self, *, repo: str, branch: str, title: str, body: str, files: list[str], labels: list[str]) -> dict: ...
+    # The branch's open PR, updated; else a new one. reopen_merged: a merged PR from the same branch
+    # counts as its PR (a feature branch); False for a branch reused for each release.
+    def open_pr(self, *, repo: str, branch: str, title: str, body: str, files: list[str], labels: list[str],
+                reopen_merged: bool = True) -> dict: ...
+    # Point the branch at sha, creating it if missing, whatever it held (valxel_sdlc.release_proposals).
+    def reset_branch(self, *, repo: str, branch: str, sha: str) -> None: ...
     # sha: the head the gates approved; GitHub refuses the merge if the branch has moved since.
-    def merge(self, *, repo: str, number: int, actor: str, sha: str = "") -> dict: ...
+    # base: the branch it must go into; refused if the pull request points anywhere else by now.
+    def merge(self, *, repo: str, number: int, actor: str, sha: str = "", base: str = "") -> dict: ...
+    # These files on top of `base`, as one commit on a new branch; its SHA. "" when the branch is already there
+    # with anything else (someone's edits, an earlier attempt): an existing branch is never moved.
+    def commit_files(self, *, repo: str, branch: str, base: str, files: dict[str, str], message: str) -> str: ...
+    # Make the branch's unsigned commits again through GitHub's API, which signs what an App makes there: an
+    # agent's sandbox holds no key. Only when `app` pushed them all. "" when every commit is signed, else why not.
+    def sign_commits(self, *, repo: str, branch: str, app: str, trailer: str) -> str: ...
     def put_file(self, *, repo: str, branch: str, path: str, content: str, message: str) -> dict: ...
     def put_bytes(self, *, repo: str, branch: str, path: str, content: bytes, message: str) -> dict: ...  # a binary file
     def delete_file(self, *, repo: str, branch: str, path: str, message: str) -> bool: ...  # False: it wasn't there
     def checks(self, *, repo: str, sha: str) -> dict: ...  # {"state": pending|success|failure, "checks": [...]}
     def set_status(self, *, repo: str, sha: str, context: str, state: str, description: str,
                    url: str = "") -> None: ...
+    # The status checks a branch's rules require before merging (rulesets and branch protection, as
+    # GitHub merges them); None when GitHub won't say, or the branch requires none.
+    def required_checks(self, *, repo: str, branch: str) -> list[str] | None: ...
+    # The same, with the GitHub App each check is pinned to (0 when any app may set it).
+    def required_check_apps(self, *, repo: str, branch: str) -> dict[str, int] | None: ...
     # Security results; None means the feature is not enabled on the repo.
     def code_scanning_alerts(self, *, repo: str, pr: int | None = None, ref: str | None = None) -> list | None: ...
     def dependency_diff(self, *, repo: str, base: str, head: str) -> list | None: ...
     def secret_alerts(self, *, repo: str) -> list | None: ...
     def dependabot_alerts(self, *, repo: str) -> list | None: ...  # open alerts on the default branch
-    # Open pull requests: {number, title, body, author, branch, head_sha} (Dependabot's, for upkeep).
+    # Open pull requests: {number, title, body, author, branch, head_sha, url, fork} (Dependabot's, for upkeep).
     def open_pull_requests(self, *, repo: str) -> list[dict]: ...
     # A pull request's files: {path, status (added|modified|removed|renamed), additions}; None if unknown.
     def pr_files(self, *, repo: str, number: int) -> list[dict] | None: ...
     # One pull request: {number, title, body, author, branch, base, head_sha, base_sha,
-    # mergeable_state, draft, state, merged, fork}; None if there's no such pull request
+    # mergeable_state, draft, state, merged, fork, changed_files}; None if there's no such pull request
     # (independent_review.py). base is the base branch ref; mergeable_state is GitHub's own.
     def pull_request(self, *, repo: str, number: int) -> dict | None: ...
-    # The base branch's required status-check contexts (its rulesets and branch protection), or
-    # None when they can't be read; [] when the branch is readable but requires no status checks.
-    def required_checks(self, *, repo: str, branch: str) -> list[str] | None: ...
     # Its files with their patches: {path, status, patch} (patch "" for a binary or too-large file).
     def pr_patches(self, *, repo: str, number: int) -> list[dict] | None: ...
     # The pull request's one comment that starts with `marker`: made, or rewritten in place.
+    # A submitted review as GitHub has it now: {"author", "state", "commit", "body", "comments": [{"at", "text"}]}.
+    def pr_review(self, *, repo: str, number: int, review_id: int) -> dict | None: ...
     def upsert_comment(self, *, repo: str, number: int, marker: str, body: str) -> None: ...
     # Provisioning new repositories (see valxel_sdlc.provisioning); each call is idempotent.
     def get_file(self, *, repo: str, path: str, ref: str) -> str | None: ...  # ref '' = default branch
+    # The file names directly in a directory (not its subdirectories); [] if it isn't there.
+    def list_dir(self, *, repo: str, path: str, ref: str) -> list[str]: ...
     def get_bytes(self, *, repo: str, path: str, ref: str) -> bytes | None: ...  # a binary file (a screenshot)
     def head_sha(self, *, repo: str) -> str: ...  # the default branch's latest commit
+    # The default branch's commits that changed path, newest first (shas): what a release reverts to.
+    def file_commits(self, *, repo: str, path: str, limit: int) -> list[str]: ...
     def create_repo(self, *, repo: str, template: str | None, private: bool, description: str) -> str: ...
     def update_repo(self, *, repo: str, merge: dict, default_branch: str, description: str) -> None: ...
     def enable_security(self, *, repo: str, **features: bool) -> None: ...
@@ -158,18 +235,31 @@ class GitHub(Protocol):
     # For the cost ledger: Actions runs with their jobs (started_at, completed_at, labels).
     def workflow_runs(self, *, repo: str, branch: str | None = None, head_sha: str | None = None,
                       event: str | None = None) -> list[dict]: ...
+    # A run and who approved its environments, as GitHub recorded it (valxel_sdlc.cloud_access).
+    def run_approvals(self, *, repo: str, run_id: int) -> dict: ...
+    # A cloud-access repository's environments and its prod run (valxel_sdlc.cloud_access_flow).
+    def put_environment(self, *, repo: str, name: str, reviewers: list[dict]) -> None: ...
+    def set_env_variable(self, *, repo: str, env: str, name: str, value: str) -> None: ...
+    def account_id(self, *, org: str, login: str = "", team: str = "") -> int | None: ...
+    def dispatch_workflow(self, *, repo: str, workflow: str, ref: str, inputs: dict) -> None: ...
+
+
+def _into(repo: str, number: int, actual: str | None, expected: str) -> None:
+    if expected and actual != expected:
+        raise GitHubError(f"{repo}#{number} goes into {actual or 'an unknown branch'}, not {expected}", 409)
 
 
 class StubGitHub:
     def __init__(self) -> None:
         self.prs: dict[str, dict] = {}
         self.files: dict[tuple[str, str, str], str] = {}  # (repo, branch, path) -> content
+        self.heads: dict[tuple[str, str], str] = {}  # (repo, branch) -> head, of the branches commit_files made
         self.ci: dict[tuple[str, str], str] = {}  # (repo, sha) -> pending | success | failure
         self.ci_default = "success"
-        self.statuses: list[dict] = []
-        # (repo, branch) -> that branch's required status-check contexts; unset means the rules
-        # can't be read (required_checks returns None), which exercises the fallback path.
+        # (repo, base branch) -> required checks; unset means the rules can't be read (the fallback path)
         self.required: dict[tuple[str, str], list[str] | None] = {}
+        self.required_apps: dict[tuple[str, str], dict[str, int]] = {}  # ... with the app each is pinned to
+        self.statuses: list[dict] = []
         self.code_alerts: dict[str, list] = {}  # repo -> code-scanning alerts
         self.dep_diffs: dict[str, list] = {}  # repo -> dependency-review diff
         self.secrets: dict[str, list] = {}  # repo -> secret-scanning alerts
@@ -178,6 +268,9 @@ class StubGitHub:
         self.fail_steps: set[str] = set()  # tests: provisioning calls that should fail
         self.ci_fail_once: set[str] = set()  # tests: repos whose first PR commit fails CI
         self.dispatches: list[dict] = []
+        self.approvals: dict[tuple[str, int], dict] = {}  # (repo, run id) -> {head_sha, approvals}
+        self.account_ids: dict[str, int] = {}  # login or org/team -> GitHub's id
+        self.workflow_dispatches: list[dict] = []
         # Performance tests the tool asks for: the template's job reports this result.
         self.perf_contexts = ("perf-smoke / report", "performance / report")
         self.perf_result = "success"
@@ -193,13 +286,24 @@ class StubGitHub:
         # Team membership (valxel_sdlc.web.auth live checks): "org/team" -> logins removed from it, or
         # None for a GitHub that can't answer. Unset, everyone their sign-in names is still a member.
         self.comments: dict[str, list[str]] = {}  # "repo#number" -> comment bodies (upsert_comment)
+        self.reviews: dict[tuple[str, int], dict] = {}  # ("repo#number", review id) -> pr_review's answer
         self.removed_from_team: dict[str, set[str]] = {}
         self.teams_unknown = False
         self.team_checks: list[tuple[str, str, str]] = []
         self._seq = itertools.count(100)
         self._lock = threading.Lock()
 
-    def open_pr(self, *, repo, branch, title, body, files, labels) -> dict:
+    def reset_branch(self, *, repo, branch, sha) -> None:
+        # The branch holds what main holds (the stub keeps no history).
+        with self._lock:
+            for key in [k for k in self.files if k[0] == repo and k[1] == branch]:
+                del self.files[key]
+            for (r, b, path), content in list(self.files.items()):
+                if r == repo and b == "main":
+                    self.files[(repo, branch, path)] = content
+            self.resets = [*getattr(self, "resets", []), (repo, branch, sha)]
+
+    def open_pr(self, *, repo, branch, title, body, files, labels, reopen_merged=True) -> dict:
         with self._lock:
             for pr in self.prs.values():  # one open PR per head branch, as on GitHub
                 if pr["repo"] == repo and pr["branch"] == branch and pr["state"] == "open":
@@ -210,7 +314,8 @@ class StubGitHub:
                         f"{repo}#{pr['number']}:{body}:{pr['pushes']}".encode(), usedforsecurity=False).hexdigest())
                     return {k: v for k, v in pr.items() if k != "pushes"}
             number = next(self._seq)
-            sha = hashlib.sha1(f"{repo}#{number}:{body}".encode(), usedforsecurity=False).hexdigest()
+            sha = self.heads.get((repo, branch)) or hashlib.sha256(
+                f"{repo}#{number}:{body}".encode()).hexdigest()[:40]
             pr = {"repo": repo, "number": number, "branch": branch, "base": "main", "title": title, "body": body,
                   "files": list(files), "labels": list(labels), "state": "open", "head_sha": sha,
                   "url": f"https://github.com/{repo}/pull/{number}"}
@@ -219,9 +324,10 @@ class StubGitHub:
                 self.ci[(repo, sha)] = "failure"
             return dict(pr)
 
-    def merge(self, *, repo, number, actor, sha="") -> dict:
+    def merge(self, *, repo, number, actor, sha="", base="") -> dict:
         with self._lock:
             pr = self.prs[f"{repo}#{number}"]
+            _into(repo, number, pr.get("base", "main"), base)
             if pr["state"] != "merged" and sha and sha != pr["head_sha"]:
                 raise GitHubError(f"{repo}#{number}: head branch was modified since {sha[:7]}", 409)
             if pr["state"] != "merged":
@@ -233,9 +339,30 @@ class StubGitHub:
                         self.files[(repo, "main", p)] = v
             return dict(pr)
 
+    def commit_files(self, *, repo, branch, base, files, message) -> str:
+        sha = hashlib.sha256(json.dumps([base, files]).encode()).hexdigest()[:40]
+        with self._lock:
+            if (repo, branch) in self.heads:
+                return sha if self.heads[(repo, branch)] == sha else ""
+            self.heads[(repo, branch)] = sha
+            self.files |= {(repo, branch, path): content for path, content in files.items()}
+        return sha
+
+    def sign_commits(self, *, repo, branch, app, trailer) -> str:
+        return ""  # stand-in agents push no commits of their own
+
+    def _pushed(self, repo, branch, what: str) -> None:
+        """A branch commit_files made has a new head, and so has its open pull request."""
+        if old := self.heads.get((repo, branch)):
+            sha = self.heads[(repo, branch)] = hashlib.sha256((old + what).encode()).hexdigest()[:40]
+            for pr in self.prs.values():
+                if (pr["repo"], pr["branch"], pr["state"]) == (repo, branch, "open"):
+                    pr["head_sha"] = sha
+
     def put_file(self, *, repo, branch, path, content, message) -> dict:
         with self._lock:
             self.files[(repo, branch, path)] = content
+            self._pushed(repo, branch, path + content)
         return {"repo": repo, "branch": branch, "path": path, "message": message,
                 "sha": hashlib.sha1(content.encode(), usedforsecurity=False).hexdigest()}
 
@@ -309,7 +436,8 @@ class StubGitHub:
                 "head_sha": pr["head_sha"], "base_sha": pr.get("base_sha", "base"),
                 "mergeable_state": pr.get("mergeable_state", "clean"),
                 "draft": bool(pr.get("draft")), "state": pr["state"], "fork": bool(pr.get("fork")),
-                "merged": pr["state"] == "merged"}
+                "merged": pr["state"] == "merged", "mergeable": pr.get("mergeable", True),
+                "changed_files": len(pr["files"])}
 
     def pr_patches(self, *, repo, number):
         pr = self.prs.get(f"{repo}#{number}")
@@ -323,6 +451,9 @@ class StubGitHub:
             out.append({"path": path, "status": "added", "patch": hunk})
         return out
 
+    def pr_review(self, *, repo, number, review_id):
+        return self.reviews.get((f"{repo}#{number}", review_id))
+
     def upsert_comment(self, *, repo, number, marker, body):
         with self._lock:
             comments = self.comments.setdefault(f"{repo}#{number}", [])
@@ -332,10 +463,17 @@ class StubGitHub:
                     return
             comments.append(body)
 
+    def required_check_apps(self, *, repo, branch) -> dict[str, int] | None:
+        if (repo, branch) in self.required_apps:
+            return dict(self.required_apps[(repo, branch)])
+        names = self.required.get((repo, branch))
+        return {n: 0 for n in names} if names else None
+
     def open_pull_requests(self, *, repo):
         with self._lock:
             return [{"number": p["number"], "title": p["title"], "body": p["body"], "author": p.get("author", "valxel[bot]"),
-                     "branch": p["branch"], "head_sha": p["head_sha"]}
+                     "branch": p["branch"], "base": p.get("base", "main"), "head_sha": p["head_sha"],
+                     "url": p.get("url", ""), "fork": False}
                     for p in self.prs.values() if p["repo"] == repo and p["state"] == "open"]
 
     def workflow_runs(self, *, repo, branch=None, head_sha=None, event=None) -> list[dict]:
@@ -349,6 +487,22 @@ class StubGitHub:
                  "event": "pull_request", "status": "completed", "created_at": at,
                  "updated_at": "2026-11-02T15:05:00+00:00",
                  "jobs": [{"started_at": at, "completed_at": "2026-11-02T15:04:30+00:00", "labels": ["ubuntu-latest"]}]}]
+
+    def run_approvals(self, *, repo, run_id) -> dict:
+        return dict(self.approvals.get((repo, int(run_id))) or {"head_sha": "", "approvals": []})
+
+    def put_environment(self, *, repo, name, reviewers) -> None:
+        self._repo(repo, "put_environment").setdefault("environments", {})[name] = {
+            "reviewers": list(reviewers), "branches": ["main"], "variables": {}}
+
+    def set_env_variable(self, *, repo, env, name, value) -> None:
+        self._repo(repo, "set_env_variable")["environments"][env]["variables"][name] = value
+
+    def account_id(self, *, org, login="", team="") -> int | None:
+        return self.account_ids.get(f"{org}/{team}" if team else login.lower())
+
+    def dispatch_workflow(self, *, repo, workflow, ref, inputs) -> None:
+        self.workflow_dispatches.append({"repo": repo, "workflow": workflow, "ref": ref, "inputs": dict(inputs)})
 
     def dispatch(self, *, repo, event_type, payload) -> None:
         with self._lock:
@@ -384,7 +538,14 @@ class StubGitHub:
         return self.repos.setdefault(repo, {})
 
     def get_file(self, *, repo, path, ref):
+        # A pull request's head commit reads as its branch (the stub keeps no history).
+        ref = next((p["branch"] for p in self.prs.values() if p["repo"] == repo and p["head_sha"] == ref), ref)
         return self.files.get((repo, ref or "main", path))
+
+    def list_dir(self, *, repo, path, ref):
+        prefix = path.rstrip("/") + "/"
+        return sorted(p[len(prefix):] for (r, b, p) in self.files if r == repo and b == (ref or "main")
+                      and p.startswith(prefix) and "/" not in p[len(prefix):])
 
     def get_bytes(self, *, repo, path, ref):
         v = self.files.get((repo, ref or "main", path))
@@ -392,6 +553,10 @@ class StubGitHub:
 
     def head_sha(self, *, repo) -> str:
         return hashlib.sha1(f"{repo}@main".encode(), usedforsecurity=False).hexdigest()
+
+    def file_commits(self, *, repo, path, limit) -> list[str]:
+        # self.history[(repo, path)]: shas, newest first; get_file(ref=sha) reads files[(repo, sha, path)].
+        return list(getattr(self, "history", {}).get((repo, path), []))[:limit]
 
     def create_repo(self, *, repo, template, private, description) -> str:
         r = self._repo(repo, "create_repo")
@@ -484,10 +649,12 @@ class GitHubRest:
         self.merge_method = merge_method
 
     # -- plumbing
-    def _call(self, method: str, repo: str, path: str, body: dict | None = None, *, ok404: bool = False):
+    def _call(self, method: str, repo: str, path: str | None, body: dict | None = None, *, ok404: bool = False):
+        """One REST call about `repo`, or a GraphQL one when `path` is None."""
         org = repo.split("/", 1)[0]
         data = json.dumps(body).encode() if body is not None else None
-        req = Request(f"{self.api}/repos/{repo}{path}", data=data, method=method, headers={
+        url = f"{self.api.removesuffix('/v3')}/graphql" if path is None else f"{self.api}/repos/{repo}{path}"
+        req = Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {self.tokens.token(org)}", "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "valxel-sdlc",
             **({"Content-Type": "application/json"} if data else {}),
@@ -504,7 +671,8 @@ class GitHubRest:
                 detail = json.loads(exc.read().decode("utf-8")).get("message", "")
             except Exception:
                 pass
-            raise GitHubError(f"GitHub {method} {repo}{path}: {exc.code} {detail}".strip(), exc.code) from exc
+            what = f"{repo}{path or ' graphql'}"
+            raise GitHubError(f"GitHub {method} {what}: {exc.code} {detail}".strip(), exc.code) from exc
 
     def _default_branch(self, repo: str) -> str:
         return self._call("GET", repo, "")["default_branch"]
@@ -528,6 +696,74 @@ class GitHubRest:
                 "labels": [lbl["name"] for lbl in pr.get("labels", [])]}
 
     # -- interface
+    def commit_files(self, *, repo, branch, base, files, message) -> str:
+        tree = self._call("POST", repo, "/git/trees", {
+            "base_tree": self._call("GET", repo, f"/git/commits/{base}")["tree"]["sha"],
+            "tree": [{"path": p, "mode": "100644", "type": "blob", "content": c} for p, c in files.items()]})["sha"]
+        if ref := self._call("GET", repo, f"/git/ref/heads/{quote(branch, safe='')}", ok404=True):
+            head = self._call("GET", repo, f"/git/commits/{ref['object']['sha']}")
+            ours = head["tree"]["sha"] == tree and [p["sha"] for p in head["parents"]] == [base]
+            return ref["object"]["sha"] if ours else ""
+        sha = self._call("POST", repo, "/git/commits", {"message": message, "tree": tree, "parents": [base]})["sha"]
+        self._call("POST", repo, "/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+        return sha
+
+    def sign_commits(self, *, repo, branch, app, trailer) -> str:
+        ref = f"/git/ref/heads/{quote(branch, safe='')}"
+        found = self._call("GET", repo, ref, ok404=True)
+        if not found:
+            return ""
+        head = found["object"]["sha"]
+        home = self._call("GET", repo, "")
+        diff = self._call("GET", repo, f"/compare/{quote(home['default_branch'])}...{head}")
+        commits = diff["commits"]
+        if len(commits) < diff["total_commits"]:  # shortcut: GitHub lists 250 here, page if branches get longer
+            return f"the branch has {diff['total_commits']} commits, more than GitHub lists at once"
+        if all(_verified(c) for c in commits):
+            return ""
+        first = next(i for i, c in enumerate(commits) if not _verified(c))
+        signed = {diff["merge_base_commit"]["sha"], *(c["sha"] for c in commits[:first])}
+        # What the App signs has to be what its own session made and pushed. All asked before anything is made.
+        if why := _not_ours(commits, head, app) or self._pushed_by_others(repo, branch, head, signed, app):
+            return why
+        made: dict[str, str] = {}  # each commit made again -> the signed one
+        for c in commits:
+            parents = [made.get(p["sha"], p["sha"]) for p in c["parents"]]
+            if _verified(c) and parents == [p["sha"] for p in c["parents"]]:
+                continue
+            # No author or committer: GitHub signs an App's commit only when it says who made it.
+            new = self._call("POST", repo, "/git/commits", {
+                "message": f"{c['commit']['message'].rstrip()}\n\n{trailer}\nValxel-Signed-From: {c['sha']}",
+                "tree": c["commit"]["tree"]["sha"], "parents": parents})
+            if not (new.get("verification") or {}).get("verified"):
+                return "GitHub didn't sign the commits the App made"
+            made[c["sha"]] = new["sha"]
+        return self._move_ref(repo, home["node_id"], branch, before=head, after=made[head])
+
+    def _move_ref(self, repo: str, node_id: str, branch: str, *, before: str, after: str) -> str:
+        """Moves the branch only if it is still at `before`, so a push since then stays (REST can't do that)."""
+        moved = self._call("POST", repo, None, {"query": _MOVE_REF, "variables": {"input": {
+            "repositoryId": node_id, "refUpdates": [{
+                "name": f"refs/heads/{branch}", "beforeOid": before, "afterOid": after, "force": True}]}}})
+        if moved.get("errors") or not (moved.get("data") or {}).get("updateRefs"):
+            said = "; ".join(str(e.get("message", "")) for e in moved.get("errors") or [])
+            return f"the branch moved meanwhile, or GitHub refused to move it: {said or 'no reason given'}"
+        return ""
+
+    def _pushed_by_others(self, repo: str, branch: str, head: str, signed: set[str], app: str) -> str:
+        """Why the pushes that brought the branch from its `signed` commits to `head` aren't all the App's, or ""."""
+        at = head
+        for push in self._call("GET", repo, f"/activity?ref={quote(f'refs/heads/{branch}', safe='')}&per_page=100"):
+            if push["after"] != at:
+                break
+            who = (push.get("actor") or {}).get("login") or "someone GitHub doesn't name"
+            if who != app:
+                return f"{who} pushed to the branch, and the App signs only what it pushed itself"
+            at = push["before"]
+            if at in signed or not at.strip("0"):
+                return ""
+        return "GitHub doesn't list who pushed all of it"
+
     def put_file(self, *, repo, branch, path, content, message) -> dict:
         return self.put_bytes(repo=repo, branch=branch, path=path, content=content.encode("utf-8"), message=message)
 
@@ -552,10 +788,17 @@ class GitHubRest:
         self._call("DELETE", repo, f"/contents/{qpath}", {"message": message, "sha": current["sha"], "branch": branch})
         return True
 
-    def open_pr(self, *, repo, branch, title, body, files, labels) -> dict:
+    def reset_branch(self, *, repo, branch, sha) -> None:
+        ref = f"/git/refs/heads/{quote(branch, safe='')}"
+        if self._call("GET", repo, f"/git/ref/heads/{quote(branch, safe='')}", ok404=True):
+            self._call("PATCH", repo, ref, {"sha": sha, "force": True})
+        else:
+            self._call("POST", repo, "/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+
+    def open_pr(self, *, repo, branch, title, body, files, labels, reopen_merged=True) -> dict:
         org = repo.split("/", 1)[0]
         found = self._call("GET", repo, f"/pulls?state=all&head={quote(org)}:{quote(branch, safe='')}")
-        live = [p for p in found or [] if p["state"] == "open" or p.get("merged_at")]
+        live = [p for p in found or [] if p["state"] == "open" or (reopen_merged and p.get("merged_at"))]
         if live:
             pr = live[0]
             if pr["state"] == "open" and (pr["title"] != title or (pr.get("body") or "") != body):
@@ -568,8 +811,9 @@ class GitHubRest:
             pr = {**pr, "labels": [{"name": n} for n in labels]}
         return self._pr(repo, pr)
 
-    def merge(self, *, repo, number, actor, sha="") -> dict:
+    def merge(self, *, repo, number, actor, sha="", base="") -> dict:
         pr = self._call("GET", repo, f"/pulls/{number}")
+        _into(repo, number, (pr.get("base") or {}).get("ref"), base)
         if not pr.get("merged"):
             # Branch protection still applies: required checks must pass, or GitHub refuses. With the
             # approved sha, GitHub also refuses if anything was pushed after the gates approved.
@@ -578,6 +822,7 @@ class GitHubRest:
                 "commit_title": f"{pr['title']} (#{number})",
                 "commit_message": f"Merged by the Valxel merge train. Approved by {actor}."})
             pr = self._call("GET", repo, f"/pulls/{number}")
+            _into(repo, number, (pr.get("base") or {}).get("ref"), base)  # moved since: never reported as done
         return {**self._pr(repo, pr), "merged_by": actor}
 
     def checks(self, *, repo, sha) -> dict:
@@ -612,7 +857,8 @@ class GitHubRest:
     def required_checks(self, *, repo, branch):
         """The branch's required status-check contexts, from every ruleset and the classic branch
         protection that applies to it (GET /rules/branches/{branch}). None when GitHub won't say
-        (no such branch, or the app can't read the rules); [] when readable with none required."""
+        (no such branch, or the app can't read the rules) or none are required; an outage raises, so no
+        caller mistakes it for a branch without rules."""
         if not branch:
             return None
         try:
@@ -631,7 +877,7 @@ class GitHubRest:
                 ctx = c.get("context")
                 if ctx and ctx not in out:
                     out.append(ctx)
-        return out
+        return out or None
 
     def workflow_runs(self, *, repo, branch=None, head_sha=None, event=None) -> list[dict]:
         """Actions runs (first 100) with their jobs, for the cost ledger."""
@@ -645,16 +891,73 @@ class GitHubRest:
             jobs = (self._call("GET", repo, f"/actions/runs/{r['id']}/jobs?per_page=100", ok404=True) or {}).get("jobs") or []
             out.append({"id": r["id"], "name": r.get("name", ""), "display_title": r.get("display_title", ""),
                         "event": r.get("event", ""), "status": r.get("status", ""), "created_at": r.get("created_at"),
+                        "conclusion": r.get("conclusion") or "", "head_sha": r.get("head_sha", ""),
                         "updated_at": r.get("updated_at"),
                         "jobs": [{"started_at": j.get("started_at"), "completed_at": j.get("completed_at"),
                                   "labels": j.get("labels") or []} for j in jobs]})
         return out
+
+    def put_environment(self, *, repo, name, reviewers) -> None:
+        """An environment only `main` deploys to, waiting for one of `reviewers` ([{type: User|Team, id}])."""
+        self._call("PUT", repo, f"/environments/{quote(name)}", {
+            "reviewers": reviewers, "prevent_self_review": False,
+            "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True}})
+        try:
+            self._call("POST", repo, f"/environments/{quote(name)}/deployment-branch-policies",
+                       {"name": "main", "type": "branch"})
+        except GitHubError as exc:
+            if exc.status not in (303, 409, 422):  # there already
+                raise
+
+    def set_env_variable(self, *, repo, env, name, value) -> None:
+        try:
+            self._call("POST", repo, f"/environments/{quote(env)}/variables", {"name": name, "value": value})
+        except GitHubError as exc:
+            if exc.status != 409:
+                raise
+            self._call("PATCH", repo, f"/environments/{quote(env)}/variables/{quote(name)}",
+                       {"name": name, "value": value})
+
+    def account_id(self, *, org, login="", team="") -> int | None:
+        """GitHub's id for a person or a team: what an environment's reviewers are named by."""
+        path = f"/orgs/{quote(org)}/teams/{quote(team)}" if team else f"/users/{quote(login)}"
+        got = self._abs("GET", org, path, ok404=True)
+        return int(got["id"]) if got and got.get("id") else None
+
+    def dispatch_workflow(self, *, repo, workflow, ref, inputs) -> None:
+        self._call("POST", repo, f"/actions/workflows/{quote(workflow)}/dispatches", {"ref": ref, "inputs": inputs})
+
+    def run_approvals(self, *, repo, run_id) -> dict:
+        """The run's commit and its environment approvals: [{login, state, environments}]."""
+        run = self._call("GET", repo, f"/actions/runs/{int(run_id)}") or {}
+        got = self._call("GET", repo, f"/actions/runs/{int(run_id)}/approvals") or []
+        return {"head_sha": run.get("head_sha", ""), "head_branch": run.get("head_branch", ""),
+                "display_title": run.get("display_title", ""),
+                "approvals": [{"login": (a.get("user") or {}).get("login", ""), "state": a.get("state", ""),
+                               "environments": [e.get("name", "") for e in a.get("environments") or []]}
+                              for a in got]}
 
     def set_status(self, *, repo, sha, context, state, description, url="") -> None:
         body = {"state": state, "context": context, "description": description[:140]}
         if url:
             body["target_url"] = url
         self._call("POST", repo, f"/statuses/{sha}", body)
+
+    def required_check_apps(self, *, repo, branch) -> dict[str, int] | None:
+        """Each required check with the GitHub App it is pinned to (0: any app may set it); {} when
+        the branch requires none, None when GitHub won't say. Reading a branch's rules needs only
+        read access, so the delivery App can do it."""
+        try:
+            rules = self._call("GET", repo, f"/rules/branches/{quote(branch, safe='')}", ok404=True)
+        except GitHubError:
+            return None
+        if not isinstance(rules, list):
+            return None  # no such repo or branch (404): unknown, not "no rules"
+        out = {c["context"]: int(c.get("integration_id") or 0) for r in rules or []
+               if isinstance(r, dict) and r.get("type") == "required_status_checks"
+               for c in (r.get("parameters") or {}).get("required_status_checks") or []
+               if isinstance(c, dict) and c.get("context")}
+        return out  # {} when the branch requires no checks at all
 
     def _maybe(self, repo: str, path: str) -> list | None:
         """GitHub answers 404 or 403 when a security feature is off for the repo."""
@@ -689,7 +992,9 @@ class GitHubRest:
                 "base": base.get("ref", ""), "head_sha": head.get("sha", ""), "base_sha": base.get("sha", ""),
                 "mergeable_state": p.get("mergeable_state") or "", "draft": bool(p.get("draft")),
                 "state": p.get("state", ""), "merged": bool(p.get("merged_at")),
-                "fork": (head.get("repo") or {}).get("full_name", repo) != repo}
+                "mergeable": p.get("mergeable"),  # None while GitHub is still working it out
+                "fork": (head.get("repo") or {}).get("full_name", repo) != repo,
+                "changed_files": p.get("changed_files")}
 
     def pr_patches(self, *, repo, number):
         out: list[dict] = []
@@ -697,11 +1002,24 @@ class GitHubRest:
             rows = self._call("GET", repo, f"/pulls/{int(number)}/files?per_page=100&page={page}", ok404=True)
             if rows is None:
                 return None
-            out += [{"path": f["filename"], "status": f.get("status", "modified"), "patch": f.get("patch") or ""}
+            out += [{"path": f["filename"], "status": f.get("status", "modified"), "patch": f.get("patch") or "",
+                     "changes": f.get("changes")}
                     for f in rows]
             if len(rows) < 100:
                 break
         return out
+
+    def pr_review(self, *, repo, number, review_id):
+        path = f"/pulls/{int(number)}/reviews/{int(review_id)}"
+        r = self._call("GET", repo, path, ok404=True)
+        if r is None:
+            return None
+        # shortcut: a review's first 100 line comments; page through when someone leaves more.
+        rows = self._call("GET", repo, f"{path}/comments?per_page=100") or []
+        return {"author": (r.get("user") or {}).get("login", ""), "state": str(r.get("state") or "").lower(),
+                "commit": r.get("commit_id") or "", "body": r.get("body") or "",
+                "comments": [{"at": f"{c.get('path', '')}:{c.get('line') or c.get('original_line') or ''}".rstrip(":"),
+                              "text": c.get("body") or ""} for c in rows]}
 
     def upsert_comment(self, *, repo, number, marker, body):
         found = None
@@ -731,7 +1049,9 @@ class GitHubRest:
         rows = self._call("GET", repo, "/pulls?state=open&per_page=100") or []
         return [{"number": p["number"], "title": p.get("title", ""), "body": p.get("body") or "",
                  "author": (p.get("user") or {}).get("login", ""), "branch": (p.get("head") or {}).get("ref", ""),
-                 "head_sha": (p.get("head") or {}).get("sha", "")} for p in rows]
+                 "base": (p.get("base") or {}).get("ref", ""),
+                 "head_sha": (p.get("head") or {}).get("sha", ""), "url": p.get("html_url", ""),
+                 "fork": ((p.get("head") or {}).get("repo") or {}).get("full_name") != repo} for p in rows]
 
     # -- provisioning
     def _abs(self, method: str, org: str, path: str, body: dict | None = None, *, ok404: bool = False):
@@ -761,6 +1081,16 @@ class GitHubRest:
         if not res or not isinstance(res, dict) or "content" not in res:
             return None
         return base64.b64decode(res["content"]).decode("utf-8")
+
+    def list_dir(self, *, repo, path, ref):
+        query = f"?ref={quote(ref, safe='')}" if ref else ""
+        res = self._call("GET", repo, f"/contents/{quote(path.rstrip('/'))}{query}", ok404=True)
+        return sorted(e["name"] for e in res if isinstance(e, dict) and e.get("type") == "file") \
+            if isinstance(res, list) else []
+
+    def file_commits(self, *, repo, path, limit) -> list[str]:
+        got = self._call("GET", repo, f"/commits?path={quote(path)}&per_page={int(limit)}")
+        return [c["sha"] for c in got or [] if isinstance(c, dict) and c.get("sha")]
 
     def get_bytes(self, *, repo, path, ref):
         query = f"?ref={quote(ref, safe='')}" if ref else ""

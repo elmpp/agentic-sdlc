@@ -1,8 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   api,
+  type DesignImpact,
   type DesignReview,
+  type KnowledgeShown,
+  type RuleRef,
+  type SpecRules,
   type SimilarItem,
   type Diagram,
   type Feature,
@@ -270,6 +274,196 @@ export function SimilarList({ items }: { items: SimilarItem[] }) {
   );
 }
 
+/** What the agents of this phase were shown of the product's record, and what they weren't. */
+export function KnowledgePanel({ knowledge: k }: { knowledge: KnowledgeShown }) {
+  return (
+    <div>
+      {k.unread.length > 0 && (
+        <p>
+          <span className="chip stop">Not read</span> The agents worked without: {k.unread.join(", ")}.
+          {(k.must_accept ?? []).length > 0 && " Approving needs you to accept that, below."}
+        </p>
+      )}
+      <details>
+        <summary>
+          {k.shown === null
+            ? "Which records the agents were shown could not be recorded"
+            : `The agents were shown ${k.shown} records from this product; ${k.left_out.length} left out for space`}
+        </summary>
+        {k.titles_only.length > 0 && <p className="small">By title only: {k.titles_only.join(", ")}</p>}
+        {k.left_out.length > 0 && (
+          <ul className="plain-list small">
+            {k.left_out.map((r) => (
+              <li key={`${r.kind} ${r.id}`}>
+                {r.id} <span className="muted">({r.kind})</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </details>
+    </div>
+  );
+}
+
+/** Who uses what this design changes, that the design doesn't name. Read for the person looking, when they look. */
+export function ImpactPanel({ featureId }: { featureId: string }) {
+  const [data, setData] = useState<DesignImpact | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let on = true;
+    setData(null);
+    setErr("");
+    api
+      .designImpact(featureId)
+      .then((d) => on && setData(d))
+      .catch((e: Error) => on && setErr(e.message));
+    return () => {
+      on = false;
+    };
+  }, [featureId]);
+  const n = new Set(data?.affected.map((r) => r.id)).size;
+  return (
+    <div>
+      <h3>What else this affects</h3>
+      {err && (
+        <p>
+          <span className="chip stop">Not checked</span> Couldn't look up who uses these repos: {err}
+        </p>
+      )}
+      {!data && !err && <p className="small muted">Looking up who uses these repos…</p>}
+      {data && (
+        <>
+          <p>
+            {n > 0
+              ? `${n} repo${n > 1 ? "s" : ""} the design doesn't name ${n > 1 ? "use" : "uses"} what it changes.`
+              : "Nothing recorded outside this design uses what it changes. That doesn't mean nothing does."}
+          </p>
+          {n > 0 && (
+            <ul className="plain-list">
+              {data.affected.map((r) => (
+                <li key={`${r.id} ${r.uses}`}>
+                  <b>{r.id}</b>{" "}
+                  <span className="muted">
+                    ({r.how === "direct" ? "uses" : "reached through others from"} {r.uses})
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {data.domains.length > 0 && (
+            <p className="small">
+              The domain map says these domains depend on it:{" "}
+              {data.domains.map((d) => d.title || d.id).join(", ")}
+            </p>
+          )}
+          {data.new.length > 0 && (
+            <p className="small">Not in the record yet, new or not visible to you: {data.new.join(", ")}</p>
+          )}
+          {data.unknown.length > 0 && (
+            <details>
+              <summary>
+                {data.unknown.length} thing{data.unknown.length > 1 ? "s" : ""} not known
+              </summary>
+              <ul className="plain-list small">
+                {data.unknown.map((u) => (
+                  <li key={u}>{u}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function RuleRefs({ rules }: { rules: RuleRef[] }) {
+  return (
+    <ul className="plain-list small">
+      {rules.map((r) => (
+        <li key={r.id}>
+          <b>{r.id}</b> {r.statement} <span className="muted">({r.note})</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Approving a spec approves its business rules: what it sets and replaces, and the nearest it doesn't mention. */
+export function RulesPanel({ rules: r }: { rules: SpecRules }) {
+  return (
+    <div>
+      <h3>Business rules</h3>
+      {r.unread.length > 0 && (
+        <p>
+          <span className="chip stop">Not read</span> Check for conflicts yourself: {r.unread.join("; ")}
+        </p>
+      )}
+      {r.problems.length > 0 && (
+        <ul className="findings">
+          {r.problems.map((p) => (
+            <li key={p}>{p}</li>
+          ))}
+        </ul>
+      )}
+      {r.new.length > 0 ? (
+        <>
+          <p className="small">Approving this approves these rules. Later features must keep to them.</p>
+          <ul className="plain-list">
+            {r.new.map((n) => (
+              <li key={n.id}>
+                <b>{n.id}</b> {n.statement}{" "}
+                <span className="muted">
+                  (
+                  {[n.why, n.criteria.length > 0 && `shown by ${n.criteria.join(", ")}`]
+                    .filter(Boolean)
+                    .join("; ")}
+                  )
+                </span>
+                {n.supersedes.length > 0 && (
+                  <>
+                    <p className="small">Replaces:</p>
+                    <RuleRefs rules={n.supersedes} />
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="small">This spec sets no new rules{r.none ? `: ${r.none}` : ""}.</p>
+      )}
+      {r.terms.length > 0 && (
+        <>
+          <p className="small">New terms:</p>
+          <ul className="plain-list small">
+            {r.terms.map((t) => (
+              <li key={t.term}>
+                <b>{t.term}</b>: {t.meaning}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {r.relies_on.length > 0 && (
+        <>
+          <p className="small">Relies on:</p>
+          <RuleRefs rules={r.relies_on} />
+        </>
+      )}
+      {r.closest.length > 0 && (
+        <details open>
+          <summary>
+            Rules in force the spec doesn't mention, closest first: does it conflict with any?
+          </summary>
+          <RuleRefs rules={r.closest} />
+          {r.more > 0 && <p className="small">And {r.more} more in the product's rules/ folder.</p>}
+        </details>
+      )}
+    </div>
+  );
+}
+
 /** G4: the design against what the product already has, read from its architecture record and repos. */
 export function DesignReviewPanel({ review }: { review: DesignReview }) {
   const record = review.record?.repo
@@ -311,6 +505,35 @@ export function DesignReviewPanel({ review }: { review: DesignReview }) {
             </dd>
           </>
         )}
+        {(review.owners ?? []).length > 0 && (
+          <>
+            <dt>Who keeps each rule</dt>
+            <dd>
+              <ul className="plain-list">
+                {review.owners!.map((o) => (
+                  <li key={o.id}>
+                    <strong>{o.id}</strong> {o.title}
+                    <div className="small">
+                      {o.owner && (
+                        <>
+                          {o.owner === "product" ? "Every component" : short(o.owner)}
+                          {o.also.length > 0 && `, and ${o.also.map(short).join(", ")}`}
+                          {o.evidence && ` (${o.evidence})`}
+                        </>
+                      )}
+                      {(o.problem || o.gap) && (
+                        <>
+                          {o.owner && " "}
+                          <span className={o.problem ? "chip stop" : "chip"}>{o.problem || o.gap}</span>
+                        </>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        )}
         <dt>API changes</dt>
         <dd>
           {review.contracts.length === 0 ? (
@@ -340,6 +563,20 @@ export function DesignReviewPanel({ review }: { review: DesignReview }) {
                 {review.related.map((a) => (
                   <li key={a.id}>
                     <strong>{a.id}</strong> {a.title}
+                  </li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        )}
+        {(review.not_applicable ?? []).length > 0 && (
+          <>
+            <dt>Doesn&apos;t apply</dt>
+            <dd>
+              <ul className="plain-list">
+                {review.not_applicable?.map((a) => (
+                  <li key={a.id}>
+                    <strong>{a.id}</strong> {a.title}: {a.why}
                   </li>
                 ))}
               </ul>
@@ -381,8 +618,16 @@ export function RepoPlans({ plans }: { plans: RepoPlan[] }) {
         <li key={p.repo}>
           <div>
             <strong>{p.repo}</strong> <span className="chip plain">{p.role}</span>
+            {p.new && <span className="chip warn">New kind of component</span>}
           </div>
           <div className="small muted">{p.purpose}</div>
+          {p.new && (
+            <div className="small">
+              No template fits it: it starts from the {p.role} template, which brings the platform&apos;s
+              security, audit, observability and metrics, and is built beyond it.
+              {p.why ? ` Why: ${p.why}` : ""}
+            </div>
+          )}
           <div className="small">
             From {p.template ?? "an empty repo"}, {p.visibility ?? "private"}. Merges need{" "}
             {p.ruleset?.required_approvals ?? 1} approval

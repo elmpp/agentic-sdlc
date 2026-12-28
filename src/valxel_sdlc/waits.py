@@ -57,7 +57,9 @@ class WaitChecker:
         own = ("acceptance", "screens")  # runs the tool asks for, not a component's own suite
         shas = {t["repo"]: t.get("sha", "") for t in q.get("targets") or [] if t.get("kind") not in own}
         perf = {t["repo"]: t.get("perf", "none") for t in q.get("targets") or [] if t.get("kind") not in own}
-        urls = {r["repo"].split("/", 1)[-1]: r.get("url", "") for r in results}
+        # Components only: a managed service (resource:<name>) has no URL to test against.
+        urls = {r["repo"].split("/", 1)[-1]: r.get("url", "") for r in results
+                if not str(r.get("repo", "")).startswith("resource:")}
         for t in q.get("targets") or []:
             if t.get("kind") != "screens":
                 continue
@@ -215,9 +217,15 @@ class WaitChecker:
         """The resume value once the wait is over (success or failure), else None."""
         wait = packet["wait"]
         if wait in ("release_ready", "release_train", "incident_recovery", "analysis_report", "flag_step",
-                    "fix_window", "corroboration", "dependencies"):  # resolved from the engine's own threads
+                    "fix_window", "corroboration", "dependencies",  # resolved from the engine's own threads
+                    "program_children", "program_ready", "program_release", "program_launched",  # programs (ADR 0016)
+                    "mapper_job"):  # a mapping's Estate Mapper job
             fn = getattr(self.services, "release_waits", None)
             return fn(packet) if callable(fn) else None
+        if wait == "cloud_access":  # a design's AWS actions, approved in GitHub (valxel_sdlc.cloud_access_flow)
+            from .cloud_access_flow import check as cloud_access
+
+            return cloud_access(self.services, packet)
         if wait == "today_screens":  # today's screens for the G3 prototype (valxel_sdlc.current_screens)
             return self._today(packet)
         if wait == "provisioning":  # repos the provisioning worker is creating (security S4)

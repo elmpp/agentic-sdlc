@@ -15,10 +15,12 @@ from pathlib import Path
 
 import yaml
 
+from . import rules
 from .contracts import semver
 from .record import ADR_ID
+from .selector import select
 
-__all__ = ["KnowledgeConfig", "Knowledge", "load_knowledge", "render", "design_review", "semver"]
+__all__ = ["KnowledgeConfig", "Knowledge", "load_knowledge", "render", "design_review", "select", "semver"]
 
 
 @dataclass(frozen=True)
@@ -42,11 +44,13 @@ class Knowledge:
             module, _, cls = dotted.partition(":")
             self.sources[name] = getattr(importlib.import_module(module), cls)(services)
 
-    def collect(self, snap) -> dict:
+    def collect(self, snap, only: tuple[str, ...] = ()) -> dict:
         """Plain data (it travels in checkpointed phase state). A source that fails reports its
         error instead of failing the phase; G4 shows what could not be read."""
-        pack: dict = {"errors": {}}
+        pack: dict = {"errors": {}, **({"selector": True} if self.cfg.settings.get("selector") else {})}
         for name, source in self.sources.items():
+            if only and name not in only:
+                continue
             try:
                 pack[name] = source.collect(snap, self.cfg.settings)
             except Exception as exc:
@@ -63,7 +67,7 @@ def _cut(text: str, limit: int) -> str:
 
 
 def render(pack: dict, max_chars: int = 12000) -> str:
-    """The pack as a prompt section: decisions and contracts first (they constrain), then the
+    """The pack as a prompt section: rules, decisions and contracts first (they constrain), then the
     overview and the catalog. Bounded so a large record never crowds out the feature."""
     if not pack:
         return ""
@@ -71,6 +75,7 @@ def render(pack: dict, max_chars: int = 12000) -> str:
     out = ["# Existing design (build on it; supersede a decision only with a new ADR that says so)"]
     if arch.get("repo"):
         out.append(f"Architecture record: {arch['repo']}@{str(arch.get('sha', ''))[:7]}")
+    out += rules.render(pack)
     adrs = arch.get("adrs") or []
     if adrs:
         out.append("\n## Decisions (ADRs)")
@@ -146,6 +151,28 @@ def _contract_lines(hld: str) -> dict[str, str]:
 _ARROW = re.compile(r"(v?\d+\.\d+(?:\.\d+)?)\s*(?:->|→)\s*(v?\d+\.\d+(?:\.\d+)?)")
 
 
+_EXCEPTION = re.compile(r"^(.*?)\b(?:doesn.t|does not) apply\b[\s:.-]*(.*)$", re.I | re.S)
+
+
+def _exception(bullet: str) -> tuple[list[str], str] | None:
+    """'ADR-x doesn't apply: <why>' as (the decisions it is about, why). None when the bullet says
+    anything else before it: then it is a citation."""
+    m = _EXCEPTION.match(bullet)
+    if not m or not (ids := ADR_ID.findall(m[1])):
+        return None
+    besides = re.sub(r"\([^)]*\)|\band\b|[\s*`,:;&]", "", ADR_ID.sub("", m[1]))
+    return None if besides else (ids, m[2].strip())
+
+
+def _not_current(ident: str, adr: dict | None) -> str:
+    if not adr:
+        return f"Builds on {ident}, which is not in the architecture record"
+    if adr["status"] == "superseded":
+        return (f"Builds on {ident}, which was superseded by {adr['superseded_by'] or 'a later ADR'}; "
+                "build on the current decision or supersede it explicitly")
+    return "" if adr["status"] == "accepted" else f"Builds on {ident}, which is {adr['status']}, not accepted"
+
+
 def design_review(hld: str, pack: dict, feature_id: str = "") -> dict:
     """How an HLD relates to the existing design, for the evaluator and for G4 reviewers.
 
@@ -163,7 +190,7 @@ def design_review(hld: str, pack: dict, feature_id: str = "") -> dict:
     findings: list[str] = []
 
     # 1. The decisions it builds on must exist and be current.
-    builds_on = []
+    builds_on, not_applicable = [], []
     cited = bullets(section(hld, "Builds on"))
     accepted = [a for a in adrs.values() if a["status"] == "accepted"]
     if accepted and not cited:
@@ -171,17 +198,23 @@ def design_review(hld: str, pack: dict, feature_id: str = "") -> dict:
                         "(or '- None: <why>')")
     for b in cited:
         ids = ADR_ID.findall(b)
+        if pack.get("selector") and (exception := _exception(b)):
+            targets, why = exception
+            wrong = [p for i in targets if (p := _not_current(i, adrs.get(i)))]
+            if len(targets) > 1:
+                wrong.append(f"{b!r} sets aside several decisions: write one decision per line, each with its reason")
+            elif not why:
+                wrong.append(f"{targets[0]} is said not to apply: say why ('- {targets[0]} doesn't apply: <why>')")
+            findings += wrong
+            if not wrong:
+                not_applicable.append({"id": targets[0], "title": adrs[targets[0]]["title"], "why": why})
+            continue
         if not ids and not b.lower().startswith("none"):
             findings.append(f"'Builds on' entry {b!r} names no ADR")
         for i in ids:
             a = adrs.get(i)
-            if not a:
-                findings.append(f"Builds on {i}, which is not in the architecture record")
-            elif a["status"] == "superseded":
-                findings.append(f"Builds on {i}, which was superseded by {a['superseded_by'] or 'a later ADR'}; "
-                                "build on the current decision or supersede it explicitly")
-            elif a["status"] != "accepted":
-                findings.append(f"Builds on {i}, which is {a['status']}, not accepted")
+            if problem := _not_current(i, a):
+                findings.append(problem)
             if a:
                 builds_on.append({k: a[k] for k in ("id", "title", "status", "lane")})
 
@@ -234,10 +267,18 @@ def design_review(hld: str, pack: dict, feature_id: str = "") -> dict:
                             "(expand, migrate consumers, then contract) (VX-4)")
         contracts.append({"repo": repo, "current": current, "next": to, "breaking": breaking, "note": line})
 
+    # 3b. Calls to an API: an operation its spec has, unless this design changes that API (api_contracts.py).
+    from ..api_contracts import design_findings as api_calls
+
+    findings += api_calls(hld, apis, {r for r, line in lines.items() if "unchanged" not in line.lower()})
+
     # 4. For reviewers: decisions on the repos this design touches that it doesn't mention.
-    mentioned = {x["id"] for x in builds_on} | {s["supersedes"] for s in supersedes}
+    mentioned = {x["id"] for x in builds_on + not_applicable} | {s["supersedes"] for s in supersedes}
     related = [{k: a[k] for k in ("id", "title", "status")} for a in accepted
                if set(a["repos"]) & affected and a["id"] not in mentioned]
+    if pack.get("selector"):  # the architect answers for each one too (ADR 0019): nobody read past a cut
+        findings += [f"{a['id']} ({a['title']}) decides on a repo this design changes: cite it under Builds on, or "
+                     f"write there '- {a['id']} doesn't apply: <why>'" for a in related]
 
     # 5. Other approved designs in flight that change the same APIs.
     in_flight = []
@@ -250,5 +291,16 @@ def design_review(hld: str, pack: dict, feature_id: str = "") -> dict:
                               "contracts": c.get("contracts")})
 
     return {"findings": findings, "builds_on": builds_on, "supersedes": supersedes, "contracts": contracts,
+            "not_applicable": not_applicable,
             "related": related, "in_flight": in_flight, "record": {"repo": arch.get("repo"), "sha": arch.get("sha")},
             "errors": dict(pack.get("errors") or {})}
+
+
+def design_knowledge(services, snap) -> tuple[dict, str]:
+    """The existing design as data (for checks and G4) and as a prompt section (for agents)."""
+    kn = getattr(services, "knowledge", None)
+    if kn is None:
+        return {}, ""
+    pack = kn.collect(snap)
+    return pack, render(pack, int(kn.cfg.settings.get("max_chars", 12000)))
+

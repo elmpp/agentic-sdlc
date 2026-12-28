@@ -44,7 +44,6 @@ def build(ctx: SimpleNamespace) -> APIRouter:
     api = APIRouter()
     eng = ctx.eng
     current_user = ctx.current_user
-    config_gate = ctx.config_gate
     independent_review = ctx.independent_review
     member_of = ctx.member_of
     confirm_decider = ctx.confirm_decider
@@ -105,6 +104,69 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(400, "Body is not JSON") from exc
         return await ingest(await within(scope, from_alertmanager(payload)))
+
+    @api.post("/signals/agent-evals", status_code=202)
+    async def agent_evals(request: Request) -> dict:
+        """A product agent's eval grader (template-agent evals/grader.py), with that product's signals
+        token: violations and drift become signals for the incident flow; cases go to the product's
+        eval case inbox; summaries and release verdicts are kept for the review and the staging gate.
+        Run ids, rules and tools only: anything else in the body is dropped (ops/agent_evals.py)."""
+        from ...ops import agent_evals
+        from ...ops.signals import resolve_product
+
+        scope = sender(request, "product")
+        if scope.kind != "product":
+            raise HTTPException(403, "Send this with the product's own signals token")
+        try:
+            body = agent_evals.parse(json.loads(await request.body() or b"{}"))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        services = eng().services
+        product_id, repo = await run_in_threadpool(
+            lambda: resolve_product(services, {"product_id": scope.name, "component": body["agent"]}))
+        if product_id != scope.name or not repo:
+            raise HTTPException(403, f"{body['agent']} isn't an agent of {scope.name}")
+        cluster = eng().cluster
+        if body["kind"] in ("violation", "drift"):
+            return await ingest([agent_evals.signal_of(scope.name, body)])
+        if body["kind"] == "case":
+            got = await run_in_threadpool(lambda: agent_evals.record_case(cluster, scope.name, body, repo=repo))
+            return {"case": got["id"], "status": got["status"]}
+        if body["kind"] == "summary":
+            await run_in_threadpool(lambda: agent_evals.record_summary(cluster, scope.name, body, repo=repo))
+        else:
+            await run_in_threadpool(lambda: agent_evals.record_verdict(cluster, scope.name, body, repo))
+        return {"kept": body["kind"]}
+
+    @api.get("/products/{product_id}/eval-cases")
+    def eval_cases(product_id: str, status: str | None = None, user: User = Depends(current_user)) -> list[dict]:
+        """The product's eval case inbox: production failures waiting for a person (ADR 0017)."""
+        from ...ops import agent_evals
+
+        member_of(user, product_id)
+        return agent_evals.cases(eng().cluster, product_id, status)
+
+    @api.post("/products/{product_id}/eval-cases/{case_id}")
+    def decide_eval_case(product_id: str, case_id: str, body: dict, user: User = Depends(current_user)) -> dict:
+        """Accept (a pull request with the draft case) or drop, by a person who may decide for the product."""
+        from ...ops import agent_evals
+
+        member_of(user, product_id)
+        case = next((c for c in agent_evals.cases(eng().cluster, product_id) if c["id"] == case_id), None)
+        if case is None:
+            raise HTTPException(404, "No such case")
+        approvers = agent_evals.deciders(eng().services.snapshot(product_id).product, case)
+        if not can_decide(user, {"approvers": approvers}):
+            raise HTTPException(403, "Only the product's eval plan approvers (G4) decide this case; a safety "
+                                     "case goes to its security approvers")
+        confirm_decider(user, approvers)
+        try:
+            return agent_evals.decide(eng().services, eng().cluster, product_id, case_id,
+                                      str(body.get("decision") or ""), user.login, str(body.get("reason") or ""))
+        except KeyError as exc:
+            raise HTTPException(404, "No such case") from exc
+        except agent_evals.EvalSignalError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @api.post("/signals/sentry", status_code=202)
     async def sentry(request: Request) -> dict:
@@ -231,29 +293,14 @@ def build(ctx: SimpleNamespace) -> APIRouter:
                                                 for s in et.from_glitchtip(payload, product_id)])
         return await alarm_changes(sigs)
 
-    @api.post("/signals/cloudwatch", status_code=202)
-    async def cloudwatch_alarm(request: Request) -> dict:
-        """CloudWatch alarm state changes from each data plane's AlarmRouting (an EventBridge API
-        destination sending Authorization: Bearer VALXEL_SIGNALS_TOKEN). Production alarms open and
-        resolve incidents; every alarm's state is kept for G6. The connection's token is the data
-        plane account's (`valxel signals-token account <id>`): it sends that account's events only."""
-        from ...ops.signals import from_cloudwatch
-
-        scope = sender(request, "account")
-        try:
-            event = json.loads(await request.body() or b"{}")
-        except ValueError as exc:
-            raise HTTPException(400, "Body is not JSON") from exc
-        scope = for_account(scope, event)
-        return await alarm_changes(await within(scope, from_cloudwatch(event)))
-
     @api.post("/signals/inspector", status_code=202)
     async def inspector_finding(request: Request) -> dict:
-        """Amazon Inspector findings on running images (ECR enhanced scanning, continuous), from an
-        EventBridge rule on 'Inspector2 Finding' through an API destination sending Authorization:
-        Bearer <the account's signals token>. High and critical vulnerabilities open incidents for the
-        component."""
-        from ...ops.signals import from_inspector
+        """An account's security findings from EventBridge, through an API destination sending
+        Authorization: Bearer <the account's signals token>: Amazon Inspector on running images
+        (rule on 'Inspector2 Finding'; high and critical vulnerabilities) and Amazon GuardDuty
+        threats (rule on 'GuardDuty Finding'; high and critical). Each opens an incident for the
+        component it names."""
+        from ...ops.signals import from_guardduty, from_inspector
 
         scope = sender(request, "account")
         try:
@@ -261,7 +308,110 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(400, "Body is not JSON") from exc
         scope = for_account(scope, event)
-        return await ingest(await within(scope, from_inspector(event)))
+        return await ingest(await within(scope, from_inspector(event) + from_guardduty(event)))
+
+    def url_sender(request: Request, *kinds: str):
+        """Google Cloud's and Azure's senders (a Cloud Monitoring webhook channel, a Pub/Sub push
+        subscription, an action group) put no Bearer header of ours on their requests: the token
+        is in the URL (?token=), or the
+        password of a webhook_basicauth channel."""
+        from ...ops.signal_tokens import scope_of
+        from ...secret_ring import values
+
+        if not values("VALXEL_SIGNALS_TOKEN"):
+            raise HTTPException(404, "Signal webhooks are not configured")
+        token = request.query_params.get("token", "")
+        auth = request.headers.get("authorization", "")
+        if not token and auth.lower().startswith("basic "):
+            # A Cloud Monitoring webhook_basicauth channel: the token is the password, kept in the
+            # channel's sensitive labels rather than its URL (platform-resources gcp/alarm-routing).
+            import base64
+            import binascii
+
+            try:
+                token = base64.b64decode(auth[6:].strip()).decode().partition(":")[2]
+            except (binascii.Error, UnicodeDecodeError):
+                token = ""
+        scope = scope_of(f"Bearer {token}" if token else "", kinds, list(eng().services.settings.registry))
+        if scope is None:
+            raise HTTPException(401, "Bad token")
+        return scope
+
+    def for_project(scope, project: str):
+        from ...ops.signal_tokens import project_scope
+
+        checked = project_scope(scope, project)
+        if checked is None:
+            raise HTTPException(401, "Bad token for this project")
+        return checked
+
+    async def body_json(request: Request) -> dict:
+        try:
+            got = json.loads(await request.body() or b"{}")
+        except ValueError as exc:
+            raise HTTPException(400, "Body is not JSON") from exc
+        return got if isinstance(got, dict) else {}
+
+    @api.post("/signals/scc", status_code=202)
+    async def scc_finding(request: Request) -> dict:
+        """Security Command Center findings, from a notification config's Pub/Sub topic with a push
+        subscription to https://<host>/api/signals/scc?token=<the project's signals token>. High and
+        critical image vulnerabilities open incidents for the component, like Inspector's."""
+        from ...ops.signals import from_scc
+
+        scope = url_sender(request, "project")
+        sigs = from_scc(await body_json(request))
+        if sigs:
+            scope = for_project(scope, sigs[0]["labels"]["project"])
+        return await ingest(await within(scope, sigs))
+
+    @api.post("/signals/gcp-budgets", status_code=202)
+    async def gcp_budgets(request: Request) -> dict:
+        """Cloud Billing budget notifications, from the budget's Pub/Sub topic with a push
+        subscription to https://<host>/api/signals/gcp-budgets?token=<VALXEL_SIGNALS_TOKEN>. Budgets
+        belong to the billing account, not a project, so they take the platform's token, as AWS
+        Budgets do."""
+        from ...ops.signals import from_gcp_budget
+
+        scope = url_sender(request)
+        if scope.kind != "platform":
+            raise HTTPException(401, "Budgets take the platform's signals token")
+        reg = list(eng().services.settings.registry)
+        return await ingest(from_gcp_budget(await body_json(request), reg))
+
+    def for_subscription(scope, subscription: str):
+        from ...ops.signal_tokens import subscription_scope
+
+        checked = subscription_scope(scope, subscription)
+        if checked is None:
+            raise HTTPException(401, "Bad token for this subscription")
+        return checked
+
+    @api.post("/signals/defender", status_code=202)
+    async def defender_finding(request: Request) -> dict:
+        """Defender for Cloud container image vulnerabilities, from workflow automation posting to
+        https://<host>/api/signals/defender?token=<the subscription's signals token>. High and
+        critical findings open incidents for the component, like Inspector's."""
+        from ...ops.signals import from_defender
+
+        scope = url_sender(request, "subscription")
+        sigs = from_defender(await body_json(request))
+        if sigs:
+            scope = for_subscription(scope, sigs[0]["labels"]["subscription"])
+        return await ingest(await within(scope, sigs))
+
+    @api.post("/signals/azure-budgets", status_code=202)
+    async def azure_budgets(request: Request) -> dict:
+        """Cost Management budget alerts, from an action group's webhook to
+        https://<host>/api/signals/azure-budgets?token=<VALXEL_SIGNALS_TOKEN>. Budgets take the
+        platform's token, as AWS Budgets and Cloud Billing budgets do."""
+        from ...ops.signals import from_azure_budget
+
+        scope = url_sender(request)
+        if scope.kind != "platform":
+            raise HTTPException(401, "Budgets take the platform's signals token")
+        reg = list(eng().services.settings.registry)
+        return await ingest(from_azure_budget(await body_json(request), reg))
 
     def for_account(scope, event: dict):
         from ...ops.signal_tokens import account_scope
@@ -332,21 +482,44 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         event only names the PR, and what's reviewed is read back with the tool's own App. Closing
         one labels its review's eval case (T-145)."""
         repo, number = (event.get("repository") or {}).get("full_name", ""), int(event["pull_request"]["number"])
+        gov = _governance_pr(event, repo, number)
+        if gov is not None:
+            return gov
         pid = eng().upkeep.repos().get(repo)
         if not pid:
             return None
         if event.get("action") in ("opened", "synchronize", "reopened", "ready_for_review"):
+            from ...independent_review import enabled
+
+            if not enabled():  # switched off (VALXEL_INDEPENDENT_REVIEW): no review, no status
+                return "off"
             return independent_review().start(repo, number, pid)
         if event.get("action") == "closed":
             return _review_outcome(repo, number)
         return None
+
+    def _governance_pr(event: dict, repo: str, number: int) -> str | None:
+        """A product's governance pull request is its release (ADR 0018, T-208): the grader replays the
+        product's cases with it, and the result is its `valxel / product evals` status."""
+        from ...grader import requests as grader_requests
+
+        pid = next((p for p, e in eng().services.settings.registry.items() if e.governance.full_name == repo), None)
+        if pid is None or event.get("action") not in ("opened", "synchronize", "reopened"):
+            return None if pid is None else "governance"
+        pr = event["pull_request"]
+        head, base = pr["head"]["sha"], pr["base"]["sha"]
+        grader_requests.enqueue(eng().cluster, "governance", product_id=pid, repo=repo, number=number,
+                                head=head, base=base)
+        eng().services.github.set_status(repo=repo, sha=head, context=grader_requests.STATUS, state="pending",
+                                         description="The grader is replaying this product's cases with it")
+        return "governance"
 
     def _review_outcome(repo: str, number: int) -> str:
         from ...independent_review import closed, reverted_by, went_wrong
 
         services = eng().services
         got = services.github.pull_request(repo=repo, number=number) or {}
-        out = closed(services, repo, number, merged=bool(got.get("merged")))
+        out = closed(services, repo, number, merged=bool(got.get("merged")), head_sha=got.get("head_sha", ""))
         if got.get("merged"):
             for r, n in reverted_by(got.get("body", "")):
                 if eng().upkeep.repos().get(r):
@@ -355,8 +528,9 @@ def build(ctx: SimpleNamespace) -> APIRouter:
 
     @api.post("/webhooks/github", status_code=202)
     async def github_webhook(request: Request) -> dict:
-        """CI and pull-request events from the product orgs' GitHub App. Verified with the app's
-        webhook secret; only triggers a check, so a forged event could do no more than that."""
+        """CI and pull-request events from the product orgs' GitHub App, and rule and settings events
+        from the Provisioning App (standards_upkeep). Verified with the webhook secret; only triggers
+        a check, so a forged event could do no more than that."""
         import hashlib
         import hmac
 
@@ -380,18 +554,27 @@ def build(ctx: SimpleNamespace) -> APIRouter:
             *[b.get("name") for b in event.get("branches") or [] if isinstance(b, dict)],
         }
         features = {b.split("/", 1)[1] for b in branches if b and b.startswith("feature/")}
-        gate = config_gate()
         pr = event.get("pull_request") or {}
-        if (gate is not None and request.headers.get("x-github-event") == "pull_request"
-                and (event.get("repository") or {}).get("full_name") == gate.config_repo
-                and event.get("action") in ("opened", "synchronize", "reopened") and pr.get("head", {}).get("sha")):
-            # A change to the tool's config: replay past documents under it before it merges.
-            run = gate.start(pr["head"]["sha"], (pr.get("base") or {}).get("sha", ""),
-                             requested_by=(pr.get("user") or {}).get("login", ""))
-            return {"event": "pull_request", "eval_run": run["id"]}
+        # A config repo pull request isn't replayed here any more: config ships as a pinned image and is
+        # evaluated at release, outside the serving tool (valxel_sdlc.release_evals).
         kind = request.headers.get("x-github-event", "")
+        if kind == "status" and event.get("context") == "valxel/image":
+            # A publish workflow signed a new image: propose its release (valxel_sdlc.release_proposals).
+            from ...release_proposals import Proposer
+
+            proposer = Proposer.from_env(eng().services.github, eng().cluster)
+            if proposer is None:
+                return {"event": kind, "release": "off"}
+            return {"event": kind, "release": await run_in_threadpool(proposer.on_status, event)}
+        from ...product_security import on_push  # a merge to a product's security repo sets its mesh rules
+
+        mesh = await run_in_threadpool(on_push, eng().services, kind, event)
         reviewed = (await run_in_threadpool(_on_pull_request, event) if kind == "pull_request" and pr.get("number")
                     else None)
+        from ...standards_upkeep import on_event as standards_event
+
+        # A repo's rules or settings changed (the Provisioning App's events): back on the standards.
+        standards = await run_in_threadpool(standards_event, eng(), kind, event)
         from ...upkeep.alerts import EVENTS as ALERT_EVENTS
 
         if kind in ALERT_EVENTS:  # a security alert on a default branch (valxel_sdlc.upkeep)
@@ -404,9 +587,15 @@ def build(ctx: SimpleNamespace) -> APIRouter:
                 merged = await run_in_threadpool(eng().upkeep.dependabot, pid, repo)
                 return {"event": kind, "merged": merged}
         record_review_effort(eng(), kind, event)
+        if kind == "pull_request_review":  # "Request changes" sends it back at G5 (valxel_sdlc.pr_feedback)
+            from ...pr_feedback import on_review
+
+            return {"event": kind, "review": await run_in_threadpool(on_review, eng(), event)}
         waiting = set(eng().waiting_on_external())
         poked = [fid for fid in sorted(features & waiting if features else waiting) if eng().poke(fid)]
         return {"event": request.headers.get("x-github-event", ""), "resumed": poked,
-                **({"independent_review": reviewed} if reviewed else {})}
+                **({"independent_review": reviewed} if reviewed else {}),
+                **({"mesh": mesh} if mesh else {}),
+                **({"standards": standards.get("status")} if standards else {})}
 
     return api

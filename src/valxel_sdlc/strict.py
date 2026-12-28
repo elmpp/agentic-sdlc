@@ -36,8 +36,11 @@ def stand_ins(services, *, auth_mode: str, env=None) -> list[str]:
         out.append("VALXEL_MODE is not live: agents return canned output")
     if env.get("VALXEL_DELIVERY", "stub").lower() != "live":
         out.append("VALXEL_DELIVERY is not live: pull requests, builds and deployments stay in memory")
-    if auth_mode != "github":
-        out.append("VALXEL_AUTH is not github: anyone can sign in as anyone")
+    if auth_mode == "dev":
+        out.append("VALXEL_AUTH is dev: anyone can sign in as anyone")
+    if env.get("VALXEL_EVAL_INSTALL"):
+        out.append("VALXEL_EVAL_INSTALL is set: features could be seeded and gates decided by the eval test "
+                   "approver (eval_install.py); only a throwaway eval install sets it")
     if s.governance_source != "github":
         out.append("VALXEL_GOVERNANCE_SOURCE is not github: governance is read from local files")
     if not s.database_url:
@@ -47,6 +50,12 @@ def stand_ins(services, *, auth_mode: str, env=None) -> list[str]:
     executor = env.get("VALXEL_SESSION_EXECUTOR", "local").lower()
     tier = env.get("VALXEL_TIER", "cluster").lower()
     out += tier_checks(env, tier=tier, live=s.mode == "live")
+    from .cloud import strict_problems as cloud_problems
+
+    out += cloud_problems(env)
+    from .api.mcp import strict_problems as token_problems
+
+    out += token_problems(env, auth_mode)
     if s.mode == "live" and executor not in ("kubernetes", "docker"):
         out.append("VALXEL_SESSION_EXECUTOR is local: agent sessions run in the tool's own container, beside its "
                    "keys and every workspace's work; use kubernetes (cluster) or docker (laptop, VM) "
@@ -54,6 +63,18 @@ def stand_ins(services, *, auth_mode: str, env=None) -> list[str]:
     elif s.mode == "live" and executor == "docker" and tier == "cluster":
         out.append("VALXEL_SESSION_EXECUTOR is docker on the cluster tier: the cluster runs sessions in Agent "
                    "Sandbox pods (kubernetes)")
+    if s.mode == "live" and executor in ("kubernetes", "docker") and tier in ("vm", "cluster"):
+        from .git_broker import enabled as broker_on
+
+        try:
+            on = broker_on(env)
+        except RuntimeError as exc:
+            out.append(str(exc))
+            on = True
+        if not on:
+            out.append("VALXEL_GIT_BROKER_URL and VALXEL_GIT_BROKER_KEY are not both set: agent sessions hold GitHub "
+                       "tokens and can reach all of github.com; send their git through the egress proxy's broker "
+                       "(valxel_sdlc.git_broker)")
     if env.get("VALXEL_LLM_GATEWAY_URL") and any(env.get(k) for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")):
         out.append("The tool holds a model provider's key while its model calls go through the LLM gateway: "
                    "the key belongs to the gateway alone")
@@ -186,8 +207,17 @@ def secrets_in_environment(env, *, live: bool = False) -> list[str]:
         return [str(exc)]
     if kind == "env":
         return ["VALXEL_SECRET_STORE is env: secrets come from environment variables, which anything that can "
-                "read the process's environment can read, and which pass to whatever it starts; use aws or "
-                "files"] if live else []
+                "read the process's environment can read, and which pass to whatever it starts; use your "
+                "cloud's secret manager (aws, gcp, azure) or files"] if live else []
+    from .cloud import UnknownCloud, provider
+
+    try:
+        cloud = provider(env)
+    except UnknownCloud:
+        cloud = ""  # cloud.strict_problems says so
+    if kind in ("aws", "gcp", "azure") and cloud and kind != cloud:
+        return [f"VALXEL_SECRET_STORE is {kind}, but the installation runs on {cloud} (VALXEL_CLOUD): use {cloud} "
+                "or files"]
     names = in_environment(env)
     return [f"VALXEL_SECRET_STORE is {kind}, but these secrets are also in the environment: {', '.join(names)}; "
             "keep them only in the store"] if names else []
@@ -215,7 +245,19 @@ def app_key_in_kms(env) -> list[str]:
                  "import it into KMS as a sign-only key and set the key's id (docs: GitHub App key in KMS)")]
     if held:
         return [f"{n['kms']} is set, but the key is still held here too ({', '.join(held)}): remove it"]
-    return []
+    from .cloud import UnknownCloud, provider
+
+    try:
+        cloud = provider(env)
+    except UnknownCloud:
+        return []
+    key = env[n["kms"]]
+    shapes = {"gcp": (key.startswith("projects/"), "a Cloud KMS key version (projects/.../cryptoKeyVersions/<n>)"),
+              "azure": (key.startswith("https://") and "/keys/" in key,
+                        "a Key Vault key version (https://<vault>.vault.azure.net/keys/<name>/<version>)"),
+              "aws": (not key.startswith(("projects/", "https://")), "an AWS KMS key id or ARN")}
+    ok, want = shapes.get(cloud, (True, ""))
+    return [] if ok else [f"{n['kms']} must be {want} on this installation's cloud"]
 
 
 def provisioning_split(env) -> list[str]:
@@ -270,9 +312,9 @@ def env_value(name: str) -> str:
 def known_gaps(services) -> list[str]:
     """What runs, but can't be checked: strict mode warns about these and starts anyway."""
     out = []
-    if not env_value("VALXEL_CONFIG_REPO"):
-        out.append("VALXEL_CONFIG_REPO is not set: changes to models and settings aren't evaluated against past "
-                   "work before they merge")
+    if not env_value("VALXEL_REGISTRY_REPO"):
+        out.append("VALXEL_REGISTRY_REPO is not set: new products and estates can't be proposed as pull "
+                   "requests to the deployment's registry")
     s = services.settings
     from .models import available_roles, optional_roles
 
@@ -291,6 +333,9 @@ def known_gaps(services) -> list[str]:
             out.append(f"config/plugins.yaml pins knowledge-work-plugins at {pinned[:12]}, but the installed plugins "
                        f"are at {have[:12]}: the agents follow the installed ones until the image is rebuilt from "
                        "the config's pin")
+    out += [] if getattr(getattr(services, "pager", None), "routing_keys", None) else [
+        "VALXEL_PAGERDUTY_ROUTING_KEYS is not set: nobody is paged for incidents, and no product can pass G6 "
+        "until its on-call is"]
     tel = getattr(services, "telemetry", None)
     if tel is None or not tel.enabled:
         out.append("VALXEL_OTEL_ENDPOINT is not set: agent sessions aren't traced, so a session can't be "

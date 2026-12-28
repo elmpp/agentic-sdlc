@@ -29,7 +29,8 @@ def owned(ws):
 def test_an_owner_is_in_every_group_and_a_workspace_keeps_one(ws):
     o = owned(ws)
     assert all(o["id"] in g["members"] for g in ws.groups(WS))
-    assert {g["slug"] for g in ws.groups(WS)} == {"product", "design", "architecture", "security", "release", "on-call"}
+    assert {g["slug"] for g in ws.groups(WS)} == {"product", "design", "architecture", "security", "release",
+                                                  "on-call", "support"}
     assert ws.products(WS) == ["FARM", "SHOP"]
     with pytest.raises(WorkspaceError, match="already has an owner"):
         owned(ws)
@@ -189,7 +190,7 @@ def test_viewers_see_but_dont_start_work(client, engine):
 
 def test_a_new_workspace_makes_its_creator_owner(client):
     login(client, "founder", "f@new.example")
-    r = client.post("/api/workspaces", json={"id": "acme-new", "name": "Acme New", "plan": "lite"})
+    r = client.post("/api/workspaces", json={"id": "acme-new", "name": "Acme New", "plan": "self-hosted"})
     assert r.status_code == 201
     v = client.get("/api/workspaces/acme-new").json()
     assert v["role"] == "owner" and v["members"][0]["email"] == "f@new.example" and v["products"] == []
@@ -216,7 +217,7 @@ def test_workspaces_persist_in_postgres(settings):
         _, token = w.invite(name, {"email": "b@x.example"}, role="approver", actor="asha")
         w.accept(name, token, login=f"b-{name}", email="b@x.example")
         again = Workspaces(PostgresWorkspaceStore(pool), settings.registry)  # a restarted replica
-        assert len(again.groups(name)) == 6 and len(again.members(name)) == 2
+        assert len(again.groups(name)) == 7 and len(again.members(name)) == 2
         assert [m["role"] for m in again.memberships(f"b-{name}")] == ["approver"]
         assert again.store.audit_log(name)[0]["action"] == "member.accept"
 

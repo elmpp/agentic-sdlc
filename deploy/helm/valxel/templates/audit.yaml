@@ -123,6 +123,9 @@ spec:
       labels:
         {{- include "valxel.labels" . | nindent 8 }}
         app: audit-sink
+        {{- if eq (include "valxel.cloud" .) "azure" }}
+        azure.workload.identity/use: "true"
+        {{- end }}
     spec:
       serviceAccountName: {{ $sink }}
       {{- with .Values.imagePullSecrets }}
@@ -158,9 +161,11 @@ spec:
             - name: AUDIT_SINK_GROUP_PREFIX
               value: audit-sink
             - name: AUDIT_SINK_ARCHIVE_BUCKET
-              value: {{ required "archives.auditArchiveBucket: an Object Lock bucket for the audit sink's locked copy" .Values.archives.auditArchiveBucket | quote }}
+              value: {{ include "valxel.bucket" (dict "root" . "what" "archives.auditArchiveBucket" "value" (required "archives.auditArchiveBucket: a locked bucket for the audit sink's locked copy" .Values.archives.auditArchiveBucket)) | quote }}
+            - name: AUDIT_SINK_ARCHIVE_PROVIDER   # s3, gcs or azure (ss-audit-sink)
+              value: {{ get (dict "aws" "s3" "gcp" "gcs" "azure" "azure") (include "valxel.cloud" .) | quote }}
             - name: AUDIT_SINK_ARCHIVE_REGION
-              value: {{ .Values.awsRegion | quote }}
+              value: {{ include "valxel.cloudRegion" . | quote }}
             - name: AUDIT_SINK_ARCHIVE_RETENTION_DAYS   # must match the bucket's own retention
               value: {{ .Values.archives.auditArchiveRetentionDays | quote }}
             - name: AUDIT_SINK_DATABASE_URL

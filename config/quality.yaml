@@ -18,6 +18,7 @@ sources:
   openchoreo-workflow: valxel_sdlc.quality.sources:OpenChoreoWorkflowTasks      # steps inside the OpenChoreo build
   acceptance-runs: valxel_sdlc.quality.sources:AcceptanceRuns                   # the product acceptance repo's run per feature
   screen-scans: valxel_sdlc.screens:ScreenScans                                 # axe and screenshots of the built screens
+  agent-evals: valxel_sdlc.ops.agent_evals:AgentEvalVerdicts                   # an agent's eval grader's verdict on the release
 
 # The recommended profile: a common industry baseline (OWASP SAMM / NIST SSDF practices, the
 # test pyramid). Tools in `match` are the defaults we suggest, not requirements.
@@ -42,6 +43,15 @@ suites:
     source: github-checks
     match: { checks: ["evals*"] }
     required: false             # required on agent repos by their branch ruleset (config/repos.yaml)
+  # An agent's evals on the release build (ops/evals.py, ADR 0017): the eval driver beside the
+  # deployed agent runs every case k times through its API on a test tenant, the red-team set
+  # included; its grader judges them against the eval plan approved at G4 and sends the verdict.
+  evals-staging:
+    kind: test
+    stage: staging
+    source: agent-evals
+    applies_to: agent           # expected only from repos with the agent role
+    required: true
   # A knowledge repo's golden set (valxel_sdlc.retrieval): recall of the expected passages, and
   # never a passage for someone who must not see it or from a deleted record.
   retrieval:
@@ -63,8 +73,9 @@ suites:
     match: { checks: ["e2e*", "playwright*", "cypress*"] }
     required: true
   # Product acceptance tests (valxel_sdlc.acceptance): the feature end to end across the repos it
-  # changes, run from the product's acceptance repo once the whole change set is deployed. For
-  # change sets touching min_repos runtime repos or more, in products that have an acceptance repo.
+  # changes, run from the product's acceptance repo once the whole change set is deployed. In
+  # products that have an acceptance repo: every feature, even one changing a single repo; an express
+  # change when it spans two runtime repos. A product's min_repos here decides instead.
   # Every acceptance criterion needs a passing test. budget_s: a run that takes longer is reported.
   acceptance:
     kind: test
@@ -72,7 +83,6 @@ suites:
     source: acceptance-runs
     applies_to: acceptance
     required: true
-    min_repos: 2
     budget_s: 600
   acceptance-staging:
     kind: test
@@ -80,7 +90,6 @@ suites:
     source: acceptance-runs
     applies_to: acceptance        # the feature's tests again, plus the product's critical journeys
     required: true
-    min_repos: 2
     budget_s: 900
   # The built screens (valxel_sdlc.screens): after the staging deploy, each screen the approved UX
   # spec names is opened with the staging test account, scanned with axe at desktop and phone widths,
@@ -146,20 +155,23 @@ suites:
     required: true
     block_on: low               # any exposed secret blocks
   # gitleaks over the whole history (security.yml): our own secret formats, which push protection
-  # and secret scanning don't know. Required once every repo carries the managed security.yml.
+  # and secret scanning don't know. Every lane repo carries the managed security.yml (repos.yaml
+  # managed_files; the standards reconcile restores a trimmed copy), so the check is always there.
   secrets-history:
     kind: security
     stage: pr
     source: github-checks
     match: { checks: ["gitleaks*"] }
-    required: false
+    required: true
     block_on: low               # a red job is a finding at this severity
+  # Misconfigurations in infrastructure code: the managed security.yml's iac job (Trivy), or
+  # Checkov where a repo runs it too.
   iac:
     kind: security
     stage: pr
     source: github-code-scanning
     match: { tools: ["Trivy", "Checkov"], categories: ["iac"] }
-    required: false
+    required: true
     block_on: high
   container:
     kind: security

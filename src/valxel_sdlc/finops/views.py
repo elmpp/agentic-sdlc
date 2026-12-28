@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from .ledger import CATEGORIES, CostRecord
+from ..ops.cost_plan import normalized
+from .records import CATEGORIES, CostRecord
 
 # The order categories are shown in, and what each is called.
 LABELS = {"llm": "Agents (model calls)", "ci": "CI", "test": "Acceptance tests", "build": "Builds",
-          "environment": "Dev and staging environments", "aws": "AWS services", "compute": "Production compute",
+          "environment": "Dev and staging environments", "aws": "AWS services", "gcp": "Google Cloud services",
+          "azure": "Azure services",
+          "compute": "Production compute",
           "incident": "Incident triage", "people": "People at gates", "platform": "Shared platform"}
 
 
@@ -55,7 +58,7 @@ def feature_card(ledger, state: dict, *, at: datetime | None = None, reviews: li
                       "provisional": any(c["provisional"] for c in build),
                       "llm_budget_usd": state.get("token_budget_usd")},
             "run_30d": {"total_usd": _total(run), "by_category": run},
-            "plan": state.get("cost_plan") or None,
+            "plan": normalized(state["cost_plan"]) if state.get("cost_plan") else None,
             "reviews": reviews,
             "latest_review": reviews[-1] if reviews else None}
 

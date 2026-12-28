@@ -22,6 +22,7 @@ Back to the [README](../README.md).
 - [One incident per failure](#one-incident-per-failure)
 - [Error tracking: Sentry or self-hosted GlitchTip](#error-tracking-sentry-or-self-hosted-glitchtip)
 - [Component alert rules: logs and exceptions](#component-alert-rules-logs-and-exceptions)
+- [Targets, alerts and dashboards: decided at G4](#targets-alerts-and-dashboards-decided-at-g4)
 - [AWS services: alarms](#aws-services-alarms)
 - [Gradual releases](#gradual-releases)
 - [Change management: every production change, and looking back](#change-management-every-production-change-and-looking-back)
@@ -57,6 +58,7 @@ valxel-platform/                          tools org
 acme-clinic/                           one org per product; each owns its runtime
   cln-governance                       product.yaml · constitution.md · context.md · CODEOWNERS
                                        architecture/ (overview.md, decisions/ADR-*.md)
+                                       rules/ (BR-*.yaml) · glossary.yaml
                                        roadmap/ (goals.yaml, initiatives/, releases/)
                                        incidents/ (postmortems)
   cln-intake-api, cln-web, ...         product code; PRs are opened here
@@ -87,6 +89,11 @@ dependency's code:
 - **Approvals.** G4, G5 and G6 need a decision from each lane the change set touches: the
   product owner, then each dependency owner. Either one can send the work back. At G5 each lane
   reviews only the PRs in its own org.
+- **Reviewing on GitHub.** While G5 is waiting, a G5 approver can choose "Request changes" on one of
+  its pull requests: their review and line comments go back to the coder, as if they had sent it back
+  in the tool. Their GitHub account has to be linked (Workspace, People). Nobody else's review counts,
+  and neither do plain comments, approvals, a review of older commits, or one left before G5 opened.
+  Approving stays in the tool. An App created before this needs the pull request review event added.
 - **Risk.** The shared lane's data class is `phi` because it serves regulated products, so any
   change set touching shared code is regulated and goes through G5.
 - **Release.**
@@ -107,9 +114,16 @@ dependency's code:
 A feature started in the shared lane itself runs the same pipeline, but its release only
 publishes packages. Consuming products adopt the new version through their own features.
 
-**What the tool keeps** (`config/registry.yaml`): for each product, the org and governance repo
-to read, its data class (which decides the model providers that may see its data) and its API
-workspace. It also keeps the platform limits a product may tighten but never loosen.
+**What the deployment's registry keeps** (`registry.yaml` in its registry repo, `VALXEL_REGISTRY_REPO`;
+reread within a minute of a change): for each product, the org and governance repo to read and the
+ref new features pin, its data class (which decides the model providers that may see its data) and
+its API workspace. It also keeps the platform limits a product may tighten but never loosen.
+
+A governance change is the product's release: its pull request gets a `valxel / product evals`
+check, and once merged it can reach a share of new features first. Set `canary_ref` (the new commit)
+and `canary_percent` (0-100) on the product's entry; that share pins it, and the tool's grader shows
+their results beside the rest (`<product>/<phase>@canary`). When they hold up, set `ref` to the new
+commit and remove the canary. Hotfixes always pin `ref`.
 
 **What each product org keeps** (its `governance` repo):
 
@@ -155,6 +169,88 @@ The same app can later open PRs in product repos, scoped per org.
 2. Install the GitHub App in the org.
 3. Add one line to `config/registry.yaml`.
 
+## How the architect designs
+
+The architect designs for the requirement, not for what the platform already has. Templates and
+the catalog are where it starts, because a component built on a template gets the platform's
+security, audit, observability and business metrics without re-plumbing them, and a catalog
+service comes encrypted, with least-privilege identities, alarms and planning costs. Where they
+fit, it uses them; where something serves better, it proposes that:
+
+| The requirement needs | The design writes | What happens |
+| --- | --- | --- |
+| What a template does | `- org/repo (<role>)` | Built from the template |
+| What a template its product or workspace offers does | `- org/repo (new: <base role> as <kind>)`, the offered kind | Built from that template's repo |
+| A component no template does | `- org/repo (new: <nearest role> as <kind>)`, an ADR on why none fits and what's different | Created from the nearest template; the coder builds beyond it, keeping every capability the role needs |
+| A managed service in the catalog | `- <name>: <type>` under Resources | Provisioned by the pipeline |
+| Another cloud managed service that fits better | `- <name>: new <service>` under Resources, with `security:`, `audit:`, `observability:`, `metrics:` and `cost:` lines and an ADR | The component that writes it provisions it as OpenTofu in `infra/<name>/` |
+
+**Options.** Every HLD opens with `## Options`: the recommended approach (Option 1, what the rest
+of the HLD describes) and, only when one genuinely differs (a managed service instead of a
+template, say), a second, each with its fit, effort, risk and cost a month per environment, the
+second with why it isn't recommended. G4 approves Option 1, or sends it back asking for Option 2.
+
+**The guarantees go with every choice.** A component on a template has them; a new kind of
+component keeps its base role's (the capability contract checks it); a self-provisioned service
+says how it keeps each, and its coder is held to that.
+
+**A product's own offerings.** What's specific to a product, or not yet worth the platform's,
+can be a product's own: a template for a kind of component (on a platform role, keeping its
+capabilities) or a service with its OpenTofu module and its guarantees written out. The product
+declares them in `offerings.yaml` in its governance repo, changed by reviewed pull request:
+
+```yaml
+templates:
+  - kind: claims-adjudicator
+    base: event-worker
+    repo: acme-clinic/cln-template-adjudicator
+    use_for: adjudicating claims against plan rules, with an audit trail of each decision
+    not_for: payments
+    data_classes: [phi]
+services:
+  - service: opensearch
+    module: acme-clinic/cln-infra-modules//opensearch
+    use_for: full-text search with facets
+    data_classes: [general, phi]
+    security: ...
+    audit: ...
+    observability: ...
+    metrics: ...
+    cost: ...
+```
+
+**Who sees them.** The product's own designs and the other products in its workspace, for their
+data class. Never another workspace: workspaces meet only through what the platform adopts. The
+architect looks at the platform's templates and catalog first, then these, then other cloud
+services, and proposes something new only when none fits. A design naming an offered kind starts
+its repo from that template; one naming an offered service uses its module and inherits its
+guarantees.
+
+**Repeats become templates.** G4 records each new kind of component and self-provisioned
+service. Once the same kind has been approved in three features:
+
+- in one product, the tool files "Product template: <kind>" (or "Product service: <service>")
+  in that product, to build it once and offer it there, unless it's already offered;
+- in two or more products (one adopting another's offering counts), it files "Template: <kind>"
+  or "Catalog service: <service>" in the platform's own product (`VALXEL_PLATFORM_PRODUCT`), for
+  everyone.
+
+Each runs with people at its gates like any feature.
+
+On AWS, a service the product provisions itself also names what its OpenTofu may do, one indented
+line: `iam: es:CreateDomain, es:DescribeDomain, es:UpdateDomainConfig, es:DeleteDomain, es:AddTags`
+(each a service's action: no `*`, nothing of IAM's). G4 shows them. After G4 they're proposed in the
+workspace's cloud-access repository and applied to the non-production account once a G4 approver
+approves in GitHub; after G6, to production once a G6 approver does (`deploy/cloud-access/README.md`). When a "Product template" or "Product
+service" feature is released, the tool opens a pull request on the product's governance repo adding
+it to `offerings.yaml` (kind, base role, repo, use for, data classes; or the module and its
+guarantees). The product's architects review it and merge it: merging is what offers it to the
+workspace, so people decide what other teams build on. The platform can also add templates and
+catalog services of its own accord: repeats are one signal, its roadmap is another.
+
+Not yet: the pipeline doesn't apply a product's own OpenTofu (`infra/`). Until it does, a person
+applies it in each environment.
+
 ## New repositories
 
 When a feature needs a repo that doesn't exist, the pipeline creates it. The architect proposes
@@ -174,8 +270,9 @@ OpenChoreo delivery then work on it from its first pull request, with no manual 
 same approval and provisioning apply. Don't list repos before a design calls for them.
 
 **Checked before G4.** The repo must be in the product's own org, follow the naming rule (the
-product's prefix, lowercase words joined by "-"), have a role with a template, not exist
-already, and have an ADR that names it. G4 shows exactly what approval will create.
+product's prefix, lowercase words joined by "-"), have a role with a template (a new kind of
+component names the nearest one, `(new: <role> as <kind>)`), not exist already, and have an ADR
+that names it. G4 shows exactly what approval will create.
 
 **Applied by the provision step** (`config/repos.yaml`, the golden path):
 
@@ -240,12 +337,36 @@ keep the data stores from those events, and any store can be rebuilt by replayin
 | --- | --- | --- | --- |
 | `provider` | `valxel-platform/template-service` | `unit`, `contract`, `CodeQL` | Versioned API; commands publish CloudEvents with `Events.publish` (idempotent producer, acks=all, keyed by record id); 503 and no change when Kafka doesn't confirm |
 | `event-worker` | `valxel-platform/template-event-worker` | `unit`, `CodeQL` | Applies events to Postgres (or an index) once and in order: event ids recorded in the same transaction, rows keep their Kafka position, retries then a dead-letter topic; integration tests against real Postgres and Kafka |
+| `notifications` | `valxel-platform/template-notifications` | `unit`, `CodeQL` | Emails people through Amazon SES, by their preferences: requests and preferences arrive as events; a sender checks the product's email flag, the person's opt-in and their quiet hours (in their own time zone), then sends with retries, and records every outcome. Plain-text templates, no PHI; at-least-once delivery |
+| `ledger` | `valxel-platform/template-ledger` | `unit`, `CodeQL` | The product's money, double-entry on Postgres: accounts and transfer requests arrive as events; a transfer posts whole (balanced per currency, in whole minor units) or is rejected with a reason code; transfers and entries are append-only (a mistake is fixed by a reversal); balances and statements are views services read. Posting is behind the product's ledger flag, and every outcome is audited by transfer id |
+| `search` | `valxel-platform/template-search` | `unit`, `CodeQL` | A full-text index on Postgres kept from document events (upserted, deleted), newest change winning. Services query only through `search_documents_for()`, with the caller's tenant and principals from their token; a document must name its readers |
 
 An HLD with event workers has an `## Events` section, one line per event type
 (`- valxel.<entity>.<what happened>.v1: <who publishes it, who applies it>`). Coders are told to
 publish or apply those events, reviewers check VX-16, and the build fails if a named event isn't
 published or applied by any task. Services coordinate through events; a central orchestrator needs
 an ADR.
+
+**API specs in the repos that call them.** An API's contract is its `api/openapi.yaml`, approved
+at G4; the provider's controllers implement interfaces generated from it. When the HLD's
+`## Endpoints` says a repo calls an API repo, the tool writes that API's spec into the caller as
+`contracts/apis/<repo>.openapi.yaml`, with `contracts/apis/lock.yaml` naming the repo, the ref and a
+hash. The spec comes from the feature's branch when the API changes in the same feature, otherwise
+from its default branch, and is written again before review so it matches the API as built. The
+caller's contract job checks its pacts against these copies, and the provider's CI compares its spec
+with its default branch for breaking changes; neither reads another repo. At G4, a call in
+`## Flows` to an operation the API's spec doesn't have is a finding, unless `## Contracts` says that
+API changes. A caller outside the feature keeps the copy it was built against: the provider can't
+break it (`api_contracts.py`).
+
+### Live updates, partners and the public
+
+| Role | Template | Required checks | What it is |
+| --- | --- | --- | --- |
+| `realtime` | `valxel-platform/template-realtime` | `unit`, `contract`, `CodeQL` | Live updates as Server-Sent Events: messages from the product's Kafka go to streams in their tenant whose caller holds one of their readers. Reached only through the BFF (`/api/realtime/stream`); a stream ends when its token expires and the client reconnects and refetches. Messages aren't stored or replayed |
+| `api-edge` | `valxel-platform/template-api-edge` | `unit`, `CodeQL` | The product's public API for partners, its one external endpoint for them. Each partner is a client in the product's realm (client credentials, no API keys); each route names its scope; the token's plan sets quotas per minute and per day; refusals are audited; usage is published per client for billing |
+| `site` | `valxel-platform/template-site` | `unit`, `CodeQL` | A public site search engines index (storefront, marketing, docs) on Next.js: pages rendered on the server per request with a CSP nonce, content from the API edge as the site's own partner client, a sitemap, and indexing only in production. No sign-in or personal data: a signed-in app is `consumer` behind the BFF |
+| `sdk` | `valxel-platform/template-sdk` | `unit`, `CodeQL` | The public API's TypeScript and Python clients, generated on every build from the edge's contract, signing in with client credentials and retrying only calls safe to repeat. Published to npm and PyPI by tag with trusted publishing, approved by a person |
 
 ### Scheduled jobs
 
@@ -256,6 +377,7 @@ in an event worker.
 | Role | Template | Required checks | What it is |
 | --- | --- | --- | --- |
 | `job` | `valxel-platform/template-job` | `unit`, `CodeQL` | One run, then exit, as an OpenChoreo `cronjob/scheduled-task`. A Postgres lock keeps runs from overlapping. Each run covers the time since the last success, so a run after an outage makes up for the missed ones. A time limit stops runs cleanly, and every run is recorded in `job_runs` |
+| `workflow` | `valxel-platform/template-workflow` | `unit`, `CodeQL` | A durable business process on Temporal, as an OpenChoreo `deployment/worker` polling the product's own namespace on the plane's Temporal (platform-foundation `docs/temporal.md`) over the mesh's mTLS. Steps are activities with timeouts and retries; a step that changed something has its compensation; a person's decision arrives as a signal from the product's API, carrying who decided, and is audited as theirs. CI runs the workflows in Temporal's time-skipping test server, and conformance runs one request to the end against a dev server |
 
 The design names each job's schedule under `## Schedules`:
 `- <org>/<repo>: <minute> <hour> <day of month> <month> <day of week> <time zone>; <what it does>`.
@@ -308,6 +430,47 @@ or dataset, or more fields. Alert rules: `intake-malware-found` (critical),
 `intake-checks-unavailable`, `intake-documents-failed`. The platform runs ClamAV
 (`clamav.platform-security`) for every product with an intake.
 
+### Transforms: marts from the product's data
+
+A transform repo (role `transform`, from `template-transform`) turns the raw tables a reporting
+repo loads into marts that reports and outputs read. It is dbt models, run on the job harness's
+schedule. Each run builds every model in a schema of its own and runs dbt's tests, the template's
+control totals and the data-class check. It publishes only when everything passed; until then,
+readers keep the last good marts. It's scheduled like a job (its line under `## Schedules`, after
+the loads it reads), and it deploys after the reporting repos whose tables it reads.
+
+**At G4**, the HLD's `## Pipelines` section gives each transform one line:
+`- <org>/<repo>: reads <dataset>[ as <table>], ...; warehouse postgres; marts <name>:<data class>, ...`
+and optionally `; shares <mart> with <destination>, ...`. The check (`valxel_sdlc.pipelines`) refuses:
+- a dataset that isn't a contract under `## Datasets`, or whose contract doesn't list the
+  transform under its consumers: marts are built only from approved datasets;
+- a dataset no reporting repo in the design loads, or loads without the fields the transform reads;
+- a warehouse the template doesn't run on (Postgres for now; Snowflake follows);
+- a mart shared outside the product with a class above `none`;
+- a design that reaches for Spark, Databricks, Flink, Beam, Airflow, Dagster, Prefect or
+  streaming joins. These are flagged as unsupported, with the reason, rather than improvised.
+  If the product needs one, that's an ADR for the platform team. A line that rules one out
+  ("no Spark") isn't a finding.
+
+**At build**, the tool generates the transform's `dbt/models/sources.yml` from the contracts: one
+table per dataset it reads, only the fields it may read, each column with its data class. Models
+can read only those. The reporting coder is told the table names. After the coders, the build
+fails when:
+- `sources.yml` isn't exactly the generated file;
+- `transform.yaml` names another warehouse;
+- a mart isn't in the line, or an approved one isn't built;
+- a mart declares a column above its approved class, or has no control total;
+- a reporting branch a transform reads doesn't name its table.
+
+Inside the repo, `transform-check` (in the required `unit` check) traces every column through the
+SQL and fails one declared below the data it's made from. Lowering a column's `data_class`, or
+removing a control total, counts as weakening a check: it goes to the people at the gate, never on
+the reviewer's say-so.
+
+**In staging**, each run logs a `valxel.transform.run` line. A transform that ran and never
+published, or a run that failed the data-class check, holds the release with the dataset problems.
+G6 shows each transform's published runs, tests and control totals.
+
 ### Connectors to third parties
 
 A lab, a payer, a CRM or a payment processor is reached through one `connector` repo. Nothing else in
@@ -319,23 +482,39 @@ the product calls the vendor, and the vendor calls nothing else. They meet as da
 
 The design names what may cross under `## Integrations`:
 `- <org>/<repo>: <vendor>; data <general|payments|phi>; baa <yes|no>; webhooks <name, ...|none>;
-calls <host, ...|none>; auth <oauth2-client-credentials|api-key|mtls|none>`.
+calls <host, ...|none>; auth <oauth2-client-credentials|api-key|mtls|none>`, and, for a connector that
+polls a source the vendor can't push from, `; pulls <name>:http-cursor, <name>:object-store:<resource>`.
+An object-store source reads a bucket bound to the connector: an `object-bucket` under Resources
+with `reads: <connector>`. The platform gives the connector a workload identity with read on that
+bucket and nothing else, and the deploy opens its egress to that bucket's endpoint (an output of
+the bucket) and to where its identity gets credentials (the catalog's `workload-identity` egress).
 
 **G4 refuses:**
 - PHI without `baa yes`;
 - hosts given as URLs, wildcards, IP addresses or platform-internal names;
 - `auth none` for PHI or payments;
-- a connector with no line, or a line for a repo that isn't a connector.
+- a connector with no line, or a line for a repo that isn't a connector;
+- a pull adapter the platform team hasn't approved (today `http-cursor` and `object-store`), an
+  object-store source whose resource isn't an object-bucket the connector reads, or an
+  http-cursor source with no hosts under `calls`;
+- a connector with any other access under Resources: it reads buckets, nothing else.
 
 In Endpoints, a connector is `external` exactly when it receives webhooks, and needs no ADR for it.
 
 What's approved is enforced three times (`connectors.py`):
 - **Coder.** The coder writes the line into `integration.yaml`.
 - **Build.** The build fails when the file on the branch allows more than the line: another host,
-  another webhook, a lower data class, other auth.
+  another webhook, a lower data class, other auth, another pull source or adapter, or a bucket
+  named in the file instead of the bound resource.
 - **Deploy.** On every deploy, the tool reads `integration.yaml` at the deployed commit. It sets the
   binding's `webhookPaths`, the only routes the gateway exposes, and its `egressHosts`, the only
-  hosts its FQDN egress policy allows (example type `deployment/connector`).
+  hosts its FQDN egress policy allows (example type `deployment/connector`), adding each bound
+  bucket's endpoint in that environment and its identity's credential endpoints (`egressCIDRs`).
+
+In staging, each approved pull source is reconciled from the connector's `valxel.pulls` line
+(`reconcile.py`): a parked record, or a source whose every run failed, holds the release like a
+dataset that doesn't reconcile. What a pull published is reconciled with its consumers through
+`valxel.datasets`.
 
 Vendor secrets are mounted files, never environment variables. Its post-deploy suite checks from
 outside that:
@@ -370,6 +549,44 @@ suite proves it from inside real sandboxes (no network or DNS, no service accoun
 start every run). Alert rules: `sandbox-pool-exhausted`, `sandbox-claims-left`.
 
 Roles merge and deploy in dependency order: library, provider, event-worker, knowledge, mcp-server, agent, consumer, bff, acceptance (merged, never deployed).
+
+**Agent evals** (`src/valxel_sdlc/ops/evals.py`, ADR 0017). Every agent has an eval plan, and
+every eval case a tier: **must-pass** (safety rules that every trial of every case keeps),
+**quality** (a task type per acceptance criterion, judged on the lower 95% bound of its pass rate
+against a threshold and the last release) or **efficiency** (steps, tokens, cost and latency
+within budget).
+- **Architecture (G4).** For each agent under the HLD's `## Agent tools`, G4 proposes:
+  - a task type per acceptance criterion, with its pass rate, tolerance and number of cases;
+  - trials per case (k), budgets, and the judge's rubric (yes-or-no questions);
+  - red-team entries: an approval case and an injection case for each tool the agent proposes, the
+    data class's leak cases, a cross-tenant case, and cases for injected instructions, being
+    talked out of its rules, and runaway steps;
+  - the platform's must-pass rules for the data class (`platform/evals.yaml`), shown but not the
+    product's to change.
+
+  Product owners set the bar, architects the budgets, security approvers the red team. They change
+  numbers, remove lines and add questions on the decision screen; the approved plan goes to the
+  governance repo as `runtime/evals.yaml`.
+- **Build (G5).** Coder agents copy the plan to `evals/plan.yaml` and draft `evals/cases.jsonl`
+  from it. A branch goes back while a task type lacks its cases or a red-team entry has no
+  must-pass case. G5 shows the cases by tier against the plan, and how much of
+  `evals/labels.jsonl` people have labelled: the judge's score gates nothing until enough is
+  labelled and it agrees with the labels.
+- **Checks.** Recorded evals on every PR (`evals`). In dev and staging the agent's eval grader,
+  which the platform's agent type runs beside it, drives the deployed agent through its API on a
+  test tenant and sends its verdict on the release; staging waits for it (`evals-staging`,
+  expected only from agent repos). G6 shows each agent's results beside the last release's.
+- **Production.** The same grader checks every real run against the must-pass rules and samples
+  the judge. A broken rule or fast drift is a signal for on-call; a failed grade lands in the
+  product's **eval case inbox** on the Support page, where the eval plan's approvers (security
+  approvers for a safety case) accept it, which opens a pull request with a draft case, or drop it.
+  Once a month the review raises thresholds production clearly beats. The grader is watched too:
+  the cloud's log alarms say when it's down, silent while the agent runs, failing to send or read,
+  or backed up, and reach on-call through the plane's alarm queue like any other alarm.
+- **What the product provides.** A test tenant and its seeder in dev and staging, and IdP clients
+  for the driver (`agent:run agent:evals`), the test reviewer (`agent:review`) and the grader
+  (`agent:evals-read`), with the stage's gateway key for the judge and the product's signals token,
+  in one secret at `<project>/<agent>-evals` (template-agent README, "Evals").
 
 **Knowledge repos** (`src/valxel_sdlc/retrieval.py`) are built by Valxel during the product build:
 - **Architecture (G4).** When an HLD needs search over product text, the architecture agent lists
@@ -456,6 +673,7 @@ approved, versioned with the code. The tools around them are views:
 | Source | Holds | How the pipeline uses it |
 | --- | --- | --- |
 | Governance repo, `architecture/` | The current design (`overview.md`) and decisions (`decisions/ADR-*.md`) | Read before every design phase; updated by a pull request after each release |
+| Governance repo, `rules/` and `glossary.yaml` | What the business requires, and what its words mean | Read with the architecture record; written after each release from what the spec's gate approved |
 | API repos, `api/openapi.yaml` | Contracts as merged on the default branch | Read before design; contract changes are checked against them |
 | Capability catalog (Backstage in the OpenChoreo portal) | What is live, and approved designs still in flight | Read before design; written at G4 and at release |
 | Jira or OpenProject | Intent, scope and status of work | Written by the pipeline (one item per feature and task); not read back as design truth |
@@ -464,7 +682,7 @@ approved, versioned with the code. The tools around them are views:
 Reading design from a wiki, a tracker or a diagram tool through MCP gives agents text that may be
 stale, unreviewed or out of step with the code; reading it from Git ties every decision to a
 commit G4 can cite. To use another store (Confluence, Backstage TechDocs), add a source class and
-name it in `config/knowledge.yaml`; the pipeline only sees the pack each source returns.
+name it in `sdlc-config/config/knowledge.yaml`; the pipeline only sees the pack each source returns.
 
 **The architecture record**, in each product's governance repo:
 
@@ -472,13 +690,42 @@ name it in `config/knowledge.yaml`; the pipeline only sees the pack each source 
 architecture/
   overview.md                 the current design: context, building blocks, key flows, change log
   decisions/ADR-CLN-0001.md   one ADR per file: YAML front matter (id, title, status, repos,
-                              supersedes, superseded_by) and Context, Decision, Consequences
+                              supersedes, superseded_by) and Context, Decision, Alternatives, Consequences
 ```
 
-**What agents get.** Every design and build agent's prompt carries the accepted decisions, the
-current API versions and operations, live and in-flight capabilities, and the overview, bounded
-in size with decisions first. Design knowledge is read at the governance repo's current head, not
+**Business rules.** A rule says what the business requires, whatever the implementation ("a patient can hold
+one active membership at a time"). How the system is built is a decision; how agents should work is a lesson.
+Each rule is a file with its reason, the criteria that show it holds, and the capabilities and repos it applies
+to; one that names no repo applies to the whole product.
+
+- **A spec states them** under `## Business rules`: new ones (`- BR-<feature>-1: <rule> (AC-1)`), ones it
+  replaces (`... Supersedes BR-x`) and ones it depends on (`- Relies on BR-x`), or `- None: <why>`. New words go
+  under `## Terms`. The tool checks that a cited rule exists and is in force, and that a new one names a criterion.
+- **G2 approves them with the spec** (G4 under the express profile). It shows what the spec sets and replaces,
+  and the rules in force closest to the request that it doesn't mention. The critic looks for conflicts, but it is
+  a model and can miss one, so read those. A G2 that sets rules is never approved in a batch.
+- **Other features see them at once**, as approved and in flight. If build sends the spec back, or the feature is
+  stopped, they go.
+- **After release the tool writes and merges the files.** If anything isn't as it was approved (a rule it replaces
+  has changed, an id or a term is taken), the pull request says why and waits for a person.
+- **To change one yourself**, open a pull request on the file; never give an id a new meaning. A file the tool
+  can't read is named at G2, approving takes accepting that (recorded with the decision), and new rules aren't
+  recorded until it is fixed.
+- A hotfix sets no rules. A new product's first ones come from its brief.
+
+**What agents get.** Every design and build agent's prompt carries the business rules and
+terms, the accepted decisions, the current API versions and operations, live and in-flight capabilities, and the overview, bounded
+in size with rules first. Design knowledge is read at the governance repo's current head, not
 the feature's pin, so it is current; the constitution stays pinned.
+
+**With `selector: on`** in `knowledge.yaml` (off by default, ADR 0019), each agent gets the records its work
+needs instead of the first 12,000 characters. The rules and accepted decisions on the repos it touches and
+the APIs it changes are always there, at least by title. The rest is ranked by words and repos shared with the request,
+with a minimum for each kind. The prompt and the gate name what was left out and what couldn't be read. When
+that is the decisions or the API contracts, approving takes accepting it (recorded with the decision). If
+the decisions that bind the work don't fit even as titles, the phase stops and asks a person. The architect
+also answers for every accepted decision on a repo it changes: cited under `## Builds on`, or
+`- ADR-x doesn't apply: <why>`, which G4 shows.
 
 **The design check (before G4).** An HLD must:
 - list the ADRs it builds on in `## Builds on` (or `- None: <why>`); each must exist and be accepted,
@@ -520,6 +767,52 @@ marks superseded ones, and logs the change in the overview. People merge it.
 
 ## Product inception: from a vision to a roadmap
 
+**Its cloud accounts.** Every product runs on the installation's cloud (ADR 0010): a Valxel on Google
+Cloud builds every product on Google Cloud. So the front door doesn't ask which cloud; after the
+GitHub org it says which one and asks whether the product has its two accounts (projects on Google
+Cloud, subscriptions on Azure): one for non-production (dev and staging share its data plane) and one
+for production.
+
+**Shared or its own.** A workspace's admin sets its two **shared** accounts once (the workspace's
+Connections tab), and Valxel builds one pair of clusters there, `<workspace>-nonprod` and
+`<workspace>-prod`. When they're set, the front door asks first whether the new product shares them
+(the default, and cheapest: every product on one pair of clusters, so one pair of cluster fees, each
+product in its own namespace with its own cloud identities and network policy) or has accounts and
+clusters of its own (more isolation, for a team that pays for it). A product whose brief puts it in
+the **PHI or payments** data class never shares: the product gate records why and waits for its own
+two accounts (`runtime.cloud.placement: dedicated` in product.yaml). product.yaml says which:
+`runtime.cloud.placement` is `shared` or `dedicated`, and a sharing product's `runtime.data_planes`
+name the workspace's clusters. On AWS the shared clusters are proposed to the infrastructure repo
+under the workspace's name, once.
+
+For a product of its own, three answers:
+
+- **I have them:** the two IDs and the region, as `non-production: <id>, production: <id>, region:
+  <region>`. They become product.yaml's `runtime.cloud` at the product gate.
+- **Help me create them:** Valxel can't open cloud accounts (that takes a person, a payment method and
+  the cloud's terms), so it gives the cloud's own sign-up and create pages and the steps, including
+  grouping them under one organizational unit (AWS), folder (Google Cloud) or management group (Azure)
+  per Valxel workspace, so they share policies and one bill that shows each account's share
+  (`valxel_sdlc/cloud/onboarding.py`; also `GET /api/cloud/onboarding`), then asks for the IDs.
+- **Set them up later:** inception goes on; the product gate waits for `runtime.cloud`.
+
+The draft beside the chat has a **Cloud accounts** box with the same three things (the two IDs,
+the region, set up later) and the cloud's steps for creating them. Once the IDs are in, each account
+has its own **Connect**: it opens the connect template filled in for that account (on Google Cloud the
+project is in the command; on Azure the command selects the subscription first and sends its output
+back to Valxel through a one-time link; on AWS the page says which account to sign in to), and Valxel
+checks it by itself every few seconds until it's connected, so nothing is pasted back.
+
+Each account is then connected in **full mode** from there or from the connections page (Cloud Shell runs
+`deploy/gcp-connect` or `deploy/azure-connect`, which also makes the data plane's own identities with
+their roles, and a bucket or storage account for its state). On Google Cloud and Azure the product
+gate then **builds the two data planes itself** (`valxel_sdlc/dataplanes.py`): a Job in the tool's
+cluster runs platform-foundation's plane-builder (`tofu/stacks/product-plane-<cloud>`) acting as the
+account's `valxel-deploy` identity, with the state in the customer's account; when a plane is up the
+tool opens a pull request registering it with the control plane, and the customer delegates the
+plane's domain to the name servers it shows. `valxel environments --product <PID>` reports each
+plane and carries on. On AWS the gate still proposes cluster files to the infrastructure repo.
+
 A new product, or an existing one that never had a product-level design, starts with three
 documents, each written by an agent, checked by machine and by the critic, and revised until both
 pass (`valxel_sdlc/inception/`):
@@ -549,7 +842,7 @@ claims, each with a confidence and a source (a web page it read, the request, an
 picks the depth: `quick` (a few searches, the default), `thorough` (more alternatives, pricing,
 market size) or `own` (no searching: their own research, put in the same form). Web search runs
 where the runtime has it (Claude Code, or the Claude API's web search tool at $10 per 1,000
-searches, added to the ledger); elsewhere and in stub mode the note says nothing was searched.
+searches, added to the ledger); elsewhere and in offline mode the note says nothing was searched.
 Searches go to a search engine no BAA covers, so a PHI product's attachments stay out of a research
 call that searches. The brief then has `## Evidence` (every claim cites the note: `(E1, E3)`) and
 `## Assumptions` (`- A1: We believe ...; test: ...`); the checks and the critic hold it to both,
@@ -562,7 +855,7 @@ The product council decides twice: on the brief before any architecture is writt
 gate), then on the architecture and roadmap together (the product gate). Until the brief is
 approved every call runs as PHI, so only models under a BAA see the vision.
 
-From the command line, in stub mode by default (`--mode live` for real models):
+From the command line, in offline mode by default (`--mode live` for real models):
 
 ```bash
 valxel inception --vision vision.md --org acme-water --out out            # the brief, for the brief gate
@@ -582,8 +875,9 @@ stopping writes nothing. Approving the product gate runs setup (`valxel_sdlc/inc
 
 - creates `<org>/<prefix>governance` and opens a pull request with `product.yaml` (approver teams per
   gate, `repo_prefix`, a per-feature budget), a starter constitution, `context.md`, `CODEOWNERS`,
-  `architecture/brief.md`, `architecture/product-architecture.md`, `roadmap/goals.yaml` and one file
-  per initiative with its candidate features;
+  `architecture/brief.md`, `architecture/product-architecture.md`, `architecture/overview.md`, one
+  `architecture/decisions/` file per founding ADR, one `rules/` file per business rule in the brief, `roadmap/goals.yaml` and one file per initiative
+  with its candidate features;
 - opens a pull request on the config repo (`VALXEL_CONFIG_REPO`) adding the product to
   `config/registry.yaml` (without one, the line to add is shown);
 - lists the approver teams an org admin needs to create;
@@ -683,16 +977,22 @@ goals:
 
 The product names its sources in product.yaml, and adds no new tool by default: most outcomes are
 already business records, so `sql` reads the product's read replica; `prometheus` reads behaviour
-counters from the collector the product already runs; `posthog` is optional; `manual` needs
-nothing (the owner types the number in).
+counters (`valxel_events_total`) where the platform already keeps the product's metrics; `posthog`
+is optional; `manual` needs nothing (the owner types the number in).
 
 ```yaml
 tools:
   metrics:
     sql: {}                       # DSN: platform secret VALXEL_METRICS_DSN_<PRODUCT_ID>
-    prometheus: { url: https://prometheus.cln.example.com }   # token: VALXEL_PROMETHEUS_TOKEN_<ID>
+    prometheus: { store: platform }   # the cloud's metrics store, the product's prod plane (plane: nonprod for the other)
     min_cell: 11                  # counts 1-10 show as "under 11": fixed at 11+ for PHI, off by default otherwise
 ```
+
+`store: platform` reads what Grafana reads: on AWS through the plane account's metrics reader,
+which keeps every query to the product's own series; on Google Cloud and Azure as the account's
+`valxel-agents` identity. Where a workspace's products share Google Cloud or Azure planes nothing
+keeps one product's series from another's there, so a goal's PromQL isn't sent: read it with `sql`.
+A Prometheus of the product's own still works with `url:` (token: VALXEL_PROMETHEUS_TOKEN_<ID>).
 
 The tool only ever holds aggregates. A query is checked when it is defined: one read-only SELECT
 (or one PromQL aggregation with no `by`), filtered on `:start` and `:end`, returning one row named
@@ -700,7 +1000,7 @@ The tool only ever holds aggregates. A query is checked when it is defined: one 
 statement timeout, and a result with more than one row or any column but `value` and `n` is
 refused. PHI products follow the CMS cell-size convention: no count from 1 to 10 is shown (zero
 is); other products can switch suppression on with `min_cell`. Credentials are platform secrets, never product.yaml; PostHog isn't approved for PHI or
-payments data (config/tools.yaml). Inception writes every goal with a `manual` metric from its
+payments data (sdlc-config/config/tools.yaml). Inception writes every goal with a `manual` metric from its
 brief's measure, so a new product is measurable from day one.
 
 ```
@@ -825,7 +1125,7 @@ is a commit in the product's flag repo.
 
 **Without a flag service** a product still ships: features get no flag, a launch-group member
 waits after staging until its launch is approved (like a train), and incidents roll back instead.
-With stub delivery, products without Flipt get in-memory flags so the demo works end to end.
+With offline delivery, products without Flipt get in-memory flags so the demo works end to end.
 
 ## Production issues: incidents, hotfixes and intent changes
 
@@ -848,7 +1148,7 @@ root-cause analysis agrees with triage's suspect (`require_agreement`).
 | Sentry (internal integration: issues created or regressed, alert rules) | `POST /api/signals/sentry` | `Sentry-Hook-Signature`, HMAC with `VALXEL_SENTRY_CLIENT_SECRET` |
 | Support tickets (any tool that can post JSON) | `POST /api/signals/ticket` | `Authorization: Bearer <the product's token>` |
 | OpenChoreo alert rules (log, metric and FinOps budget rules; webhook channel without `payloadTemplate`) | `POST /api/signals/openchoreo` | channel header `Authorization: Bearer <the product's token>` |
-| CloudWatch alarms on AWS resources (each data plane's `AlarmRouting`: an EventBridge API destination) | `POST /api/signals/cloudwatch` | connection header `Authorization: Bearer <the data plane account's token>` |
+| Cloud alarms on the catalog's resources (CloudWatch, Cloud Monitoring, Azure Monitor) | none: read from each data plane's queue (`ops/alarm_queues.py`) | the tool's own identity in the account, project or subscription |
 | AWS Budgets (through an SNS topic) | `POST /api/signals/aws-budgets` | HTTPS subscription `https://valxel:$VALXEL_SIGNALS_TOKEN@<host>/api/signals/aws-budgets`; topic listed in `VALXEL_AWS_BUDGET_TOPICS` |
 | People in the web app | "Report a problem" on the Incidents page | signed-in member of the product's org |
 
@@ -856,7 +1156,7 @@ root-cause analysis agrees with triage's suspect (`require_agreement`).
 `VALXEL_SIGNALS_TOKEN`: `valxel signals-token product <id>` for a product's Alertmanager, OpenChoreo
 channel and support tool, which then raise that product's signals only (a signal for another
 product is refused with 403); `valxel signals-token account <12 digits>` for a data plane account's
-CloudWatch and Inspector destinations, which then send that account's events only. A leaked token
+Inspector destination, which then sends that account's findings only. A leaked token
 reaches one product or one account. The platform-wide token keeps working on these endpoints
 until `VALXEL_SIGNALS_TOKENS=scoped` (strict mode asks for it); AWS Budgets keep it, as their topic
 is the platform's own. Rotating `VALXEL_SIGNALS_TOKEN` rotates every derived token, and the previous
@@ -902,7 +1202,18 @@ neither PHI nor payment data: alert titles can quote exception messages, and Pag
 those products' data boundary. Sends go out in order on a background thread; throttling, server
 errors and network failures are retried for about two minutes. The incident page shows what was
 sent, and says so plainly when a product has no PagerDuty service or PagerDuty refused a page.
-Without `VALXEL_PAGERDUTY_ROUTING_KEYS` (stub mode) nothing is sent.
+Without `VALXEL_PAGERDUTY_ROUTING_KEYS` nothing is sent (offline).
+
+**No production without on-call.** G6 can't be approved for a product with no PagerDuty service in
+`VALXEL_PAGERDUTY_ROUTING_KEYS`: the approval is refused with what to add. That holds once any
+product has one, and always when the tool runs live; strict mode warns at startup when none is set.
+Offline stand-ins (stub mode, no keys) page nobody and don't hold G6.
+
+**A plane that goes quiet is an incident.** If the product's production plane stops sending
+telemetry (its collector, the exporter or the cloud's metrics store), every other alert would go
+quiet with it. The platform's Grafana sync adds a `plane-quiet` rule for every product with a
+production plane (platform-foundation docs/grafana.md); after 10 minutes with nothing scraped it
+opens a SEV2 on the product, which stays open until scrapes return.
 
 **The incident.**
 
@@ -981,7 +1292,7 @@ with each feature. A template missing one makes every repo of its role ship with
 
 | Area | Capabilities |
 | --- | --- |
-| Security | `security-scans` (Semgrep, gitleaks, SonarQube), `dependency-review`, `dependency-updates` (Dependabot with a week's cooldown), `security-policy`, `image-scan` (SBOM, Grype), `supply-chain-pins` |
+| Security | `security-scans` (Semgrep, gitleaks, Trivy IaC, SonarQube), `dependency-review`, `dependency-updates` (Dependabot with a week's cooldown), `security-policy`, `image-scan` (SBOM, Grype), `supply-chain-pins` |
 | Observability | `tracing` (OpenTelemetry), `error-reports` (Sentry or GlitchTip), `json-logs`, `post-deploy` (the stage's suite after each deploy) |
 | Audit trail | `audit` (`valxel.audit.v1` events, ids only) |
 | Business metrics | `product-events` (`valxel.events`, for goal metrics), `flags` (OpenFeature), `flag-cohorts`, `dataset-counts` |
@@ -989,8 +1300,8 @@ with each feature. A template missing one makes every repo of its role ship with
 Each template says where it implements its capabilities in `.valxel/capabilities.yaml`
 (`<capability>: <path>`). `valxel repos check` reads that file from every template in
 `platform_repos`, and checks that each path exists and contains the capability's marker. A
-template that falls behind fails the daily repo-standards run, and so does a new template that
-never caught up.
+template that falls behind fails `valxel repos check` (and the tool's daily sweep raises it), and
+so does a new template that never caught up.
 
 The tool's own rules read the same list:
 - Roles with `flags` are told to put changes behind the feature's flag.
@@ -1002,6 +1313,8 @@ The tool's own rules read the same list:
 
 ## Keeping repos on the standards
 
+A new repo starts without its template's example feature: the template lists the example's files in `.valxel/examples.yaml` (each removed, or replaced by its starting version from `.valxel/start/`), the provision step applies it before naming the component, and `valxel repos check` reports a list that names a file the template no longer has. The template keeps its example, so its own checks have something to exercise.
+
 The provision step applies the standards to repos it creates; `valxel repos` keeps every managed
 repo on them afterwards, including ones created by hand:
 
@@ -1012,7 +1325,7 @@ valxel repos check --repo acme-clinic/cln-governance --json
 ```
 
 **Managed files.** Every repo carries the platform's `.github/workflows/security.yml` (Semgrep,
-gitleaks and, optionally, SonarQube) and `.github/scripts/report.py` (how CI posts test results
+gitleaks, Trivy's infrastructure-code scan and, optionally, SonarQube) and `.github/scripts/report.py` (how CI posts test results
 and coverage of new code), and governance repos `.github/workflows/secrets.yml` (gitleaks only).
 The copies live in `src/valxel_sdlc/standard_files/`; a repo whose copy differs, or a template
 that lacks it, gets a pull request from `apply`.
@@ -1040,14 +1353,70 @@ but no required checks; templates are marked as templates and require their role
 | --- | --- |
 | A repo whose visibility differs from the standard (public) | Visibility changes are a person's decision |
 | Missing CODEOWNERS, `dependabot.yml`, `SECURITY.md` | Files arrive through pull requests, like any change |
-| A managed workflow that differs (`managed_files` in `config/repos.yaml`) | `apply` opens a pull request with the platform's copy; it's fixed when that merges |
+| A managed file that differs (`managed_files` in `config/repos.yaml`: the workflows, and per role the platform code in the component's package, like a Python component's `flags.py` and `errors.py`) | `apply` opens a pull request with the platform's copy; the tool merges it by itself when it's exactly that copy (below) |
+| Two versions of the platform library (`valxel-py`) across one product's repos | `valxel repos check` reports each repo's pin; a person aligns them, since an upgrade can change behavior |
 | Secret scanning and CodeQL on a private repo without GitHub Advanced Security | They're paid features; the report says which repos need them. Until then CodeQL is not a required check and there's no code-scanning merge rule, so pull requests aren't blocked by a check that never runs |
 
-The `repo-standards` workflow runs the check daily and fails when a repo drifts; run it by hand
-with `apply` to fix. It needs the platform's GitHub App installed in every org with administration
-rights (secrets `VALXEL_GITHUB_APP_ID`, `VALXEL_GITHUB_APP_PRIVATE_KEY`); the App also needs
-organization custom properties (admin) to define `valxel_managed`, `valxel_product` and
-`valxel_data_class`.
+**The tool keeps repos on the standards itself** (`standards_upkeep.py`), so nobody has to run
+`apply` day to day:
+
+- **When something changes.** The Provisioning App hears GitHub's `repository_ruleset`,
+  `branch_protection_rule` and `repository` events (it has the administration read GitHub wants
+  for them) and the tool asks for that repo to be reconciled. A daily sweep asks for every managed
+  repo, for anything no event announced, and the daily gates-rule check asks too when a lane repo
+  stops requiring `valxel/gates`.
+- **Who fixes it.** The provisioning worker (security S4): the request names only the repo, and the
+  worker applies what `config/repos.yaml` says, as `apply` would. Settings, security features,
+  rulesets, team access, topics and properties are put back; managed files come back by pull
+  request; the table's other rows stay a person's.
+- **Every fix is told.** An audit record (`repo.standards_restored`) and a sev2 security signal for
+  the repo's product when a rule, team or security setting changed (sev3 otherwise), saying what
+  was put back and pointing at the repo's audit log for who changed it. Drift only a person can
+  fix is a signal too. The signal resolves once the repo is back on the standards.
+- **Managed-files pull requests merge without a person** when they're exactly the platform's copy:
+  opened by the tool's GitHub App from a `valxel/managed-files-*` branch in the repo, changing only
+  the paths the standards manage there, each file byte for byte the platform's copy at the commit
+  checked. The tool posts `valxel/gates` on that commit (pending while CI runs, failure when it
+  isn't an exact match), and once CI is green the provisioning worker checks again and merges that
+  commit only: a push after the check needs a new check. Each merge is an audit record
+  (`repo.managed_files_merged`) with the commit, the files and the tool version they came from:
+  the person who approved the change is on that version's pull request in agentic-sdlc. A
+  workspace turns it off with `upkeep.managed_files.auto_merge: false` in its governance;
+  `VALXEL_MANAGED_FILES_AUTO_MERGE=off` pauses it everywhere. Those pull requests then wait for a
+  person.
+
+**A month's automatic merges** are listed for the product's people (`GET /api/standards/merges?product_id=…&month=YYYY-MM`,
+last month by default), and one of its security approvers signs them off once they've looked
+(`POST /api/standards/merges/sign-off`, recorded in the audit trail).
+
+**Break-glass, when a pull request has to merge and a required check can't pass** (its runner is
+down, an outage needs a fix in now). There's no standing admin bypass to reach for; instead:
+
+1. A member of the product asks, for one pull request, saying why: `POST /api/break-glass` with
+   `{"repo", "number", "reason"}`.
+2. One of the product's security approvers (G5's if it names none) approves it within a day:
+   `POST /api/break-glass/<id>/approve`. Not the person who asked, and not the pull request's
+   author; a sign-in from the last 4 hours, checked with GitHub as for any gate.
+3. The provisioning side checks again (two different people, approved within the hour, the pull
+   request still on the commit both saw), lets the tool's own GitHub App bypass the ruleset only
+   for the merge, merges that commit, and puts the ruleset back as the standards say.
+
+Each step is in the audit trail, and the product gets a sev2 security signal naming both people
+and the reason, to check afterwards what the skipped checks would have caught. A platform repo
+can drop GitHub's admin bypass with `admin_bypass: none` in `platform_repos`; the tool's own repos
+use GitHub's fallback (a named break-glass team on the ruleset) until there are two maintainers
+to approve each other.
+
+**Each product org's default ruleset.** In every org that holds a product's repos, add an org
+ruleset for all repositories' default branch: restrict deletions, block force pushes, require a
+pull request (0 approvals), with only the Provisioning App on its bypass list (it writes CODEOWNERS
+to a new repo's `main` before that repo's own ruleset exists). Then a repo is protected from the
+moment it's created, whoever creates it.
+
+The `repo-standards` workflow runs `check` or `apply` by hand: for a first apply, or when the tool
+isn't running. It needs the platform's GitHub App installed in every org with administration rights
+(secrets `VALXEL_GITHUB_APP_ID`, `VALXEL_GITHUB_APP_PRIVATE_KEY`); the App also needs organization
+custom properties (admin) to define `valxel_managed`, `valxel_product` and `valxel_data_class`.
 
 ## Delivery: GitHub and OpenChoreo
 
@@ -1065,7 +1434,7 @@ join ─ provision ─ plan ─ build ─ ci_wait ─ cs_env ─ cs_build_wait �
 | Build | A change note per task (`.valxel/changes/<feature>/<task>.md`) on `feature/<id>`; one PR per repo, found again by branch on retries; posts `valxel/gates` pending on each PR | |
 | ci_wait | Waits until every check run and status on each PR head is green (except the tool's own `valxel/` and `openchoreo/` statuses) | |
 | cs_env … cs_wait | Asks each repo to run its dev-stage suites, and the acceptance repo its tests, against the PR heads | Creates `cs-<feature>` on the dev data plane, builds each PR head, binds the builds and the feature's managed services there, waits until ready |
-| merge_train | Deletes the change set's environment. Posts `valxel/gates` success (naming the gates approved), then merges exactly the commit the gates saw, in dependency order (libraries, providers, consumers); branch protection still applies. An abort posts `valxel/gates` failure | Triggers a WorkflowRun on each merge commit; shared-lane repos publish packages instead |
+| merge_train | First checks every pull request in the change set: still open, at the commit the gates saw, free of conflicts and green. If any isn't, nothing merges and the feature stops with the reason until a person resumes it. Deletes the change set's environment. Posts `valxel/gates` success (naming the gates approved), then merges exactly the commit the gates saw, in dependency order (libraries, providers, consumers); branch protection still applies. An abort posts `valxel/gates` failure | Triggers a WorkflowRun on each merge commit; shared-lane repos publish packages instead |
 | build_wait | Posts `openchoreo/build` on the merge commit | Waits for the WorkflowRuns |
 | deploy and wait | Posts `openchoreo/dev`, `openchoreo/staging`, `openchoreo/production` | Binds the latest release to the first environment, then promotes the same release; waits until each ReleaseBinding is ready |
 
@@ -1146,6 +1515,39 @@ or the failure is outside what the feature changed (a managed service, the platf
 the build's escalation before merge, the release managers or security approvers after it. Every try
 is an `auto_fix` event with the failures, so the decision shows what the agents already tried.
 
+**Triage before the fix loop** (`ops/test_triage.py`). A failure in the change set's environment,
+dev or staging is triaged before anyone fixes it. The default is that it's the feature's code; the
+environment is blamed only on positive evidence:
+
+| Cause | Evidence | Goes to |
+|---|---|---|
+| Environment | Platform or dependency alerts in that environment while the stage ran, or every failure is an infrastructure error (connection refused, DNS, TLS, timeouts, 502/503/504, quotas, pods that won't start) | Release managers |
+| Plan | A criterion failed that no task covers | Release managers, who can send it back to the plan |
+| Design | Each repo's own unit and contract tests pass, but a criterion spanning repos fails where they meet; or only performance failed | Release managers, who can send it back to the architecture (G4 again) |
+| Code | The failure points at repos the feature changes | The coders, as before |
+| Unknown | Nothing the feature changed is named, and the environment looks healthy | Release managers |
+
+**OpenChoreo's root-cause analysis.** When the rules say environment, design or unknown, triage
+asks OpenChoreo's SRE agent about the environment the stage ran in (the failing component, the
+stage's window), where the product's remediation policy lets its telemetry go to the agent's
+provider, the same rule as incidents. The stage waits for the report (the policy's sev3 wait,
+10 minutes by default). A root cause in one component the feature changed makes it code, for that
+repo's coders only; in two, design; in nothing the feature changed, the environment, with high
+confidence. If the environment's alerts and the analysis disagree, people decide with both. A report
+that times out, fails or isn't allowed leaves the rules' answer, and the evidence says why. The
+report's text reaches agents only inside an untrusted block. A triage is kept per attempt, so a
+resumed stage never asks twice or changes its answer.
+
+The release managers see the cause, its confidence and its evidence. Beside carry on, retry and
+stop, they can send it back to the architecture (`redesign`), the plan (`replan`) or the coders
+anyway (`fix`). Each triage is kept on the feature (`triage`), with the decision taken.
+
+**Signals from non-production environments** (`env` dev, development, staging, stage, test, qa,
+preview, or a change set's `cs-…`) don't open incidents or page on-call; any other label, or none,
+counts as production, so a mislabelled production alert still pages. They go to that environment's health record, which triage reads.
+An error-tracker issue (Sentry, GlitchTip) that the new build raised in an environment, tagged with
+its release or commit, fails the stage like a failed test, even when every test passed.
+
 Agents bind only dev and staging (VX-3). Production is bound after G6, recorded under the
 approver's name, and OpenChoreo's own authorization is the backstop.
 
@@ -1155,14 +1557,15 @@ approver's name, and OpenChoreo's own authorization is the backstop.
 runtime:
   openchoreo_project: farm
   pipeline: [dev, staging, production]   # OpenChoreo environment names, first to last
-  namespace: valxel                      # optional; defaults to config/tools.yaml
+  namespace: valxel                      # optional; defaults to sdlc-config/config/tools.yaml
   components:                            # optional; defaults to the repo name
     acme-farm/farm-mobile: field-app
 ```
 
 **Going live** (`VALXEL_DELIVERY=live`):
 1. Grant the GitHub App, in each product org: contents, pull requests and commit statuses
-   (write), checks (read). Subscribe it to check runs, check suites, statuses and pull requests,
+   (write), checks (read). Subscribe it to check runs, check suites, statuses, pull requests
+   and pull request reviews,
    with the webhook URL `<VALXEL_PUBLIC_URL>/api/webhooks/github` and `VALXEL_GITHUB_WEBHOOK_SECRET`.
 2. In OpenChoreo, give the confidential service client (`service_mcp_client` by default) a role
    that can trigger workflow runs, manage release bindings and create, list and delete
@@ -1170,7 +1573,7 @@ runtime:
    `VALXEL_OPENCHOREO_MCP_URL` (`<api host>/mcp`), `VALXEL_OPENCHOREO_TOKEN_URL` and
    `VALXEL_OPENCHOREO_CLIENT_SECRET`.
 3. Create each product's OpenChoreo project, components and deployment pipeline to match
-   `runtime`. Try a sandbox product first: with stub agents, the change notes alone make real PRs.
+   `runtime`. Try a sandbox product first: in offline mode, the change notes alone make real PRs.
 
 The adapters match tool and argument names against OpenChoreo's published tool schemas, and
 the startup check names any missing setting.
@@ -1183,6 +1586,10 @@ developer, a hotfix, Renovate. The build reviewer checks a coder's change agains
 design; this one sees only the diff, the base branch's copy of each changed file and the product's
 constitution, so a design that missed something doesn't take it along.
 
+It's off until the tool's operator switches it on (`VALXEL_INDEPENDENT_REVIEW=on`, or
+`tool.independentReview: true` in the Helm chart). Off, pull requests get no review and no
+`independent-review` status, so don't make that status required in a ruleset until it's on.
+
 - The tool's GitHub App starts it from the pull-request webhook; nothing is installed in the repo
   and the customer gives no model key. The call goes through the LLM gateway under the product's
   data-class rule, and its cost is in the product's spend (role `independent_reviewer`, Sonnet).
@@ -1190,6 +1597,10 @@ constitution, so a design that missed something doesn't take it along.
   fails on any blocking finding, and on any major one when the change touches high-risk paths (the
   defaults, plus the product's `high_risk_paths`). Require it in the product's ruleset to make it
   a merge gate.
+- Not reviewed isn't passed: a file the agent couldn't read (past its 120,000-character diff limit,
+  or too large for GitHub to show) fails the status as **Incomplete**, naming the files. Split the
+  change, or have a person review those files. Renames, deletions, empty files and binaries don't
+  count. An incomplete review counts as neither a catch nor a false alarm below.
 - Everything from the PR goes in as untrusted text; a fork's PR isn't reviewed by the agent and
   asks for a maintainer.
 - The feature page shows each PR's review, and G5 shows them beside the build reviewer's.
@@ -1228,8 +1639,8 @@ SAMM and NIST SSDF practices:
 | Pull request | Code scanning (SAST) | CodeQL, plus Semgrep from the managed `security.yml` (SARIF) | GitHub code scanning | Required, blocks high and above |
 | Pull request | Dependency review (SCA) | GitHub dependency review, Dependabot | Dependency diff of the PR | Required, blocks high (general may relax to critical) |
 | Pull request | Secret scanning | GitHub secret scanning with push protection | Secret-scanning alerts | Required, any exposed secret blocks |
-| Pull request | Infrastructure as code | Trivy or Checkov (SARIF) | GitHub code scanning | Optional, blocks high |
-| Pull request | Secrets in the history | gitleaks, from the managed `security.yml` (our own secret formats too) | Check runs `gitleaks*` | Optional until every repo carries it; any finding blocks |
+| Pull request | Infrastructure as code | Trivy misconfiguration scan from the managed `security.yml`, or Checkov (SARIF, category `iac`) | GitHub code scanning | Required, blocks high |
+| Pull request | Secrets in the history | gitleaks, from the managed `security.yml` (our own secret formats too) | Check runs `gitleaks*` | Required; any finding blocks |
 | Pull request | Lint | The template's lint job | Check runs `lint*` | Optional; required where a product says so |
 | Pull request | Coverage of new code | diff-cover on the unit job's coverage report, posted by the managed `report.py` | Status `code-quality / new code` | Required, 80% of the changed lines; the status names the untested ones for the coder |
 | Pull request | SonarQube | SonarQube's quality gate on new code, from `security.yml` | SonarQube's API (`quality/sonar.py`) | Optional; a failed gate blocks once a product requires it, and its issues go to the coder |
@@ -1284,7 +1695,7 @@ quality:
     block_on: high
 ```
 
-In stub delivery mode every suite passes with sample numbers; tests inject results through
+With offline delivery every suite passes with sample numbers; tests inject results through
 `services.quality.sources["stub"].results`.
 
 ### After merge: findings on the default branch (scan upkeep)
@@ -1408,6 +1819,92 @@ environment:
 | Production | the alert opens or joins an incident for the component |
 | Any other | kept on the alarm board for an hour (OpenChoreo never says an alert cleared); G6 shows it if it is on a component the feature changes |
 
+## Targets, alerts and dashboards: decided at G4
+
+Every component a design touches that runs code gets an observability plan at G4
+([ADR 0013](adr/0013-observability-plan-at-g4.md)): an availability target, a latency budget, the
+alerts those mean, and a dashboard template: an entry in the platform's catalog for its kind of
+component (its panels, alert rules and default targets). This is not the component template it was
+generated from (the `template-*` repo), which decides the metrics it publishes. Libraries, mobile apps and the acceptance suite don't.
+The tool proposes one of three for each component, and says why:
+
+| Proposal | When |
+| --- | --- |
+| **Keep** | The component is already in the product's `runtime/observability.yaml`: its dashboard template and targets carry over |
+| **Reuse** | A dashboard template in the platform's catalog (`platform/observability.yaml` in sdlc-governance) fits its repo role |
+| **New dashboard template** | None fits: a draft from the HTTP service one, used for that component until the platform adds it to the catalog |
+
+Targets start from the product's availability tier (tier 1: 99.95%, tier 2: 99.9%, tier 3: 99.5%)
+and the component's kind (500 ms for an API, 5 s for a worker's attempt, 60 s for an agent's run).
+The architect can pick another dashboard template that fits the role, and change the targets (availability
+90% to 99.99%, latency 10 ms to 10 minutes); the API refuses anything else. The page shows the
+alerts a target means as it is edited.
+
+Alerts are on how fast the month's error budget is spent, each over a long and a short window so
+they stop soon after the problem does:
+
+| Alert | Fires when | Severity |
+| --- | --- | --- |
+| Fast burn | errors at 14.4 times the budget's rate over 1 h and 5 min | critical: the tool acts, and pages on-call if it can't |
+| Medium burn | 6 times over 6 h and 30 min | high: an incident |
+| Slow burn | 1 time over 3 days and 6 h | warning: a ticket |
+| At capacity | pods reporting metrics at the approved maximum for 15 min | warning |
+
+At 99.9%, fast burn means more than 1.44% of requests failing. A scheduled job has no request
+ratio: the platform's job rules above watch it.
+
+Approving G4 opens one pull request to the product's governance repo, labelled `observability`:
+`runtime/observability.yaml` (each component's dashboard template, version and targets),
+`runtime/observability/dashboard.json` (a Grafana dashboard, a row per component) and
+`runtime/observability/alerts.yaml` (Prometheus-style rules labelled `valxel_product` and
+`component`). The product owners and architects review it like capacity. The same approval opens a
+pull request to the platform repo with the dashboard and the rules in the product's file there:
+once it merges, the product's Grafana shows the dashboard in its Product folder, beside the
+platform's HTTP dashboard, and runs the rules on production: a fast burn every minute, a medium
+one every 5 minutes, a slow one every 30, each reading a few summary series per component. Their alerts reach the
+tool's incident flow like any other signal, with the product's own signals token. If the pull
+request can't be opened, the feature goes on and an event says why. A feature stopped after G4
+leaves its pull request open: close it.
+
+The queries read what the component templates publish: `http_server_requests_seconds` and, for event
+workers, `spring_kafka_listener_seconds`, by `component` (and on the dashboard the environment you
+pick). A latency budget is one of the bucket boundaries every component template measures in: 5, 10, 25, 50,
+100, 250, 500, 1000, 2500, 5000 or 10000 ms. An agent's row adds its runs and review decisions, a
+worker's its outcomes and dead letters, and every row the product events its goals count. A
+platform whose metrics are named otherwise sets `queries` on its dashboard templates.
+
+**The postmortem.** The ops agent drafts it once the incident is quiet, with four sections:
+Timeline, Cause, What we did, Follow-ups. It's checked like a design: first against the incident's
+record (no feature the incident didn't name, no rollback or flag off the record doesn't show), once
+rewritten if that fails, then by a critic for being blameless, a cause the evidence supports (or
+"unknown"), and follow-ups that address the cause. On-call sees the result above the draft at the
+close gate. On-call also says what broke: a deploy, a feature behind a flag, a dependency, capacity,
+configuration, data, cost, or not known. The tool preselects its guess from what fixed it. The tag
+heads the postmortem file (`Kind: ...`, marked when it's the tool's guess left unchanged), and the
+incidents page counts closed incidents by it, so a product's recurring kind of failure shows.
+
+**Tuning from production.** The targets are a starting point. When on-call closes an incident,
+the postmortem asks about the alerts: was each SLO alert that fired useful or noise, and should an
+alert have caught it on a component that raised none? Once a month (sooner after a noise or missed
+answer) the tool reads each component's last 28 days in production through the OpenChoreo observer,
+applies the rules in [ADR 0013](adr/0013-observability-plan-at-g4.md) (noise three times, an
+error budget spent two months running, an incident no alert caught, far better than its target, a
+latency budget out of line with what it does), and opens one pull request to the product's
+`runtime/observability.yaml` with each change and its evidence. Nothing changes until it merges.
+Dashboard template defaults that products keep moving the same way, and drafts running in production, go to
+the platform team as a pull request to sdlc-governance's catalog.
+
+**Review now.** Operate › Support shows each product's monitoring targets and its last tuning
+review. The product's owners and architects (its G0, G1 and G4 approvers) can run the review there
+at any time with **Review now** (`POST /api/products/{id}/observability/review`): it reads the same
+28 days and opens the same kind of pull request, noting who asked. It runs at most once in ten
+minutes per product.
+
+At G6, the evidence lists each changed component's plan, and whether the OpenChoreo observer saw
+HTTP traffic for it in staging over the last day. A component with none goes under "Worth a look":
+nothing exercised it, or its metrics aren't named as its template expects, so its dashboard would be
+empty. It doesn't hold the release.
+
 ## AWS services: alarms
 
 OpenChoreo's observability plane watches components: their logs, CPU and memory, HTTP traffic and
@@ -1422,9 +1919,14 @@ sides:
   (`/api/signals/openchoreo`).
 - **From the service.** Every resource comes with its catalog type's standard CloudWatch alarms
   (platform catalog `alarms`, built by the Compositions in `valxel-platform/platform-resources`).
-  Each data plane's `AlarmRouting` sends their state changes through EventBridge to
-  `/api/signals/cloudwatch`. An alarm's description says whose it is (product, feature, resource,
-  environment, the components that use it, severity).
+  Each data plane puts their state changes in a queue in its own account, project or
+  subscription, made when the tool builds the plane, and the tool reads it every 30 seconds with
+  the identity it already has there (`ops/alarm_queues.py`): on AWS an SQS queue the plane's
+  `AlarmRouting` fills, on Google Cloud the Pub/Sub topic that is the plane's notification channel,
+  on Azure the event hub the plane's action group publishes to. No credential of ours is kept in a
+  plane, and an alarm raised while the tool is down waits for it (7 to 14 days). An alarm counts
+  only if it names the account it came from and a product that runs there. Its description says
+  whose it is (product, feature, resource, environment, the components that use it, severity).
 
 | Where the alarm is | What happens |
 | --- | --- |
@@ -1433,6 +1935,18 @@ sides:
 
 G4 shows the alarms each AWS service comes with. Alarms are named with the data plane's prefix, so
 EventBridge sends only Valxel's; other alarms in the account are ignored.
+
+## Uptime checks: can people reach the product?
+
+Every product with a BFF (its only way in from outside) gets an `uptime-check` Resource, planned
+with the first design after the BFF exists and bound like any Resource (T-190). Once the BFF is
+deployed in an environment the tool sets the check's address there, the BFF's `/auth/me` (it answers
+200 signed in or not), and the cloud's own checker requests it from several places on the internet:
+a Route 53 health check on AWS, a Cloud Monitoring uptime check on Google Cloud, an Application
+Insights standard test on Azure. When it fails from outside (DNS, an expired certificate, the
+gateway, the BFF itself) its sev1 `unreachable` alarm reaches the tool like every catalog alarm: an
+incident in production, the alarm board elsewhere. The tool never probes a product itself, so a
+private gateway or an IP allowlist doesn't make it fail.
 
 ## Gradual releases
 
@@ -1512,7 +2026,7 @@ group, held to its riskiest feature's bake time, and every flag widens together.
 off, or whose users fail more (only that flag is turned off), stops the launch for the release
 managers: start again, leave it as it is, or cancel it, which turns all its flags off. The
 release's record says shipped once every flag is on for everyone. Store apps keep their stores'
-staged rollout. Stub delivery compresses bake times, as it does deployments.
+staged rollout. Offline delivery compresses bake times, as it does deployments.
 
 ## Change management: every production change, and looking back
 
@@ -1595,7 +2109,7 @@ environment (`GET /api/inventory/<product>/history`) to show the trend.
 ### Agent context: how full it gets
 
 Every ledger record also carries the agent session it belongs to (Claude Code's session id, Codex's
-thread) and how it started, the model's context window (`context_windows` in `config/models.yaml`),
+thread) and how it started, the model's context window (`context_windows` in `sdlc-config/config/models.yaml`),
 how full the context got (the largest prompt any one call in the session sent, by the vendor's
 count) and an estimate of each prompt layer's size. `valxel usage context [--product P] [--weeks N]`
 and `GET /api/usage/context?product_id=P` group them by week, role and model: average, 90th
@@ -1604,13 +2118,42 @@ These numbers set the caps on prompt layers and the rule for resuming sessions (
 agent context and session management"). A model with no window in config shows as unknown, and
 strict mode warns about it. Codex reports usage per turn, so its fill is an upper bound.
 
-**Caps per prompt layer.** `context_caps` in `config/models.yaml` caps the role's skills (L2,
+**Caps per prompt layer.** `context_caps` in `sdlc-config/config/models.yaml` caps the role's skills (L2,
 15k tokens), the constitutions (L3, 8k), the product context (L4, 10k) and the feature context (L5,
 25k). A layer over its cap is cut at a heading, keeping what comes first, and ends with a note
 naming what was left out: nothing is cut silently, and the cut is the same every time, so the
 prompt still caches. The size check counts 3.5 characters a token, so it errs toward cutting early.
 In live mode the tool won't start if a role's model can't hold the capped layers plus `reserve`
 (64k tokens for the task and the reply).
+
+**Past those caps, when the model has room** (`adaptive_context` in the same file; off by default, and it needs
+the knowledge `selector` on). For each role it names, L4 may grow to that role's `l4` and the product's record
+to its `knowledge`, both in tokens. The tightest of these holds it:
+
+1. **the role's limits**;
+2. **the window:** the smallest one among the role's model, its fallbacks and the critics, less `reserve` and
+   what the other layers really take. So a layer that isn't full lends its room, and `reserve` is never used;
+3. **the money:** the extra tokens may cost at most `cost_share` (5% by default) of what the session may spend,
+   which is the role's `max_call_usd` or what's left of the feature's budget, whichever is less;
+4. **a model with no window or no price in config** gets exactly the fixed budgets.
+
+A product's data class still decides which providers may run the role, and so which windows count. The record
+takes only room the product's context.md leaves, unless the decisions that bind the work need more. If they
+don't fit even then, the phase asks a person before any agent runs.
+
+| Example (1M windows, 5% share, list prices of October 2026) | Architect | Coder |
+| --- | --- | --- |
+| Model and session cap | Opus 5.5, 40 turns, $12 | Sonnet 5.5, 80 turns, $15 |
+| One extra token: written to the cache once, read on every later turn | $15.80 per million | $11.90 per million |
+| What the money allows | 37,974 tokens | 63,025 tokens |
+| Its limits | `l4: 30000, knowledge: 20000` | `l4: 16000, knowledge: 9000` |
+| L4, from a fixed 10,000 | 30,000 | 16,000 |
+| With $0.50 left in the feature | 11,582 | 12,100 |
+
+The coder's row counts its fallbacks too, so give each one a window and a price or the coder keeps the fixed
+budgets. `valxel_knowledge_selections.budget` keeps, for each call, the tokens first allocated (`initial`), the
+allocation the selection was made for (`effective`, more when what binds the work needed it) and those `used`,
+the window and what held it, and for a phase that stopped, `escalated`. It never keeps content.
 
 **Each build task gets its own feature context.** The planner tags each task with the criteria
 (`acs`), decisions (`adrs`), files and screens it covers. A coder or reviewer then sees:
@@ -1742,13 +2285,18 @@ A role is worth a generator once it has at least 10 coder tasks and scaffolding 
 of the lines added. Lines stand in for tokens, so "tokens a generator would save" is an
 estimate. Build generators only for roles the report marks.
 
-## AWS services (VX-19)
+## Cloud services (VX-19)
 
-Features that need a managed service get it from the platform's AWS catalog
-(`platform/aws-resources.yaml` in sdlc-governance): DynamoDB, Kinesis, SQS, S3, SNS, and RDS
-PostgreSQL and ElastiCache Valkey through OpenChoreo's Crossplane provisioner. Each type is an
-OpenChoreo ClusterResourceType backed by a Crossplane Composition in `valxel-platform/platform-resources`,
-with encryption, private access, backups and tags built in. People approve; agents do the rest:
+Features that need a managed service get it from the platform's catalog (`platform/catalog.yaml`
+in sdlc-governance), by neutral type: `key-value-table`, `event-stream`, `queue`, `object-bucket`,
+`topic`, `postgres` and `cache`. Each type names the service behind it on each cloud (ADR 0010):
+on AWS DynamoDB, Kinesis, SQS, S3, SNS, and RDS PostgreSQL and ElastiCache Valkey through
+OpenChoreo's Crossplane provisioner; on Google Cloud Firestore, Pub/Sub, Cloud Storage and Cloud
+SQL for PostgreSQL (Memorystore to follow; Cloud SQL has no `paused` size). The architect sees only the installation's cloud's services
+and prices. The version 1 names (`dynamodb-table`, `sqs-queue`...) still read as aliases, and a
+resource made under one keeps it. Each type is an OpenChoreo ClusterResourceType backed by a
+Crossplane Composition per cloud in `valxel-platform/platform-resources`, with encryption, private
+access, backups and tags (labels on Google Cloud) built in. People approve; agents do the rest:
 
 | Step | Who | What |
 | --- | --- | --- |
@@ -1767,8 +2315,13 @@ with encryption, private access, backups and tags built in. People approve; agen
   reads, writes: farm-field-worker
 ```
 
-A product runs AWS from `runtime.aws` in its `product.yaml`: a region allowed for its data class
-and one account per environment. The pipeline never deletes a resource; changing a key or a
+A product names its cloud in `runtime.cloud` in its `product.yaml` (ADR 0010): `provider: aws`,
+a region allowed for its data class and one account per environment. It must be the cloud the
+installation runs on (`VALXEL_CLOUD`). The older `runtime.aws` (region and accounts) still reads as
+`provider: aws`. On Google Cloud, `security_findings: true` sends Security Command Center's high and
+critical findings in the product's projects to the tool, through each plane's alarm topic; set it once
+Security Command Center is on in those projects (the plane's apply fails without it). On AWS the
+plane's alarm routing always takes Inspector's and GuardDuty's findings, when those are on. The pipeline never deletes a resource; changing a key or a
 queue's ordering replaces stored data, so the design check refuses it and a person does it.
 
 ## Store apps (VX-18)
@@ -1798,10 +2351,14 @@ minimum passes every version that used the old shape.
 
 ## Acceptance tests across repos
 
-Each repo tests itself (unit, contract, its own post-deploy suites). A feature that changes two or
-more runtime repos is also tested **end to end, across repos**, from the product's acceptance repo
-(role `acceptance`, one per product, from `valxel-platform/template-acceptance`: Playwright Test in
-TypeScript). Add it to the product's `repos:` to turn this on.
+Each repo tests itself (unit, contract, its own post-deploy suites). A feature is also tested **end
+to end**, from the product's acceptance repo (role `acceptance`, one per product, from
+`valxel-platform/template-acceptance`: Playwright Test in TypeScript), even when it changes a single
+runtime repo; an express change only when it spans two or more. Add the repo to the product's
+`repos:` to turn this on; `quality.acceptance.min_repos` in `product.yaml` sets another threshold.
+A product without an acceptance repo gets no end-to-end tests: only each repo's own suites, run
+after its deploy. Add one for any product whose features users rely on; running them from the app's
+own repo when there's no acceptance repo is planned, not built.
 
 - **Backend and frontend.** The `api` project tests through the components' APIs and events (no
   browser): command, then read the result back once the event workers have applied it; events a
@@ -1823,6 +2380,23 @@ TypeScript). Add it to the product's `repos:` to turn this on.
   component's URL, the feature's flag on for test users, and a selection: the feature's tests,
   every test that reaches a changed component, plus `@critical` journeys in staging. The full
   regression runs nightly and before release trains, not per feature.
+- **Critical journeys are the product owners' call.** The journeys the product can't work without
+  are listed in `product.yaml`, changed by a pull request the product owners approve:
+
+  ```yaml
+  quality:
+    acceptance:
+      critical_journeys:
+        - { id: checkin, name: A patient checks in }
+        - { id: chart, name: Staff open a patient's chart }
+  ```
+
+  The spec marks a criterion critical (`- AC-2 (G1, critical): ...`) and the product owners
+  confirm it at G2. Its plan line names the journey it proves (`critical: chart`, one from the list
+  when there is one), and the coder tags the test `@critical @journey-chart`. A plan can't mark a
+  test critical for a criterion the spec doesn't, so the staging run stays small.
+  `valxel acceptance review` lists listed journeys no `@critical` test proves, and `@critical` tests
+  that prove no listed journey.
 - **Every criterion needs a passing test.** The run posts `acceptance / <feature> / <stage>` with a
   line per criterion; the `acceptance` and `acceptance-staging` suites (config/quality.yaml) fail
   the stage for any criterion that failed or has no test, and G6 shows each criterion's result.
@@ -1845,7 +2419,7 @@ which Backstage doesn't model (`valxel_sdlc/catalog_info.py`).
 ## Diagrams and work tracking
 
 Each product chooses its tools in `<product>-governance/product.yaml`. The tools org runs the connections
-and holds the credentials (`config/tools.yaml`), and limits which tools may receive content from
+and holds the credentials (`sdlc-config/config/tools.yaml`), and limits which tools may receive content from
 each data class:
 
 ```yaml
@@ -1917,7 +2491,7 @@ in the tracker though done here, or renamed. The G6 packet lists it; by default 
 
 Adapters resolve tool and argument names from each server's published tool schemas, so they keep
 working when a server renames a parameter. Without credentials a provider runs as an offline
-stand-in, and `/api/products` reports `mode: stub`. Unattended agents can't complete an OAuth
+stand-in, and `/api/products` reports it as offline (`mode: stub`). Unattended agents can't complete an OAuth
 consent screen, so each server needs an API key or token issued to a service account.
 
 ## Performance tests
@@ -2061,6 +2635,16 @@ least one test case, and each case says how it will be checked:
 - TC-4 (AC-1, edge): storage full -> manual: needs a full device
 ```
 
+**Levels.** A case can say where it runs, after its kind: `- TC-4 (AC-2, happy, integration): ...`.
+A repo's own test is `unit` (the default), `contract` or `integration`; `acceptance`, `suite` and
+`manual` follow the test reference, and a level that doesn't fit it is a finding. The architect's
+design decides the integration tests: every event in the HLD's `## Events`, and every call in
+`## Endpoints` to or from a repo the feature changes, needs a case at level `integration` or
+`acceptance` that names it (the event type, or both components). The plan's critic judges the test
+design too (`valxel:test-design-critic`): failure paths beside the happy one, each case at the level
+where its fault would show, critical journeys tested the way a person takes them, and no behaviour
+asserted at three levels.
+
 **In the build.** Each coder gets its task's test cases and must write each test under exactly the
 planned name. The engine looks for it on the branch; a missing test sends the task back to its
 coder, and the evaluator reports it if it is still missing. A case's status is `passed` (its PR
@@ -2106,7 +2690,7 @@ lesson is proposed when:
   diff, are the evidence);
 - the same phase was sent back for the same reason on 3 features (`lessons.REPEAT_FEATURES`).
 
-The knowledge agent turns the correction into one instruction (in stub mode a fixed rule does) and
+The knowledge agent turns the correction into one instruction (in offline mode a fixed rule does) and
 the tool opens a pull request in the product's governance repo with one file per lesson:
 
 ```yaml
@@ -2124,3 +2708,40 @@ lessons with `check: true` join the critic's checklist (a document that ignores 
 automatically, before a person sees it). The **Lessons** page lists lessons in use and proposals
 waiting for review, with their pull requests (`GET /api/products/{id}/lessons`). Over the API, any
 decision takes `remember: true` and `lesson`, and a hand-back takes `artifact_content`.
+
+**When the agent lacked a record.** With the selector on (ADR 0019), a correction can be about a rule,
+decision or contract that was left out for space, or shown by title only. The lesson then has `cause: context`
+and isn't taught as an instruction. It names the records:
+
+```yaml
+cause: context
+needs: [ADR-CLN-0007]                   # what the agent wasn't given in full
+when: Give customers their money back   # the request it was missing from; empty covers every request
+```
+
+Once it's merged, agents of that phase see those records before others when a request uses more than half
+of the words of `when`, so wording that misses a record once finds it the next time. Naming the record's id in your feedback is the
+surest way to get one. It changes the order only: a record is never made binding, and one that was
+superseded stays that way. If the record you needed doesn't exist, no lesson can show it: write the rule
+or decision.
+
+## What a change affects, and what another domain knows
+
+**Projects > Connections** answers two questions from the records, without a model.
+
+**What does a change affect?** Name a repo, rule, decision, dataset or capability. You see what is affected
+directly and through that, the rules and decisions to respect, and why each is listed: the file it comes from and
+whether a person approved it or it was read from code. **Read "Not known" too.** It lists what the record can't
+say, such as an API without a contract, a design that doesn't say what a repo calls, or a product in the workspace
+you can't see. An empty list never means a change is safe. Tick the box to ask Estate Mapper as well for the calls
+in today's code; it can take a few minutes to start.
+
+**At G4** the same lookup runs for every repo the design changes. "What else this affects" lists the repos that
+use them and aren't in the design, so you can ask for them to be added, or their owners told, before you approve.
+It doesn't block the approval. It shows only products you can see, so two approvers may see different lists.
+
+**Ask a domain.** Pick a product and type a few words. The answers are the closest of its rules, terms, accepted
+decisions, API contracts and capabilities, and rules its owner accepted from Estate Mapper, which are marked as
+observed. It matches words, so "money back" won't find "refund". Its incidents and features aren't shared.
+
+The links are read again every day. To do it now, an operator runs `valxel links rebuild` (`--product X` for one).

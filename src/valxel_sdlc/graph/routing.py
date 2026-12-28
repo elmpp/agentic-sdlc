@@ -11,32 +11,10 @@ from .. import profiles
 from .phase import now, touched_lanes
 
 
-GATE_DECISIONS = ("approve", "revise", "takeover", "abort")
-
-
-HANDBACK_DECISIONS = ("handback", "abort")
-
-
-ESCALATION_DECISIONS = ("resolved", "retry", "abort")
-
-
-SECURITY_DECISIONS = ("retry", "accept_risk", "abort")
-
-
-class InvalidDecision(ValueError):
-    pass
-
-
-def normalize(raw, allowed: tuple[str, ...]) -> dict:
-    d = {"decision": raw} if isinstance(raw, str) else dict(raw or {})
-    decision = str(d.get("decision", "")).lower()
-    if decision not in allowed:
-        raise InvalidDecision(f"decision must be one of {allowed}, got {decision!r}")
-    d["decision"] = decision
-    d.setdefault("approver", "unknown")
-    d.setdefault("feedback", "")
-    d["active_minutes"] = float(d.get("active_minutes") or 0.0)
-    return d
+from ..gate_decisions import (  # noqa: F401  (the core's; re-exported for the pipeline's nodes)
+    ESCALATION_DECISIONS, GATE_DECISIONS, HANDBACK_DECISIONS, SECURITY_DECISIONS, TRIAGE_ROUTES, InvalidDecision,
+    normalize,
+)
 
 
 def _record(gate: str, phase: str, d: dict, lane: str = "") -> GateDecision:
@@ -56,6 +34,8 @@ def _record(gate: str, phase: str, d: dict, lane: str = "") -> GateDecision:
         rec["separation"] = str(d["separation"])
     if d.get("rewritten_by"):  # a second approval: whose rewritten document it approved
         rec["rewritten_by"] = str(d["rewritten_by"])
+    if d.get("accept_unread"):  # approved although these couldn't be read (ADR 0019)
+        rec["accepted_unread"] = list(d["accept_unread"])
     if d.get("waiver_reason"):  # separation waived: why the author approved their own work
         rec["waiver_reason"] = str(d["waiver_reason"])
     return rec

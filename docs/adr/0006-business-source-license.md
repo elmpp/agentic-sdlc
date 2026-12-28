@@ -1,7 +1,7 @@
 # 0006. The Business Source License 1.1
 
 Date: 2026-11-13
-Status: Accepted
+Status: Superseded by 0020
 Deciders: Sunil Vallabhaneni
 
 ## Context

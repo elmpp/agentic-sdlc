@@ -117,10 +117,29 @@ def parse_manifest(text: str, entry: RegistryEntry, limits: Limits,
         for repo in components:
             if repo not in own:
                 problems.append(f"runtime.components maps {repo}, which is not one of this product's repos")
-        aws = runtime.get("aws")
+        # The product's cloud (ADR 0010): runtime.cloud {provider, region, accounts}. The older
+        # runtime.aws {region, accounts} still reads, as provider aws.
+        cloud, aws = runtime.get("cloud"), runtime.get("aws")
+        if cloud is not None and aws is not None:
+            problems.append("runtime.cloud and runtime.aws both set: keep runtime.cloud (provider: aws) only")
+            aws = None
         if aws is not None and not isinstance(aws, dict):
             problems.append("runtime.aws must be a mapping: {region, accounts: {<environment>: <account id>}}")
             aws = None
+        if cloud is None and aws is not None:
+            cloud = {"provider": "aws", **aws}
+        if cloud is not None:
+            from ..cloud import CLOUDS
+
+            if not isinstance(cloud, dict):
+                problems.append("runtime.cloud must be a mapping: {provider, region, accounts: {<environment>: <id>}}")
+                cloud = None
+            elif str(cloud.get("provider") or "") not in CLOUDS:
+                problems.append(f"runtime.cloud.provider is one of {', '.join(CLOUDS)}, not {cloud.get('provider')!r}")
+                cloud = None
+        cloud = ({"provider": str(cloud["provider"]), "region": str(cloud.get("region") or ""),
+                  "accounts": {str(k): str(v) for k, v in (cloud.get("accounts") or {}).items()}}
+                 if cloud else None)
         tracking = runtime.get("error_tracking")
         if tracking is not None and not isinstance(tracking, dict):
             problems.append("runtime.error_tracking must be a mapping: {provider, url, baa}")
@@ -156,7 +175,7 @@ def parse_manifest(text: str, entry: RegistryEntry, limits: Limits,
             problems.append("a live lite product needs runtime.vms.non_production: the VM its environments run on")
         runtime = {"openchoreo_project": str(runtime["openchoreo_project"]), "pipeline": pipeline,
                    # Where it runs (valxel_sdlc.environments): full = its own clusters; lite = hosted on
-                   # Valxel's shared plane while built, then the customer's VM once live (valxel_sdlc.lite).
+                   # The shared non-production plane while built, then its own VMs once live (valxel_sdlc.lite).
                    "mode": mode, "phase": phase,
                    "hosted_since": str(runtime.get("hosted_since") or "") if mode == "lite" else "",
                    # A live lite product's VMs (lite.golive): Docker hosts, e.g. ssh://valxel@10.0.1.5.
@@ -176,11 +195,12 @@ def parse_manifest(text: str, entry: RegistryEntry, limits: Limits,
                    "calls": {str(k): [str(c) for c in (v or [])]
                              for k, v in (runtime.get("calls") or {}).items()}
                    if isinstance(runtime.get("calls"), dict) else {},
-                   # The product's AWS accounts, one per environment (VX-19); checked against the
-                   # platform catalog's regions when the snapshot is loaded.
-                   "aws": ({"region": str(aws.get("region") or ""),
-                            "accounts": {str(k): str(v) for k, v in (aws.get("accounts") or {}).items()}}
-                           if aws else None)}
+                   # The product's cloud and its accounts (or projects), one per environment
+                   # (VX-19); checked against the platform catalog's regions when the snapshot is
+                   # loaded. `aws` is the same for an AWS product, for the code that still reads it.
+                   "cloud": cloud,
+                   "aws": ({"region": cloud["region"], "accounts": dict(cloud["accounts"])}
+                           if cloud and cloud["provider"] == "aws" else None)}
 
     registry = registry or {}
     depends_on = [str(d) for d in raw.get("depends_on") or []]
@@ -212,7 +232,7 @@ def parse_manifest(text: str, entry: RegistryEntry, limits: Limits,
     problems += check_workflow(raw.get("workflow"), entry.data_class)
     standards = {}
     if standards_cfg is not None:
-        from ..provisioning import effective_standards
+        from ..repo_policy import effective_standards
 
         standards = effective_standards(standards_cfg, entry.data_class, raw.get("repo_standards") or {}, problems)
 
@@ -347,8 +367,17 @@ def _metrics(spec, entry: RegistryEntry, tools: ToolsConfig, problems: list[str]
             problems.append(f"tools.metrics.{name} names {', '.join(secretish)}: credentials are platform secrets, "
                             "not product.yaml")
             continue
-        if name in ("prometheus", "posthog") and not re.match(r"^https?://[^\s/]+", str(cfg.get("url") or "")):
-            problems.append(f"tools.metrics.{name}.url must be the server's address")
+        platform_store = name == "prometheus" and cfg.get("store") == "platform"
+        if platform_store and str(cfg.get("plane") or "prod") not in ("prod", "nonprod"):
+            problems.append("tools.metrics.prometheus.plane is prod or nonprod")
+            continue
+        if platform_store and "url" in cfg:
+            problems.append("tools.metrics.prometheus: store: platform reads the platform's own store; drop url")
+            continue
+        if name in ("prometheus", "posthog") and not platform_store and \
+                not re.match(r"^https?://[^\s/]+", str(cfg.get("url") or "")):
+            problems.append(f"tools.metrics.{name}.url must be the server's address, or for prometheus "
+                            "store: platform")
             continue
         if name == "posthog" and not re.fullmatch(r"\d+", str(cfg.get("project") or "")):
             problems.append("tools.metrics.posthog.project must be the PostHog project's numeric id")

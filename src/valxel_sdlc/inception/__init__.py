@@ -2,7 +2,7 @@
 
 A person describes a product (or names an existing one) and its goals. Agents write three
 documents in turn, each checked by machine (inception/checks.py) and by a critic against a
-checklist (inception/rubrics.py), and revised until both pass or the loops run out:
+checklist (config/inception.yaml), and revised until both pass or the loops run out:
 
     brief         the problem, users, goals with measures, non-goals, the data class, the product's
                   id, org and budget                                  -> the brief gate
@@ -58,6 +58,16 @@ class Vision:
     # is what lets an inception run against a provider with no BAA (the laptop tier, ADR 0007).
     data_class: str = ""
     workspace: str = ""                                 # a self-serve workspace's own product: its Product group decides
+    # Where it runs (cloud/onboarding.py): {provider, region, accounts: {non_production, production}}, or
+    # {provider, later: True} when the accounts come after inception.
+    cloud: dict = field(default_factory=dict)
+    # A workspace's second domain: the org its estate is created in, and who approves the estate's
+    # programs and domain map (valxel_sdlc.estate, ADR 0016). Ignored while the workspace has one domain.
+    estate_org: str = ""
+    architects: list[str] = field(default_factory=list)
+    # A domain Estate Mapper found and its owners raised above L0 (valxel_sdlc.estate): this inception sets it
+    # up as a product, keeping its map entry (repos, dependencies, level) and naming the product in it.
+    domain: str = ""
 
     @staticmethod
     def from_markdown(text: str, *, org: str = "", product_id: str = "", existing: bool = False) -> "Vision":
@@ -92,6 +102,12 @@ class Vision:
             parts += ["", f"Data class the product is started under: {self.data_class}"]
         if self.product_id:
             parts += ["", f"{'Existing' if self.existing else 'Proposed'} product id: {self.product_id}"]
+        if self.cloud.get("provider"):
+            from ..cloud import onboarding
+
+            region = self.cloud.get("region")
+            where = onboarding.name(self.cloud["provider"]) + (f", {region}" if region else "")
+            parts += ["", f"Runs on: {where} (the installation's cloud; managed services from its catalog only)"]
         return "\n".join(parts)
 
 

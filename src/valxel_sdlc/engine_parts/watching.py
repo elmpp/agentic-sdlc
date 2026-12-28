@@ -21,6 +21,7 @@ class WatchingMixin:
     def _wake_release_waits(self, thread_id: str) -> None:
         """A feature reaching its train or production, or a release being approved, can end another
         thread's release wait in the same product: check those now instead of on the watcher's tick."""
+        self._wake_program_waits(thread_id)
         product_id = thread_id.split("-", 1)[0]
         for row in self.index.all():
             other = row["feature_id"]
@@ -38,6 +39,27 @@ class WatchingMixin:
                     self._run(other, cmd)
                 except Exception:
                     pass  # recorded in self.errors
+
+    def _wake_program_waits(self, thread_id: str) -> None:
+        """A program and its domains' threads wait on each other (roadmap.programs): a child initiative
+        answering at G0 or its release moving wakes the program; the program's portfolio release, or
+        it stopping, wakes its releases."""
+        try:
+            kind = kind_of(thread_id)
+            s = self._state(thread_id) or {}
+            if kind == "program":
+                others = list((s.get("releases") or {}).values())
+            elif kind == "release" and s.get("program"):
+                others = [s["program"]]
+            elif kind == "initiative" and s.get("program_id"):
+                others = [s["program_id"]]
+            else:
+                return
+        except Exception:  # noqa: BLE001 - the watcher's tick catches up
+            return
+        for other in others:
+            if other != thread_id:
+                self.poke_now(other)
 
     # --- external waits (CI, OpenChoreo builds and deployments) ---
     def _ready_wait(self, feature_id: str) -> Command | None:
@@ -72,6 +94,18 @@ class WatchingMixin:
                 continue
         return out
 
+    def retry_notifications(self) -> int:
+        """Messages a channel didn't take, sent again; not about a decision someone has made since."""
+        def wanted(m: dict) -> bool:
+            if m["kind"] != "needed":
+                return True
+            fid, _, interrupt_id = m["ref"].rpartition(":")
+            try:
+                return any(p["interrupt_id"] == interrupt_id for p in self.pending(fid))
+            except KeyError:
+                return False
+        return self.services.notifier.retry(wanted)
+
     def check_connections(self) -> int:
         """Each workspace's connections, one cheap read each (valxel_sdlc.connections)."""
         conns = getattr(self.services, "connections", None)
@@ -95,6 +129,21 @@ class WatchingMixin:
         if gone:
             log.info("Deleted %d session folders and checkouts left behind", gone)
         return gone
+
+    def reload_registry(self) -> bool:
+        """The registry, if it changed: in these settings, and the product-to-workspace map that row-level
+        security reads (tenancy.refresh), so a new product's rows are its workspace's from the start."""
+        from .. import registry_reload, tenancy
+
+        services = getattr(self, "services")  # noqa: B009 - the engine's, as prune_eval_cases reads it
+        settings = services.settings
+        if not registry_reload.reload(settings):
+            return False
+        pool = getattr(services, "db_pool", None)
+        if pool is not None:
+            with tenancy.bound(tenancy.PLATFORM), pool.connection() as conn:
+                tenancy.refresh(conn, settings.registry)
+        return True
 
     def prune_eval_cases(self) -> int:
         """Eval cases keep agents' output (documents, a PR's title and body): kept for their window only."""
@@ -178,14 +227,30 @@ class WatchingMixin:
         self._watcher = threading.Thread(target=loop, name="valxel-watcher", daemon=True)
         self._watcher.start()
 
+    def ask_standards(self, repo: str, *, trigger: str, key: str) -> dict:
+        """Ask for a repo to be put back on config/repos.yaml (standards_upkeep): ops' gates-rule check
+        hands a drifted repo over through here."""
+        from .. import standards_upkeep
+
+        return standards_upkeep.request(self, repo, trigger=trigger, key=key)
+
     def watcher_jobs(self) -> list:
         """The watcher's housekeeping, and how often each runs (watcher_jobs.py records how it goes)."""
+        from .. import standards_upkeep
+        from ..ops import alarm_queues, catch_up
         from ..watcher_jobs import DAILY, Job
 
         return [
             Job("recover_stranded", self.recover_stranded, 60),  # threads a replica dropped (recovery.py)
+            Job("reload_registry", self.reload_registry, 60),  # a merged registration, live (registry_reload.py)
+            Job("scale_estate_mapper", self.scale_estate_mapper, 300, stale_hours=1),  # type: ignore[attr-defined]  # (roadmap.py)
+            Job("retry_notifications", self.retry_notifications, 60, stale_hours=1),  # (notify.py)
             Job("publish_audit", self.services.audit.relay, 0, stale_hours=1),  # the outbox, to the audit sink
             Job("check_tool_metrics", self._metrics_checker().run, 300, stale_hours=1),  # alerts (metrics.py)
+            # Alerts sent while the tool couldn't receive them, and resolutions it missed (T-196).
+            Job("catch_up_signals", lambda: catch_up.run(self), 300, stale_hours=2),
+            # Each data plane's cloud alarms, from the queue in its own account (T-199).
+            Job("read_alarm_queues", lambda: alarm_queues.run(self), 30, stale_hours=1),
             Job("anchor_audit_chains", self._audit_anchorer().run, 3600, stale_hours=3),  # (audit_anchors.py)
             Job("snapshot_inventories", self.snapshot_inventories, DAILY),  # one inventory snapshot a day
             Job("collect_outcomes", self.collect_outcomes, DAILY),  # readouts and goal trends move daily
@@ -193,36 +258,62 @@ class WatchingMixin:
             Job("label_independent_reviews", self.label_independent_reviews, DAILY),  # type: ignore[attr-defined]
             Job("sweep_change_set_envs", self.sweep_change_set_envs, 900),  # environments left behind
             Job("upkeep_sweep", self.upkeep.sweep, DAILY),  # every repo's alerts, for missed webhooks
+            Job("check_gates_rules", self.upkeep.gates_rules, DAILY),  # type: ignore[attr-defined]
+            # Every managed repo back on config/repos.yaml, by the provisioning side (standards_upkeep).
+            Job("standards_sweep", lambda: standards_upkeep.sweep(self), DAILY),
+            # The managed-files pull requests those open: exactly the platform's copy merges by itself.
+            Job("managed_files", lambda: standards_upkeep.managed_prs(self), 900),
             Job("upkeep_tick", self.upkeep.tick, 900),  # deadlines, fixes, Dependabot updates
             Job("prune_cluster_notes", lambda: self.cluster.prune(30), 3600),
             Job("collect_costs", self.collect_costs, 3600),  # cost data moves daily; hourly is plenty
             Job("review_costs", self.review_costs, 3600),
+            # Targets and alerts against production: monthly, sooner after a postmortem's verdicts (ADR 0013).
+            Job("review_observability", self.review_observability, DAILY),  # type: ignore[attr-defined]
+            Job("review_agent_evals", self.review_agent_evals, DAILY),  # type: ignore[attr-defined]  # monthly per product
             Job("expire_transcripts", self.expire_transcripts, 3600),
             Job("sweep_sandboxes", self.sweep_sandboxes, 3600),  # folders a crashed worker left (T-121)
             Job("prune_eval_cases", self.prune_eval_cases, DAILY),  # past their retention (T-121)
             Job("remove_drafts", self.remove_drafts, DAILY),  # finished features' drafts (drafts.py)
             Job("warn_release_dates", self.warn_release_dates, DAILY),  # a week before a release's date
+            Job("check_estates", self.check_estates, DAILY),  # domain maps against the registry (ADR 0016)
+            Job("rebuild_links", self.rebuild_links, DAILY),  # what depends on what, from the record (ADR 0019)
+            Job("refresh_mappings", self.refresh_mappings, DAILY),  # repos with new commits (ADR 0016)
             # VM tier: fails while the last backup is over 26 hours old, so it alerts within two (T-69).
             Job("check_backups", self.check_backups, 3600, stale_hours=2),
             Job("check_connections", self.check_connections, 3600),
             Job("catch_up_receipts", self.catch_up_receipts, 3600),
             Job("tool_health", self.tool_health, 3600),  # the tool's own agents against their baseline
-            Job("drift_evals", self.drift_evals, DAILY),  # replays weekly (drift.py decides when it's due)
         ]
 
-    def drift_evals(self) -> dict | None:
-        """The live config replayed on real cases, weekly, with no config change (valxel_sdlc.drift)."""
-        from .. import drift
+    def rebuild_links(self) -> dict[str, str]:
+        from ..knowledge.links import rebuild
 
-        if self.services.evals is None:
-            return None
-        return drift.run(self.services, self.cluster)
+        return rebuild(self.services)
+
+    ESTATES_NOTE = "estate-check"
+
+    def check_estates(self) -> list[dict]:
+        """Every estate's domain map against the registry (valxel_sdlc.estate.check): the operators
+        are told when they start to disagree, and again when they agree once more."""
+        from .. import estate
+        from ..notify import say
+
+        findings = estate.check(self.services)
+        before = bool(self.cluster.get(self.ESTATES_NOTE))
+        if findings:
+            say(self.jobs.alert, "The estates' domain maps and the registry disagree:\n" + estate.describe(findings),
+                key=self.ESTATES_NOTE, severity="warning")
+        elif before:
+            say(self.jobs.alert, "The estates' domain maps agree with the registry again.", key=self.ESTATES_NOTE,
+                resolved=True, severity="warning")
+        self.cluster.put(self.ESTATES_NOTE, len(findings))
+        return findings
 
     def _audit_anchorer(self):
         if getattr(self, "_anchorer", None) is None:
-            from ..audit_anchors import Anchorer, S3Anchors
+            from ..audit_anchors import Anchorer, ObjectAnchors
 
-            self._anchorer = Anchorer(S3Anchors.from_env(), getattr(self.services, "workspaces", None),
+            self._anchorer = Anchorer(ObjectAnchors.from_env(), getattr(self.services, "workspaces", None),
                                       self.services.changes, self.services.audit)
         return self._anchorer
 
@@ -283,6 +374,10 @@ class WatchingMixin:
                 pass
 
     def _release_waits(self, packet: dict) -> dict | None:
+        if str(packet.get("wait", "")).startswith("program_"):  # programs and their releases (ADR 0016)
+            return self._program_waits(packet)  # type: ignore[attr-defined]
+        if packet.get("wait") == "mapper_job":
+            return self._wait_mapper_job(packet)  # type: ignore[attr-defined]
         if packet["wait"] == "flag_step":
             from ..ops import rollout as ro
 

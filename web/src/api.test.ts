@@ -325,6 +325,24 @@ const cases: Case[] = [
     method: "GET",
     path: "/workspaces/ws1/audit",
   },
+  {
+    name: "impact",
+    call: () => api.impact("P1", "a/b", true),
+    method: "GET",
+    path: "/products/P1/impact?of=a%2Fb&mapped=true",
+  },
+  {
+    name: "designImpact",
+    call: () => api.designImpact("F1"),
+    method: "GET",
+    path: "/features/F1/impact",
+  },
+  {
+    name: "askDomain",
+    call: () => api.askDomain("P1", "who pays"),
+    method: "GET",
+    path: "/products/P1/answers?q=who%20pays",
+  },
   { name: "lessons", call: () => api.lessons("P1"), method: "GET", path: "/products/P1/lessons" },
   {
     name: "pilotReport",
@@ -612,6 +630,38 @@ const cases: Case[] = [
     method: "PUT",
     path: "/workspaces/ws1/products/P1/gates",
     body: { gates: { g1: ["grp"] } },
+  },
+  {
+    name: "gcpLaunch encodes region",
+    call: () => api.gcpLaunch("ws1", "full", "europe-west1"),
+    method: "GET",
+    path: "/workspaces/ws1/connections/gcp/launch?mode=full&region=europe-west1",
+  },
+  {
+    name: "gcpCheck",
+    call: () => api.gcpCheck("ws1", "acme-prod", "full"),
+    method: "POST",
+    path: "/workspaces/ws1/connections/gcp/check",
+    body: { project: "acme-prod", mode: "full" },
+  },
+  {
+    name: "azureLaunch encodes region",
+    call: () => api.azureLaunch("ws1", "full", "westeurope"),
+    method: "GET",
+    path: "/workspaces/ws1/connections/azure/launch?mode=full&region=westeurope",
+  },
+  {
+    name: "azureCheck",
+    call: () =>
+      api.azureCheck("ws1", {
+        subscription: "s",
+        deploy_client_id: "d",
+        agents_client_id: "a",
+        mode: "full",
+      }),
+    method: "POST",
+    path: "/workspaces/ws1/connections/azure/check",
+    body: { subscription: "s", deploy_client_id: "d", agents_client_id: "a", mode: "full" },
   },
   {
     name: "awsCheck",

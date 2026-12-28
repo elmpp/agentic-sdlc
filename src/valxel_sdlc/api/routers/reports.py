@@ -129,14 +129,13 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         """How far each gate's approval can be predicted from the product's own history, and how
         often each predicted level held up (valxel_sdlc.confidence)."""
         from ... import confidence
-        from ...pilot import config_version
 
         member_of(user, product_id)
         svc = eng().services
         if svc.gate_outcomes is None:
             raise HTTPException(404, "Gate confidence isn't recorded here")
         return confidence.report(svc.gate_outcomes, product_id, confidence.Settings.load(svc.settings.config_dir),
-                                 config_version(svc.settings))
+                                 {g: confidence.gate_config(svc.settings, g) for g in confidence.GATES})
 
     @api.get("/reports/pilot")
     def pilot_report(product_id: str, pilot_only: bool = True, since: str = "", format: str = "json",
@@ -152,6 +151,42 @@ def build(ctx: SimpleNamespace) -> APIRouter:
 
             return PlainTextResponse(markdown(rep), media_type="text/markdown")
         return rep
+
+    @api.get("/products/{product_id}/impact")
+    def product_impact(product_id: str, of: str, mapped: bool = False, user: User = Depends(current_user)) -> dict:
+        """What a change to `of` (a repo, rule, decision, dataset or capability) affects, across the products
+        of this one's workspace that the person may see, and what isn't known. `mapped` also asks Estate
+        Mapper, which may take minutes to start (knowledge/answers.py)."""
+        from ...knowledge.answers import impact
+
+        member_of(user, product_id)
+        try:
+            return impact(eng().services, of[:300], visible=lanes_for(user), mapped=mapped,
+                          workspace=eng().services.settings.registry[product_id].workspace)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc.args[0])) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @api.get("/features/{feature_id}/impact")
+    def design_impact(feature_id: str, user: User = Depends(current_user)) -> dict:
+        """Who uses what this feature's design changes, that the design doesn't name (G4), among the products
+        the person may see (knowledge/answers.py)."""
+        from ...knowledge.answers import design
+
+        state = eng()._state(feature_id)
+        if not state:
+            raise HTTPException(404, f"Unknown feature {feature_id}")
+        member_of(user, state["product_id"])
+        return design(eng().services, state, visible=lanes_for(user))
+
+    @api.get("/products/{product_id}/answers")
+    def product_answers(product_id: str, q: str, user: User = Depends(current_user)) -> dict:
+        """What this product's own record says about a question (knowledge/answers.py)."""
+        from ...knowledge.answers import ask
+
+        member_of(user, product_id)
+        return ask(eng().services, product_id, q[:300], visible=lanes_for(user))
 
     @api.get("/products/{product_id}/lessons")
     def product_lessons(product_id: str, user: User = Depends(current_user)) -> dict:
@@ -260,5 +295,41 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         retaken = readouts.retake_waiting(eng(), product_id, goal_id)
         eng().record_outcomes(retaken)  # the product's outcome.md, now the number is in
         return {"reading": r.as_dict(), "readouts": retaken}
+
+    # -- the tuning review of a product's targets and alerts (ADR 0013)
+    def _tuners(product_id: str) -> list[str]:
+        """Who may ask for a review now: the product's owners and its architects."""
+        product = eng().services.snapshot(product_id).product
+        return [*(product.approvers.get("g0") or []), *(product.approvers.get("g1") or []),
+                *(product.approvers.get("g4") or [])]
+
+    @api.get("/products/{product_id}/observability")
+    def observability_status(product_id: str, user: User = Depends(current_user)) -> dict:
+        """The product's approved targets in brief, and its last tuning review."""
+        member_of(user, product_id)
+        return eng().observability_status(product_id) | {
+            "can_review": any(user.matches(a) for a in _tuners(product_id))}
+
+    @api.post("/products/{product_id}/observability/review")
+    def review_observability_now(product_id: str, user: User = Depends(current_user)) -> dict:
+        """Run the product's tuning review now. It proposes; nothing changes until its pull request
+        merges. The product's owners and architects only, once in ten minutes."""
+        from ...ops import tuning_review
+
+        member_of(user, product_id)
+        if not any(user.matches(a) for a in _tuners(product_id)):
+            raise HTTPException(403, f"Only {product_id}'s product owners and architects review its targets")
+        status = eng().observability_status(product_id)
+        if not status["components"]:
+            raise HTTPException(409, f"{product_id} has no approved observability plan yet: G4 makes one")
+        if status["wait_minutes"]:
+            raise HTTPException(429, f"Reviewed a moment ago: try again in {status['wait_minutes']} min")
+        made = eng().review_observability(product_id, force=True, by=user.login)
+        if not made:
+            err = eng().errors.get(f"observability:{product_id}", "")
+            raise HTTPException(502, f"The review didn't run: {err or 'see the tool health page'}")
+        rv = made[0]
+        return {"changes": rv["changes"], "pr": rv.get("pr", ""), "measured": rv["measured"],
+                "last_review": tuning_review.last(eng().cluster, product_id)}
 
     return api

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { WorkspaceCloudAccounts } from "../components/CloudAccounts";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   api,
@@ -15,6 +16,8 @@ import {
   type WorkspaceView,
 } from "../api";
 import { GATES } from "../vocab";
+import { AzureConnectForm } from "../components/AzureConnectForm";
+import { GcpConnectForm } from "../components/GcpConnectForm";
 
 // The gates a workspace's groups can approve, in pipeline order (valxel_sdlc.workspaces.GATES).
 const GATE_IDS = ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "security", "oncall"];
@@ -30,7 +33,7 @@ const who = (m: Member) => [m.email, m.github_login && `@${m.github_login}`].fil
 export function WorkspacesPage() {
   const [list, setList] = useState<Workspace[] | null>(null);
   const [err, setErr] = useState("");
-  const [form, setForm] = useState({ id: "", name: "", plan: "lite" });
+  const [form, setForm] = useState({ id: "", name: "" });
   const nav = useNavigate();
   useEffect(() => {
     api
@@ -117,14 +120,6 @@ export function WorkspacesPage() {
                 onChange={(e) => setForm({ ...form, id: e.target.value })}
               />
               <span className="small muted">lowercase letters, digits and dashes; can't change later</span>
-            </label>
-            <label className="field">
-              Plan
-              <select value={form.plan} onChange={(e) => setForm({ ...form, plan: e.target.value })}>
-                <option value="lite">Lite</option>
-                <option value="full">Full</option>
-                <option value="self-hosted">Self-hosted</option>
-              </select>
             </label>
             <div className="submit-row">
               <button className="btn" type="submit">
@@ -226,9 +221,19 @@ export function WorkspacePage({ me, onChanged }: { me: Me; onChanged: () => void
       </div>
       <div role="tabpanel">
         {tab === "people" && <People w={w} me={me} admin={admin} run={run} />}
-        {tab === "groups" && <Groups w={w} admin={admin} run={run} />}
+        {tab === "groups" && (
+          <>
+            <Groups w={w} admin={admin} run={run} />
+            {admin && <EstateForm ws={w.id} />}
+          </>
+        )}
         {tab === "gates" && <Gates w={w} admin={admin} run={run} />}
-        {tab === "connections" && <Connections ws={w.id} admin={admin} />}
+        {tab === "connections" && (
+          <>
+            <WorkspaceCloudAccounts ws={w.id} admin={admin} />
+            <Connections ws={w.id} admin={admin} />
+          </>
+        )}
         {tab === "audit" && admin && <Audit ws={w.id} />}
       </div>
     </>
@@ -291,7 +296,16 @@ function People({ w, me, admin, run }: { w: WorkspaceView; me: Me; admin: boolea
                     <tr key={m.id}>
                       <td>
                         <strong>{m.name}</strong>
-                        <div className="small muted">{who(m)}</div>
+                        <div className="small muted">
+                          {who(m)}
+                          {m.github_id ? " · GitHub linked" : ""}
+                        </div>
+                        {self && !m.github_id && (
+                          // Approvals in GitHub (AWS permission changes) count only from a linked account.
+                          <a className="small" href="/api/me/github/link">
+                            Link your GitHub account
+                          </a>
+                        )}
                       </td>
                       <td>
                         {editable ? (
@@ -467,6 +481,45 @@ function People({ w, me, admin, run }: { w: WorkspaceView; me: Me; admin: boolea
         </section>
       )}
     </>
+  );
+}
+
+/** An admin asks for the workspace's estate; its Architecture group approves before it's created (ADR 0016). */
+function EstateForm({ ws }: { ws: string }) {
+  const [org, setOrg] = useState("");
+  const [err, setErr] = useState("");
+  const nav = useNavigate();
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    api
+      .startMapping({ workspace: ws, repos: [], prefix: "", estate_org: org.trim() })
+      .then((r) => nav(`/mappings/${r.mapping_id}`))
+      .catch((x: Error) => setErr(x.message));
+  };
+  return (
+    <section className="panel form-panel" aria-labelledby="h-estate">
+      <h2 id="h-estate" className="section-title">
+        Estate
+      </h2>
+      <p className="small muted">
+        A workspace with more than one domain keeps its domain map and programs in an estate repo. The
+        Architecture group approves before it's created, with the workspace's products as its first domains.
+      </p>
+      <form onSubmit={submit}>
+        <label>
+          GitHub org for the estate repo
+          <input value={org} onChange={(e) => setOrg(e.target.value)} placeholder="acme-estate" required />
+        </label>
+        {err && (
+          <p className="error-note" role="alert">
+            {err}
+          </p>
+        )}
+        <button className="btn" type="submit">
+          Ask to create the estate
+        </button>
+      </form>
+    </section>
   );
 }
 
@@ -716,7 +769,7 @@ function Connections({ ws, admin }: { ws: string; admin: boolean }) {
               <h2 id={`h-c-${t.tool}`} className="section-title">
                 {t.name} <span className={`chip ${chip}`}>{label}</span>
               </h2>
-              {admin && t.available && t.tool !== "aws" && (
+              {admin && t.available && t.tool !== "aws" && t.tool !== "gcp" && t.tool !== "azure" && (
                 <button
                   className={t.status === "connected" ? "btn secondary" : "btn"}
                   onClick={() => install(t.tool)}
@@ -772,6 +825,28 @@ function Connections({ ws, admin }: { ws: string; admin: boolean }) {
             ))}
             {t.tool === "aws" && admin && t.available && (
               <AwsConnectForm
+                ws={ws}
+                onDone={(m) => {
+                  setNote(m);
+                  setErr("");
+                  load();
+                }}
+                onError={setErr}
+              />
+            )}
+            {t.tool === "gcp" && admin && t.available && (
+              <GcpConnectForm
+                ws={ws}
+                onDone={(m) => {
+                  setNote(m);
+                  setErr("");
+                  load();
+                }}
+                onError={setErr}
+              />
+            )}
+            {t.tool === "azure" && admin && t.available && (
+              <AzureConnectForm
                 ws={ws}
                 onDone={(m) => {
                   setNote(m);

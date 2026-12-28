@@ -1,4 +1,4 @@
-import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
+import { StrictMode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import "./styles.css";
@@ -12,6 +12,8 @@ import { Board } from "./pages/Board";
 import { FeaturePage } from "./pages/Feature";
 import { Intake } from "./pages/Intake";
 import { RoadmapPage } from "./pages/Roadmap";
+import { ProgramsPage } from "./pages/Programs";
+import { MappingsPage } from "./pages/Mappings";
 import { InitiativePage, ReleasePage, ReviewPage } from "./pages/Thread";
 import { IncidentPage, IncidentsPage } from "./pages/Incidents";
 import { CostsPage } from "./pages/Costs";
@@ -20,13 +22,16 @@ import { InventoryPage } from "./pages/Inventory";
 import { PilotPage } from "./pages/Pilot";
 import { HealthPage } from "./pages/Health";
 import { LessonsPage } from "./pages/Lessons";
+import { ConnectionsPage } from "./pages/Connections";
 import { InceptionPage, ProductsPage } from "./pages/Products";
 import { JoinPage, WorkspacePage, WorkspacesPage } from "./pages/Workspace";
 import { StartPage } from "./pages/Start";
 import { TodayPage } from "./pages/Today";
 import { ActivityPage } from "./pages/Activity";
 import { ConnectedAppsPage } from "./pages/ConnectedApps";
+import { SupportPage } from "./pages/Support";
 import { startTelemetry } from "./telemetry";
+import { SECTION_ALIASES, SECTIONS, sectionOf, tabsFor, type Section } from "./sections";
 
 // Tracing fails open: a missing endpoint or a collector that can't be
 // reached never breaks app boot (startTelemetry returns null when off).
@@ -63,7 +68,8 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
         )
         .catch(() => {});
   }, [me.roles]);
-  useEffect(() => {
+  // Layout effect: listening by the time the page shows, so an early ⌘K isn't lost.
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -76,6 +82,8 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
 
   const loc = useLocation();
   const bare = loc.pathname.startsWith("/start");
+  const section = sectionOf(loc.pathname);
+  const tabs = tabsFor(loc.pathname);
   const routes = (
     <Routes>
       {/* Someone with no workspace and no product yet starts with the sign-up wizard. */}
@@ -90,6 +98,10 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
         element={<FeaturePage canSync={(pid) => me.lanes.some((l) => l.id === pid)} />}
       />
       <Route path="/roadmap" element={<RoadmapPage me={me} />} />
+      <Route path="/programs" element={<ProgramsPage />} />
+      <Route path="/programs/:id" element={<ProgramsPage />} />
+      <Route path="/mappings" element={<MappingsPage me={me} />} />
+      <Route path="/mappings/:id" element={<MappingsPage me={me} />} />
       <Route path="/products" element={<ProductsPage me={me} />} />
       <Route path="/products/:id" element={<InceptionPage />} />
       <Route path="/initiatives/:id" element={<InitiativePage />} />
@@ -98,7 +110,9 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
       <Route path="/incidents" element={<IncidentsPage me={me} />} />
       <Route path="/costs" element={<CostsPage me={me} />} />
       <Route path="/health" element={<HealthPage me={me} />} />
+      <Route path="/support" element={<SupportPage />} />
       <Route path="/lessons" element={<LessonsPage me={me} />} />
+      <Route path="/connections" element={<ConnectionsPage me={me} />} />
       <Route path="/pilot" element={<PilotPage me={me} />} />
       <Route path="/changes" element={<ChangesPage me={me} />} />
       <Route path="/inventory" element={<InventoryPage me={me} />} />
@@ -108,6 +122,9 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
       <Route path="/connected-apps" element={<ConnectedAppsPage me={me} />} />
       <Route path="/activity" element={<ActivityPage me={me} />} />
       <Route path="/more" element={<More me={me} onSignOut={onSignOut} />} />
+      {SECTION_ALIASES.map(([from, to]) => (
+        <Route key={from} path={from} element={<Navigate to={to} replace />} />
+      ))}
       <Route path="/workspaces" element={<WorkspacesPage />} />
       <Route path="/workspaces/:id" element={<WorkspacePage me={me} onChanged={onChanged} />} />
       <Route path="/join/:ws/:token" element={<JoinPage onJoined={onChanged} />} />
@@ -131,42 +148,34 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
           <Lockup />
         </Link>
         <nav className="nav" aria-label="Main">
-          <div className="nav-group">
-            <span>Work</span>
-            <NavLink to="/today">Today</NavLink>
-            <NavLink to="/board">Features</NavLink>
-            <NavLink to="/products">Products</NavLink>
-            <NavLink to="/roadmap">Roadmap</NavLink>
-            <NavLink to="/intake">New request</NavLink>
-          </div>
-          <div className="nav-group">
-            <span>Decisions</span>
-            <NavLink to="/inbox">
-              Approvals{" "}
-              {mine > 0 && (
-                <span className="count" aria-label={`${mine} waiting on you`}>
-                  {mine}
-                </span>
-              )}
-            </NavLink>
-            <NavLink to="/changes">Changes</NavLink>
-          </div>
-          <div className="nav-group">
-            <span>Operate</span>
-            <NavLink to="/incidents">Incidents</NavLink>
-            <NavLink to="/pilot">Pilot</NavLink>
-            <NavLink to="/costs">Costs</NavLink>
-            <NavLink to="/health">Agent health</NavLink>
-            <NavLink to="/inventory">Inventory</NavLink>
-            <NavLink to="/lessons">Lessons</NavLink>
-          </div>
-          <div className="nav-group">
-            <span>Workspace</span>
-            <NavLink to="/connected-apps">Connected apps</NavLink>
-            <NavLink to="/activity">Activity</NavLink>
-            <NavLink to="/workspaces">Workspace admin</NavLink>
-            <NavLink to="/start">Start page</NavLink>
-          </div>
+          {SECTIONS.map((s) => {
+            const here = section?.id === s.id;
+            return (
+              <div key={s.id} className="nav-section">
+                <Link
+                  to={s.to}
+                  className={here ? "active" : undefined}
+                  aria-current={here && loc.pathname === s.to ? "page" : undefined}
+                >
+                  {s.label}
+                  {s.id === "decisions" && mine > 0 && (
+                    <span className="count" aria-label={`${mine} waiting on you`}>
+                      {mine}
+                    </span>
+                  )}
+                </Link>
+                {here && s.pages.length > 0 && (
+                  <div className="nav-sub" aria-label={`${s.label} pages`} role="group">
+                    {s.pages.map((p) => (
+                      <NavLink key={p.to} to={p.to} end>
+                        {p.label}
+                      </NavLink>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </nav>
         <div className="side-foot">
           {apps && (
@@ -193,21 +202,24 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
             <kbd>⌘K</kbd>
           </button>
           <Link className="btn new-btn" to="/intake">
-            New project
+            New request
           </Link>
         </div>
-        <main>{routes}</main>
+        <main>
+          {tabs && <SectionTabs section={tabs} />}
+          {routes}
+        </main>
         <nav className="tabbar" aria-label="Main">
-          <NavLink to="/today">Today</NavLink>
-          <NavLink to="/board">Features</NavLink>
+          <NavLink to="/today">Home</NavLink>
           <NavLink to="/inbox">
-            Approvals{" "}
+            Decisions{" "}
             {mine > 0 && (
               <span className="count" aria-label={`${mine} waiting on you`}>
                 {mine}
               </span>
             )}
           </NavLink>
+          <NavLink to="/board">Projects</NavLink>
           <NavLink to="/more">More</NavLink>
         </nav>
       </div>
@@ -216,24 +228,22 @@ function Shell({ me, onSignOut, onChanged }: { me: Me; onSignOut: () => void; on
   );
 }
 
-/** Mobile "More": every section that doesn't fit the bottom tab bar. */
+/** The pages of one section as tabs, at the top of each of those pages. */
+function SectionTabs({ section }: { section: Section }) {
+  return (
+    <nav className="section-tabs" aria-label={`${section.label} pages`}>
+      {section.pages.map((p) => (
+        <NavLink key={p.to} to={p.to} end>
+          {p.label}
+        </NavLink>
+      ))}
+    </nav>
+  );
+}
+
+/** Mobile "More": every page that doesn't fit the bottom tab bar, by section. */
 function More({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
-  const links: [string, string][] = [
-    ["Start a new product", "/products"],
-    ["Products", "/products"],
-    ["Roadmap", "/roadmap"],
-    ["Changes", "/changes"],
-    ["Incidents", "/incidents"],
-    ["Pilot", "/pilot"],
-    ["Costs", "/costs"],
-    ["Agent health", "/health"],
-    ["Inventory", "/inventory"],
-    ["Lessons", "/lessons"],
-    ["Connected apps", "/connected-apps"],
-    ["Activity", "/activity"],
-    ["Workspace admin", "/workspaces"],
-    ["Start page", "/start"],
-  ];
+  const groups = SECTIONS.filter((s) => s.pages.length > 0);
   return (
     <>
       <div className="page-head">
@@ -244,10 +254,16 @@ function More({ me, onSignOut }: { me: Me; onSignOut: () => void }) {
       </div>
       <div className="panel">
         <nav className="more-list pad" aria-label="More sections">
-          {links.map(([label, to]) => (
-            <Link key={label + to} to={to}>
-              {label}
-            </Link>
+          <Link to="/intake">New request</Link>
+          {groups.map((s) => (
+            <div key={s.id} className="more-group">
+              <h2>{s.label}</h2>
+              {s.pages.map((p) => (
+                <Link key={p.to} to={p.to}>
+                  {p.label}
+                </Link>
+              ))}
+            </div>
           ))}
           <button type="button" onClick={onSignOut}>
             Sign out ({me.name || me.login})

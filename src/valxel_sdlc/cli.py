@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import json
+from typing import Any
 from pathlib import Path
 import sys
 import tempfile
@@ -58,10 +59,10 @@ def _demo(args: argparse.Namespace) -> int:
 
 
 def _examples_only(settings) -> bool:
-    """True when the settings come from the tool's own config directory (the example products)."""
-    from .config import default_config_dir
+    """True when the products are the tool's example registry's, not a deployment's own."""
+    from .config import tool_config_dir
 
-    return Path(settings.config_dir).resolve() == default_config_dir().resolve()
+    return Path(settings.registry_file or "").resolve() == (tool_config_dir() / "registry.yaml").resolve()
 
 
 def _repos(args: argparse.Namespace, github=None) -> int:
@@ -71,8 +72,8 @@ def _repos(args: argparse.Namespace, github=None) -> int:
     if settings.governance_source == "github" and _examples_only(settings):
         # The built-in registry lists fictional products (for tests and local work): checking them on
         # GitHub only reports orgs that don't exist, and the real products go unchecked.
-        raise SystemExit("valxel repos is reading the example registry: set VALXEL_CONFIG_DIR to the "
-                         "deployment's config (valxel-platform/sdlc-config/config)")
+        raise SystemExit("valxel repos is reading the example registry: set VALXEL_REGISTRY_FILE to the "
+                         "deployment's registry (valxel-platform/sdlc-register's registry.yaml)")
     services = build_services(settings)
     gh = github or _admin_github(settings)
     reports = repo_standards.run(services, gh, apply=args.action == "apply", only=args.repo or None)
@@ -83,11 +84,92 @@ def _repos(args: argparse.Namespace, github=None) -> int:
     return 0 if all(r.ok for r in reports) else 1
 
 
+def _catalog_report(services, product: str) -> int:
+    from . import estate
+    from .governance.errors import GovernanceError
+
+    if not product:
+        raise SystemExit("valxel estate catalog needs --product")
+    try:
+        print(json.dumps(estate.catalog_report(services, product), indent=2, default=str))
+    except (GovernanceError, KeyError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+    return 0
+
+
+def _estate(args: argparse.Namespace, github=None) -> int:
+    """A workspace's estate (valxel_sdlc.estate, ADR 0016): check the domain maps against the registry,
+    or create a workspace's estate before its second domain."""
+    from . import estate
+
+    settings = load_settings(mode="stub", database_url="")
+    services = build_services(settings)
+    if args.action == "catalog":
+        return _catalog_report(services, args.product)
+    if args.action == "check":
+        findings = estate.check(services)
+        if args.json:
+            print(json.dumps(findings, indent=2))
+        else:
+            print(estate.describe(findings) or "Every estate's domain map agrees with the registry.")
+        return 1 if findings else 0
+    if not (args.workspace and args.org):
+        raise SystemExit("valxel estate create needs --workspace and --org")
+    if settings.governance_source == "github" and _examples_only(settings):
+        raise SystemExit("valxel estate is reading the example registry: set VALXEL_REGISTRY_FILE to the "
+                         "deployment's registry (valxel-platform/sdlc-register's registry.yaml)")
+    services.github = github or _admin_github(settings)  # creating a repo needs the Provisioning App (security S4)
+    try:
+        res = estate.create(services, args.workspace, args.org, name=args.name or args.workspace,
+                            architects=[a.strip() for a in args.architects.split(",") if a.strip()],
+                            by=os.environ.get("USER", "operator"),
+                            registry_repo=os.environ.get("VALXEL_REGISTRY_REPO", ""), repo=args.repo)
+    except estate.EstateError as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        for st in res["steps"]:
+            said = st.get("url") or st.get("repo") or st.get("why") or st.get("error", "")
+            print(f"{'ok ' if st['ok'] else 'ERR'} {st['step']}: {said}")
+    return 0 if res["ok"] else 1
+
+
+def _aws_local(args: argparse.Namespace) -> int:
+    """AWS on moto (valxel_sdlc.cloud.aws.local): refused unless AWS_ENDPOINT_URL is moto on this
+    machine or in the laptop compose project, so it can't make stacks or buckets in a real account."""
+    from urllib.parse import urlsplit
+
+    from .cloud.aws import local
+
+    host = urlsplit(os.environ.get("AWS_ENDPOINT_URL", "")).hostname or ""
+    if host not in local.EMULATOR_HOSTS:
+        raise SystemExit("valxel aws-local is for moto on the laptop tier: AWS_ENDPOINT_URL isn't set to it "
+                         "(valxel dev aws on)")
+    if args.action == "seed":
+        made = local.seed()
+        print(f"moto seeded: {', '.join(made) or 'nothing new'}")
+        return 0
+    if not args.workspace:
+        raise SystemExit("valxel aws-local connect <workspace> [lite|full]")
+    from .connections import Connections
+
+    conns = build_services(load_settings()).connections
+    if not isinstance(conns, Connections) or conns.aws is None:
+        raise SystemExit("AWS connections aren't on: run `valxel dev aws on`, then `valxel dev up`")
+    ext = conns.external_id(args.workspace, "laptop")
+    local.deploy_stack(local.client("cloudformation"), args.workspace, external_id=ext, mode=args.mode)
+    got = conns.aws_check(args.workspace, account=local.ACCOUNT, mode=args.mode, actor="laptop")
+    print(f"{args.workspace} is connected to moto's account {local.ACCOUNT} ({args.mode} mode): {got.get('id', '')}")
+    return 0
+
+
 def _acceptance(args: argparse.Namespace, github=None) -> int:
     from pathlib import Path
 
     from . import acceptance
 
+    quality = None
     if args.catalog:
         text = Path(args.catalog).read_text()
     else:
@@ -98,15 +180,19 @@ def _acceptance(args: argparse.Namespace, github=None) -> int:
         if not repo:
             raise SystemExit(f"{args.product} has no acceptance repo (role: acceptance in its product.yaml)")
         text = (github or _admin_github(settings)).get_file(repo=repo, path="catalog.json", ref="")
+        quality = product.quality
     catalog = acceptance.load_catalog(text)
     pairs = acceptance.overlaps_in(catalog)
+    gaps = acceptance.journey_gaps(catalog, quality)  # the product owners' critical journeys, each proven
     if args.json:
-        print(json.dumps({"tests": len(catalog), "overlaps": pairs}, indent=2))
+        print(json.dumps({"tests": len(catalog), "overlaps": pairs, "journeys": gaps}, indent=2))
     else:
         print(f"{len(catalog)} acceptance tests, {len(pairs)} covered by another test")
         for p in pairs:
             print(f"  {p['test']}\n    is within {p['within']}\n    covers {', '.join(p['covers'])}")
-    return 1 if pairs else 0
+        for g in gaps:
+            print(f"  {g}")
+    return 1 if pairs or gaps else 0
 
 
 def _admin_github(settings):
@@ -144,6 +230,29 @@ def _revoke_sessions(login: str, sessions=None) -> int:
     return 0
 
 
+def _revoke_assistant(login: str, client: str, grants=None) -> int:
+    """Cut off one assistant (MCP or A2A client) for `login` on every replica within 30 seconds
+    (web/assistant_grants.py, fix 5); their sessions and other assistants keep working."""
+    if grants is None:
+        url = _database_url()
+        if not url:
+            print("Set DATABASE_URL to the tool's database.", file=sys.stderr)
+            return 2
+        from psycopg.rows import dict_row
+
+        from .tenancy import PLATFORM, bound, make_pool
+        from .web.assistant_grants import PostgresGrants
+
+        with bound(PLATFORM):
+            grants = PostgresGrants(make_pool(url, kwargs={"autocommit": True, "prepare_threshold": 0,
+                                                           "row_factory": dict_row}))
+    if not grants.revoke(login, client, by="operator", reason="valxel assistants revoke"):
+        print(f"No assistant {client} has acted for {login}.", file=sys.stderr)
+        return 1
+    print(f"Revoked {client} for {login}: its tokens stop working within 30 seconds.")
+    return 0
+
+
 def _verify_audit(store=None, log=None, anchors=None) -> int:
     """Exit 0 when every workspace's audit log and the change log chain intact, 1 when one was altered."""
     from .workspaces import verify_chain
@@ -178,7 +287,7 @@ def _verify_anchors(store, log, anchors=None) -> int:
     """Each chain against the heads anchored under Object Lock (audit_anchors.py), when there are."""
     from . import audit_anchors
 
-    anchors = anchors or audit_anchors.S3Anchors.from_env()
+    anchors = anchors or audit_anchors.ObjectAnchors.from_env()
     if anchors is None:
         print("anchors: none configured (VALXEL_AUDIT_ANCHOR_BUCKET): the chains were checked only against themselves")
         return 0
@@ -214,10 +323,20 @@ def _verify_changes(log=None) -> int:
 
 
 def _workspaces(args, engine=None) -> int:
-    """valxel workspaces owner <ws> --github LOGIN | list: bootstrapping, before anyone can sign in as admin."""
+    """valxel workspaces owner <ws> --github LOGIN | list: bootstrapping, before anyone can sign in as
+    admin. pause <ws> --reason: a Valxel operator stops a workspace's agents (fix 8)."""
     from .workspaces import WorkspaceError
 
+    if engine is None:
+        if not _database_url():
+            print("Set DATABASE_URL to the tool's database.", file=sys.stderr)
+            return 2
+        from .api.app import create_engine_from_env
+
+        engine, _ = create_engine_from_env()
     ws = engine.services.workspaces
+    if args.action == "pause":
+        return _pause_workspace(ws, args.workspace, args.reason)
     if args.action == "list":
         names = sorted({e.workspace for e in engine.services.settings.registry.values()} | {
             w["id"] for w in ws.store.list("workspace")})
@@ -237,6 +356,23 @@ def _workspaces(args, engine=None) -> int:
     return 0
     
     
+def _pause_workspace(ws, workspace: str, reason: str) -> int:
+    """valxel workspaces pause <ws> --reason: a Valxel operator stops a workspace's agents (fix 8)."""
+    from .workspaces import WorkspaceError
+
+    if not workspace or not reason.strip():
+        print("Name the workspace and say why: --reason.", file=sys.stderr)
+        return 2
+    try:
+        ws.pause(workspace, actor="operator", reason=reason)
+    except WorkspaceError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"{workspace} is paused: no new agent session starts, running ones end within seconds, "
+          "decisions wait. An admin resumes it from the web app.")
+    return 0
+
+
 def _usage_context(args, engine=None) -> int:
     """valxel usage context: the ledger's context measurements (valxel_sdlc.context)."""
     from datetime import UTC, datetime, timedelta
@@ -254,6 +390,26 @@ def _usage_context(args, engine=None) -> int:
     rows = report(engine.services.ledger.records(product_id=args.product, since=since), weeks=args.weeks)
     print(json.dumps(rows, indent=2) if args.json else table(rows))
     return 0
+
+
+def _rebuild_links(args, engine=None) -> int:
+    """valxel links rebuild [--product X]: what depends on what, read again from Git (knowledge/links.py)."""
+    from .knowledge.links import rebuild
+
+    if engine is None:
+        if not _database_url():
+            print("Set DATABASE_URL to the tool's database.", file=sys.stderr)
+            return 2
+        from .api.app import create_engine_from_env
+
+        engine, _ = create_engine_from_env()
+    if args.product and args.product not in engine.services.settings.registry:
+        print(f"Unknown product {args.product}", file=sys.stderr)
+        return 2
+    done = rebuild(engine.services, [args.product] if args.product else None)
+    for pid, said in done.items():
+        print(f"{pid:<12} {said}")
+    return 1 if any(said.startswith("not rebuilt") for said in done.values()) else 0
 
 
 def _scaffolding(args, engine=None) -> int:
@@ -286,6 +442,51 @@ def _pilot_report(args, engine=None) -> int:
     return 0
 
 
+def _grader(args: argparse.Namespace) -> int:
+    """`valxel grader`: the production grader, from the tool's image with its own identity (ADR 0018)."""
+    import time
+
+    from .grader import feed, production
+
+    k = feed.key()
+    if not k:
+        print("valxel grader needs VALXEL_GRADER_KEY (or VALXEL_GRADER_KEY_FILE), as the tool has it.", file=sys.stderr)
+        return 2
+    store = production.DirStore(args.state_dir)
+    services, percent, floor = None, float(os.environ.get("VALXEL_GRADER_PROBE_PERCENT") or 0), None
+    if percent:  # critic probes and the sampled judge call models: on the eval gateway's key only
+        import yaml
+
+        from .config import config_file, load_settings
+        from .services import build_services
+
+        settings = load_settings()
+        services = build_services(settings)
+        bar = (yaml.safe_load(config_file(settings.config_dir, "evals.yaml").read_text()) or {}).get("bar") or {}
+        floor = bar.get("critic_recall_floor")
+    else:
+        bar = {}
+    calls = int(os.environ.get("VALXEL_GRADER_CALLS_PER_DAY") or 60)
+    while True:
+        try:
+            out = production.run_once(args.tool_url, k, store, services=services, percent=percent,
+                                      calls_per_day=calls, floor=floor)
+            if services is not None:  # what the tool asks: safe-mode replays, governance pull requests
+                from .grader import governance
+
+                production.do_requests(args.tool_url, k, store, services,
+                                       governance=lambda svc, r: governance.check(
+                                           svc, r, sources=governance.lesson_sources, bar=bar))
+            print(json.dumps({"cursor": out["cursor"], "products": len(out["metrics"]), "proposals": out["proposals"]}))
+        except Exception as exc:  # noqa: BLE001 - the tool may be restarting: the next read catches up
+            print(f"grader: the feed couldn't be read ({exc}); trying again", file=sys.stderr)
+            if not args.every:
+                return 1
+        if not args.every:
+            return 0
+        time.sleep(args.every)
+
+
 def _eval(args: argparse.Namespace) -> int:
     """Export eval cases, or replay them under the config in use and a candidate and compare."""
     import os
@@ -293,6 +494,8 @@ def _eval(args: argparse.Namespace) -> int:
 
     from . import evals
 
+    # Replays aren't real work: their traces go to Langfuse's test project (ADR 0011).
+    os.environ["VALXEL_TRACE_ENVIRONMENT"] = "test"
     settings = load_settings(mode=args.mode)
     phases = tuple(args.phase or ())
     classes = tuple(args.data_class or ("general",))
@@ -529,18 +732,51 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     r.add_argument("action", choices=["check", "apply"])
     r.add_argument("--repo", action="append", default=[], metavar="ORG/REPO", help="Only these repos")
     r.add_argument("--json", action="store_true", help="Print the reports as JSON")
+    es = sub.add_parser("estate", help="A workspace's estate: check domain maps against the registry, or create "
+                                       "one before a workspace's second domain (ADR 0016)")
+    es.add_argument("action", choices=["check", "create", "catalog"])
+    es.add_argument("--product", help="catalog: show a product's mapped rules and test links as JSON")
+    es.add_argument("--workspace", help="create: the workspace")
+    es.add_argument("--org", help="create: the GitHub org the estate repo goes in")
+    es.add_argument("--repo", default="estate-governance", help="create: the estate repo's name")
+    es.add_argument("--name", default="", help="create: the estate's name")
+    es.add_argument("--architects", default="",
+                    help="create: who approves programs and the domain map (teams or logins, comma-separated)")
+    es.add_argument("--json", action="store_true")
     a = sub.add_parser("acceptance", help="Review a product's acceptance tests for overlap")
     a.add_argument("action", choices=["review"])
     src = a.add_mutually_exclusive_group(required=True)
     src.add_argument("--product", help="Product id; reads catalog.json from its acceptance repo (GitHub App)")
     src.add_argument("--catalog", help="A local catalog.json")
     a.add_argument("--json", action="store_true")
+    sub.add_parser("post-deploy", help="After a release is deployed: probe it and judge its first minutes; "
+                                       "propose the revert if it fails (valxel_sdlc.post_deploy)")
+    rh = sub.add_parser("rehearse", help="A step of the release rehearsal: a release against a copy of the tool's "
+                                         "database (valxel_sdlc.rehearsal)")
+    rh.add_argument("step", nargs=argparse.REMAINDER, help="serve | install | sql LABEL | copy | smoke LABEL | done")
+    cx = sub.add_parser("cloud-access", help="A workspace's connect stack after the first click: render an "
+                        "account's copy, review a change, or apply an approved version (the provisioning worker)")
+    cx.add_argument("action", choices=["render", "review", "apply"])
+    cx.add_argument("--template", default="deploy/customer-stack.yaml", help="render: the connect template")
+    cx.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="render: a locked setting")
+    cx.add_argument("--old", help="review: the version now applied")
+    cx.add_argument("--new", help="review: the proposed version")
+    cx.add_argument("--repo", help="apply: the cloud-access repository (owner/repo)")
+    cx.add_argument("--run", type=int, help="apply: the GitHub Actions run that uploaded the version")
+    cx.add_argument("--environment", choices=["cloud-access-nonprod", "cloud-access-prod"])
+    cx.add_argument("--workspace")
+    cx.add_argument("--account")
+    cx.add_argument("--region")
+    cx.add_argument("--product", help="apply: the product whose design asked for the change")
     g = sub.add_parser("glitchtip-token", help="The token for a product's GlitchTip webhook URL")
     g.add_argument("product")
     st = sub.add_parser("signals-token", help="A sender's signals token: a product's (Alertmanager, OpenChoreo, "
-                                              "tickets) or a data plane account's (CloudWatch, Inspector)")
-    st.add_argument("kind", choices=["product", "account"])
-    st.add_argument("name", help="The product id or the 12-digit AWS account")
+                                              "tickets), a data plane account's (CloudWatch, Inspector) or a "
+                                              "Google Cloud project's (Cloud Monitoring, Security Command Center) or "
+                                              "an Azure subscription's (Azure Monitor, Defender for Cloud)")
+    st.add_argument("kind", choices=["product", "account", "project", "subscription"])
+    st.add_argument("name", help="The product id, the 12-digit AWS account, the Google Cloud project ID or the "
+                                 "Azure subscription ID")
     c = sub.add_parser("changes", help="Check the production change log's hash chain (DATABASE_URL)")
     c.add_argument("action", choices=["verify"])
     au = sub.add_parser("audit", help="Check the hash chains of every workspace's audit log and of the production "
@@ -550,6 +786,12 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
                                          "someone who left")
     se.add_argument("action", choices=["revoke"])
     se.add_argument("login", help="Their GitHub login, or the email they sign in with")
+    authz_p = sub.add_parser("authz", help="Who may do what (ADR 0015): the rules, and where each is decided today")
+    authz_p.add_argument("action", choices=["rules"])
+    asg = sub.add_parser("assistants", help="Cut off one assistant (an MCP or A2A client) for someone (DATABASE_URL)")
+    asg.add_argument("action", choices=["revoke"])
+    asg.add_argument("login", help="The email they sign in with")
+    asg.add_argument("client", help="The client ID the assistant's tokens were issued to")
     from .laptop import add_parser as _add_dev
     _add_dev(sub)
     from .vm import add_parser as _add_vm
@@ -559,8 +801,10 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     lc.add_argument("directory", nargs="?", default="lessons")
     wk = sub.add_parser("workspaces", help="Give a workspace its first owner (an existing deployment's), or list them "
                                            "(DATABASE_URL)")
-    wk.add_argument("action", choices=["owner", "list"])
+    wk.add_argument("action", choices=["owner", "list", "pause"])
     wk.add_argument("workspace", nargs="?", default="")
+    wk.add_argument("--reason", default="",
+                    help="pause: why (its people see it); resuming is an admin's, in the web app")
     wk.add_argument("--github", default="", help="The owner's GitHub login")
     wk.add_argument("--email", default="", help="The owner's email")
     wk.add_argument("--name", default="")
@@ -569,6 +813,10 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     us.add_argument("--product", default=None, help="Only this product")
     us.add_argument("--weeks", type=int, default=4, help="How many weeks back (default 4)")
     us.add_argument("--json", action="store_true")
+    li = sub.add_parser("links", help="What depends on what in products' records: read it again now, rather than at "
+                                      "the daily rebuild (DATABASE_URL)")
+    li.add_argument("action", choices=["rebuild"])
+    li.add_argument("--product", default="", help="Only this product")
     sc = sub.add_parser("scaffolding", help="How much of the coder's output is scaffolding a generator could write, "
                                            "by repo role (DATABASE_URL)")
     sc.add_argument("product")
@@ -596,6 +844,10 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     e.add_argument("--no-injection", action="store_true", help="Leave out the prompt-injection suite (run by default)")
     e.add_argument("--mode", default="live", choices=["live", "stub"])
     e.add_argument("--out", help="Write cases (export) or the full results (run) here")
+    g = sub.add_parser("grader", help="The grader beside the tool (ADR 0018): reads the tool's feed after the fact")
+    g.add_argument("--tool-url", default="http://valxel-api:8080", help="The tool's in-cluster URL")
+    g.add_argument("--state-dir", default="/var/lib/valxel-grader", help="Where the grader keeps its cursor and report")
+    g.add_argument("--every", type=float, default=300.0, help="Seconds between reads; 0 reads once and exits")
     inc = sub.add_parser("inception", help="Draft a product's brief, then (with the approved brief) its "
                                            "architecture and roadmap")
     inc.add_argument("--vision", help="A Markdown vision: '# Name', the idea, then optional '## Goals', '## Users', "
@@ -617,13 +869,14 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     en.add_argument("--product", required=True)
     en.add_argument("--approver", required=True, help="Who approved the product gate (production is created for them)")
     en.add_argument("--mode", default="stub", choices=["live", "stub"])
-    gl = sub.add_parser("go-live", help="Move a hosted lite product to the customer's VM (dev, staging and production), "
-                                        "or retire its hosted environments once it is live")
+    gl = sub.add_parser("go-live", help="Move a lite product from the shared non-production plane to its own "
+                                        "VMs (dev, staging and production), or remove its shared-plane "
+                                        "environments once it is live")
     gl.add_argument("--product", required=True)
     gl.add_argument("--by", default=os.environ.get("USER", ""), help="Who decided to go to production (a person)")
     gl.add_argument("--vm", help="The non-production VM's Docker host, e.g. ssh://valxel@10.0.1.5")
     gl.add_argument("--prod-vm", default="", help="Production's own VM, if it has one")
-    gl.add_argument("--retire", action="store_true", help="Remove the hosted dev and staging (after the PR merged)")
+    gl.add_argument("--retire", action="store_true", help="Remove its dev and staging from the shared plane (after the PR merged)")
     gl.add_argument("--mode", default="stub", choices=["live", "stub"])
     ca = sub.add_parser("capacity", help="Propose a production stage step, or review production against the "
                                          "capacity plan, as a pull request to runtime/capacity.yaml")
@@ -645,7 +898,22 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     oc.add_argument("--by", default=os.environ.get("USER", ""), help="record: who entered it")
     oc.add_argument("--dry-run", action="store_true", help="read: don't record the reading")
     oc.add_argument("--json", action="store_true")
+    al = sub.add_parser("aws-local", help="The laptop tier's AWS on moto, inside the api container (`valxel dev aws` "
+                                          "runs it): seed, or connect <workspace> [lite|full]")
+    al.add_argument("action", choices=["seed", "connect"])
+    al.add_argument("workspace", nargs="?", default="")
+    al.add_argument("mode", nargs="?", default="full", choices=["lite", "full"])
     args = p.parse_args(argv)
+    if args.cmd == "post-deploy":
+        from .post_deploy import main as post_deploy
+
+        return post_deploy([])
+    if args.cmd == "rehearse":
+        from .rehearsal import main as rehearse
+
+        return rehearse(args.step)
+    if args.cmd == "aws-local":
+        return _aws_local(args)
     if args.cmd == "lessons-check":
         from .lessons import check_dir
         problems = check_dir(args.directory)
@@ -671,10 +939,21 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
 
         services = build_services(load_settings(mode=args.mode))
         try:  # a lite product is hosted on the shared plane until it goes live
-            mode = (services.snapshot(args.product).product.runtime or {}).get("mode") or "full"
+            runtime = services.snapshot(args.product).product.runtime or {}
         except Exception:
-            mode = "full"
-        out = environments(services, product_id=args.product, approver=args.approver, mode=mode)
+            runtime = {}
+        mode = runtime.get("mode") or "full"
+        if mode != "lite" and (runtime.get("cloud") or {}).get("provider") in ("gcp", "azure"):
+            from .dataplanes import build as build_planes
+
+            built = build_planes(services, product_id=args.product, cloud=runtime["cloud"], approver=args.approver)
+            for plane, st in (built.get("planes") or {}).items():
+                print(f"{plane}: {st['state']}" + (f" ({st['why']})" if st.get("why") else "")
+                      + (f" {st['pr']}" if st.get("pr") else ""))
+            for why in built.get("waiting") or []:
+                print(f"waiting: {why}")
+        out = environments(services, product_id=args.product, approver=args.approver, mode=mode,
+                           planes=runtime.get("data_planes"))
         print(out.get("why") or f"Created for {out['approved_by']}: " + ", ".join(f"{k} {v}" for k, v in out["created"].items()))
         return 0 if not out.get("waiting") else 2
     if args.cmd == "provisioner":
@@ -712,6 +991,7 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
     if args.cmd == "worker":
         return _worker(args)
     if args.cmd == "session-runner":
+        from . import code_eval_runner  # noqa: F401  (adds the "eval" runtime: a config PR's coder and reviewer evals)
         from .session_runner import serve
 
         serve(args.port)
@@ -728,12 +1008,16 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
         return 0
     if args.cmd == "eval":
         return _eval(args)
+    if args.cmd == "grader":
+        return _grader(args)
     if args.cmd == "pilot-report":
         return _pilot_report(args)
     if args.cmd == "scaffolding":
         return _scaffolding(args)
     if args.cmd == "workspaces":
         return _workspaces(args)
+    if args.cmd == "links":
+        return _rebuild_links(args)
     if args.cmd == "usage":
         return _usage_context(args)
     if args.cmd == "changes":
@@ -742,6 +1026,16 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
         return _verify_audit()
     if args.cmd == "sessions":
         return _revoke_sessions(args.login)
+    if args.cmd == "assistants":
+        return _revoke_assistant(args.login, args.client)
+    if args.cmd == "authz":
+        from .authz.rules import table
+
+        for row in table():
+            print(f"{row['action']}\n  {row['says']}\n  today: {row['today']}")
+        return 0
+    if args.cmd == "cloud-access":
+        return _cloud_access(args)
     if args.cmd == "glitchtip-token":
         from .ops.error_tracking import token_for
 
@@ -763,9 +1057,13 @@ def _main(argv: list[str] | None = None, *, github=None) -> int:
             print("Set VALXEL_SIGNALS_TOKEN first (the tool's signals token).", file=sys.stderr)
             return 2
         print(f"Authorization: Bearer {token}")
+        if args.kind in ("project", "subscription"):  # these senders send no header of ours: the token rides the URL
+            print(f"URL query: ?token={token}")
         return 0
     if args.cmd == "repos":
         return _repos(args, github)
+    if args.cmd == "estate":
+        return _estate(args, github)
     if args.cmd == "acceptance":
         return _acceptance(args, github)
     return _demo(args)
@@ -869,3 +1167,28 @@ def _provisioner(args) -> int:
         if args.once:
             return 0
         _time.sleep(args.interval)
+
+
+def _cloud_access(args) -> int:
+    from pathlib import Path
+
+    from . import cloud_access as ca
+
+    try:
+        if args.action == "render":
+            values = dict(kv.split("=", 1) for kv in args.set)
+            print(ca.render(Path(args.template).read_text(), values), end="")
+            return 0
+        if args.action == "review":
+            print(ca.summary(ca.review(Path(args.old).read_text(), Path(args.new).read_text())))
+            return 0
+        from .cloud_access_flow import apply_run
+
+        services: Any = build_services(load_settings())
+        got = apply_run(services, repo=args.repo, run_id=args.run, environment=args.environment,
+                        workspace=args.workspace, account=args.account, region=args.region, product_id=args.product)
+        print(json.dumps({k: got[k] for k in ("status", "change_set") if k in got}))
+        return 0
+    except ca.CloudAccessError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render, screen } from "@testing-library/react";
 import type { AwsResources } from "../api";
-import { AlarmsFiring, AwsResourcesTable } from "./AwsResources";
+import { AlarmsFiring, AwsResourcesTable, SelfProvisionedList } from "./AwsResources";
 
 function aws(over: Partial<AwsResources> = {}): AwsResources {
   return {
@@ -103,4 +103,40 @@ describe("AwsResourcesTable", () => {
     render(<AwsResourcesTable aws={aws({ resources: [aws().resources[1]] })} />);
     expect(screen.queryByText(/Alarms that come with them/)).not.toBeInTheDocument();
   });
+});
+
+describe("SelfProvisionedList", () => {
+  it("shows who provisions a service outside the catalog and how it keeps each guarantee", () => {
+    render(
+      <SelfProvisionedList
+        services={[
+          {
+            name: "product-search",
+            service: "opensearch",
+            provisioned_by: "shp-search-worker",
+            access: { "shp-search-worker": ["write"], "shp-api": ["read"] },
+            guarantees: {
+              security: "KMS at rest, TLS, fine-grained access by pod identity",
+              cost: "production $410",
+            },
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText("Not in the platform catalog")).toBeInTheDocument();
+    expect(screen.getByText(/shp-search-worker provisions it \(infra\/product-search\//)).toBeInTheDocument();
+    expect(screen.getByText("production $410")).toBeInTheDocument();
+    expect(screen.getAllByText("not said")).toHaveLength(3); // audit, observability and metrics weren't said
+  });
+});
+
+it("distinguishes recurring cloud estimates from agent costs", () => {
+  render(
+    <AwsResourcesTable
+      aws={aws({ cloud: "azure", cloud_name: "Azure", monthly_usd: { dev: 1, production: 12.5 } })}
+    />,
+  );
+  expect(screen.getByText(/Estimated Azure infrastructure/)).toBeInTheDocument();
+  expect(screen.getByText("$13.5 USD per month")).toBeInTheDocument();
+  expect(screen.queryByText(/AWS account/)).not.toBeInTheDocument();
 });

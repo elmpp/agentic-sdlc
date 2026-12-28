@@ -73,6 +73,15 @@ def _instrumentation_lines(ctx: dict) -> list[str]:
             "properties: source, duration_ms"]
 
 
+def _rule_lines(ctx: dict) -> list[str]:
+    """Stub judgement: 'must', 'only' or 'at most' in the request states a rule; a live agent decides."""
+    said = " ".join((ctx.get("description") or "").split())
+    rule = next((s for s in re.split(r"(?<=[.!?])\s+", said) if re.search(r"\b(must|only|at most)\b", s, re.I)), "")
+    if not rule:
+        return ["- None: the request states no rule beyond its acceptance criteria"]
+    return [f"- BR-{ctx['feature_id']}-1: {rule[:300].rstrip('.')} (AC-1)", "    why: the request says so"]
+
+
 def spec(ctx: dict, defective: bool) -> str:
     title = ctx["title"]
     if defective:
@@ -92,6 +101,7 @@ def spec(ctx: dict, defective: bool) -> str:
         "", "## Non-functional requirements",
         f"- NFR-1 (performance, G1): {title} answers 95% of requests within 500 ms at the expected peak",
         f"- NFR-2 (accessibility, G1): {title} meets WCAG 2.1 AA (keyboard path, labels, 4.5:1 contrast)",
+        "", "## Business rules", *_rule_lines(ctx),
         "", "## Instrumentation", *_instrumentation_lines(ctx),
         "", "## Constitution articles", "- VX-5", f"- {product_article}",
     ]
@@ -201,6 +211,13 @@ def _stub_contract(ctx: dict, provider: str, repos: list[dict]) -> str:
     return yaml.safe_dump(contract, sort_keys=False).rstrip()
 
 
+def _owner_lines(ctx: dict, provider: str) -> list[str]:
+    from ..knowledge.rules import parse as parse_rules
+
+    return [f"- {r['id']}: {provider}" for r in
+            parse_rules((ctx.get("parent_texts") or {}).get("PRD", ""))["rules"]]
+
+
 def architecture(ctx: dict, defective: bool) -> str:
     deps = [r for r in ctx.get("dependency_repos", []) if _mentions(ctx, r["name"])]
     new = _new_repo(ctx)
@@ -223,14 +240,26 @@ def architecture(ctx: dict, defective: bool) -> str:
     lines += ([f"- {a['id']}: {a['title']}" for a in builds_on] if builds_on else
               ["- None: the architecture record has no accepted decisions yet"])
     lines += [
+        "", "## Options",
+        f"- Option 1 (recommended): extend {provider} and the repos below on their templates",
+        "    fit: the existing components own this behavior; effort: changes in the affected repos; risk: low",
+        "    cost: no new cloud services; the components' sizes in the capacity plan",
+    ]
+    lines += [
         "", "## ADRs",
         (f"- ADR-{ctx['feature_id']}-1: Start {provider} with a versioned API (/api/v1) for {ctx['title'].lower()}"
          if not ctx["repos"] else
          f"- ADR-{ctx['feature_id']}-1: Extend the {provider} API with a versioned endpoint (expand, then contract)"),
+        "    alternatives: change the existing endpoint in place, which breaks its callers",
+        "    consequences: callers move when they are ready; the old version is retired later",
+        f"    owner: {provider}",
     ]
     if new:
         lines.append(f"- ADR-{ctx['feature_id']}-2: Create {new['name']} as its own service: it has its own data, "
                      f"release cadence and scaling, and no existing repo owns that boundary")
+        lines.append(f"    owner: {new['name']}")
+    if owned := _owner_lines(ctx, provider):
+        lines += ["", "## Rule owners", *owned]
     if not defective:
         lines += ["", "## Affected repos"] + [f"- {r['name']} ({r['role']})" for r in repos]
     if new:
@@ -254,7 +283,7 @@ def architecture(ctx: dict, defective: bool) -> str:
                   f"- {record}.read: {record} (who opened which {record}, through which service)",
                   f"- {record}.change: {record} (who changed it, on whose behalf, approved by whom)"]
     lines += ["", "## Endpoints", *_endpoint_lines(repos)]
-    jobs = [r for r in repos if r["role"] == "job"]
+    jobs = [r for r in repos if r["role"] in ("job", "transform")]
     if jobs:
         lines += ["", "## Schedules"] + [f"- {r['name']}: 15 3 * * * America/Chicago; runs {_slug(ctx['title'])} "
                                          "for the day before" for r in jobs]
@@ -270,8 +299,15 @@ def architecture(ctx: dict, defective: bool) -> str:
         lines += ["", "## Channels"] + [f"- {r['name']}: {full}; sms notice" for r in chans]
     agents = [r for r in repos if r["role"] == "agent"]
     if agents:
-        lines += ["", "## Agent tools"] + [f"- {r['name']}: read care__find_patient; propose care__create_task"
-                                           for r in agents]
+        lines += ["", "## Agent tools"] + [
+            f"- {r['name']}: read care__find_patient; propose care__create_task; domain none" for r in agents]
+    apis = [r for r in repos if r["role"] in ("provider", "bff", "mcp-server")]
+    if apis:
+        area = (re.findall(r"[a-z]+", ctx["title"].lower()) or ["record"])[0]
+        lines += ["", "## Access"] + [
+            f"- {r['name']}: permissions {area}.read, {area}.write; calls none" for r in apis] + [
+            f"- role {area.capitalize()} reader: {area}.read",
+            f"- role {area.capitalize()} editor: {area}.read, {area}.write"]
     intakes = [r for r in repos if r["role"] == "document-intake"]
     if intakes:
         lines += ["", "## Documents"] + [
@@ -378,8 +414,10 @@ def _resource_lines(ctx: dict, repos: list[dict], provider: str, lines: list[str
     ADR each and a worker reading any stream."""
     types = (ctx.get("aws_catalog") or {}).get("types") or {}
     text = f"{ctx.get('title', '')} {ctx.get('description', '')}"
-    wanted = [(k, t) for k, t in (("DynamoDB", "dynamodb-table"), ("Kinesis", "kinesis-stream"), ("SQS", "sqs-queue"),
-                                  ("S3", "s3-bucket")) if re.search(rf"\b{k}\b", text) and t in types]
+    found = [(re.search(rf"\b({k})\b", text), t) for k, t in (("DynamoDB|Firestore", "key-value-table"),
+                                                            ("Kinesis", "event-stream"), ("SQS", "queue"),
+                                                            ("S3|Cloud Storage", "object-bucket"))]
+    wanted = [(m.group(1), t) for m, t in found if m and t in types]
     if not wanted:
         return []
     record = _slug(ctx["title"]).split("-", 1)[0] or "record"
@@ -387,14 +425,15 @@ def _resource_lines(ctx: dict, repos: list[dict], provider: str, lines: list[str
     workers = [r["name"].split("/", 1)[-1] for r in repos if r["role"] == "event-worker"]
     out, adrs = ["", "## Resources"], []
     for i, (label, kind) in enumerate(wanted, start=1):
-        name = f"{re.sub(r'[^a-z0-9]+', '-', record.lower()).strip('-')}-{kind.split('-')[0]}"
-        params = {"dynamodb-table": "; partition_key=id", "kinesis-stream": "; retention_hours=168"}.get(kind, "")
+        name = f"{re.sub(r'[^a-z0-9]+', '-', record.lower()).strip('-')}-{re.sub(r'[^a-z0-9]', '', label.lower())}"
+        params = {"key-value-table": "; partition_key=id", "event-stream": "; retention_hours=168"}.get(kind, "")
         out.append(f"- {name}: {kind}{params}")
-        out.append(f"  writes, reads: {owner}" if kind != "kinesis-stream" or not workers else
+        out.append(f"  writes, reads: {owner}" if kind != "event-stream" or not workers else
                    f"  writes: {owner}; reads: {', '.join(workers)}")
         adrs.append(f"- ADR-{ctx['feature_id']}-R{i}: Keep {name} in {label} ({kind}): the request needs it and the "
                     "platform defaults don't serve that access pattern")
-    at = lines.index("## ADRs") + 2 if "## ADRs" in lines else len(lines)
+        adrs.append(f"    owner: {provider}")
+    at = lines.index("## ADRs") + 1 if "## ADRs" in lines else len(lines)
     lines[at:at] = adrs
     return out
 
@@ -434,7 +473,7 @@ def _flowchart(ctx: dict, repos: list[dict]) -> str:
             out.append(f'  {_node_id(r["name"])} -->|"models"| llm_gateway["LLM gateway"]')
         elif r["role"] == "mcp-server":
             out += [f'  {_node_id(r["name"])} -->|"versioned API"| {_node_id(p["name"])}' for p in providers]
-        elif r["role"] == "event-worker":
+        elif r["role"] in ("event-worker", "notifications", "ledger", "search", "realtime"):
             out += [f'  {_node_id(p["name"])} -->|"events (Kafka)"| {_node_id(r["name"])}' for p in providers]
         elif r["role"] == "knowledge":
             out += [f'  {_node_id(p["name"])} -->|"events (Kafka)"| {_node_id(r["name"])}' for p in providers]
@@ -469,6 +508,8 @@ def plan(ctx: dict, defective: bool) -> str:
             "knowledge": ["knowledge.yaml", "evals/questions.yaml"],
             "reporting": ["reporting.yaml"],
             "job": ["job.yaml", "src/job/work.py", "tests/test_work.py"],
+            "workflow": ["src/workflow/workflows.py", "src/workflow/activities.py", "tests/test_workflows.py"],
+            "transform": ["transform.yaml", "dbt/models/sources.yml", "dbt/models/marts/marts.yml"],
             "connector": ["integration.yaml", "src/integration/mapping.py", "tests/test_mapping.py"],
             "code-sandbox": ["workload.yaml", "tests/test_server.py"],
             "document-intake": ["intake.yaml", "contracts/lock.yaml", "tests/test_api.py"],
@@ -476,6 +517,17 @@ def plan(ctx: dict, defective: bool) -> str:
             "agent": [f"src/agent/prompts/{slug}.md", f"evals/cases/{slug}.jsonl"],
             "event-worker": [f"src/main/java/com/valxel/worker/{slug.replace('-', '')}/Handler.java",
                              f"src/main/resources/db/migration/V2__{slug.replace('-', '_')}.sql"],
+            "notifications": [f"src/main/resources/notifications/{slug}.txt",
+                              "src/main/java/com/valxel/worker/notify/Sender.java"],
+            "ledger": ["src/main/java/com/valxel/worker/ledger/Posting.java",
+                       f"src/main/resources/db/migration/V2__{slug.replace('-', '_')}.sql"],
+            "search": ["src/main/java/com/valxel/worker/search/DocumentUpsertedHandler.java",
+                       f"src/main/resources/db/migration/V2__{slug.replace('-', '_')}.sql"],
+            "realtime": ["src/main/java/com/valxel/service/realtime/Message.java", "access.yaml"],
+            "api-edge": ["src/main/resources/application.yaml",
+                         "src/test/java/com/valxel/edge/EdgeIntegrationTest.java"],
+            "site": [f"src/app/{slug}/page.tsx", "src/catalog.ts"],
+            "sdk": ["api/openapi.yaml"],
             "acceptance": [f"tests/{slug}.spec.ts", "catalog.json"],
         }.get(repo["role"], [f"src/{slug}.py"])
         if risky and repo["role"] == "provider":
@@ -554,13 +606,16 @@ def _endpoint_lines(repos: list[dict]) -> list[str]:
         "mcp-server": by_role.get("provider", []),
         "consumer": [],
         "mobile": by_role.get("bff", []),
+        "api-edge": by_role.get("provider", []),
+        "site": by_role.get("api-edge", []),
         "job": by_role.get("provider", []),
     }
     out = []
     for r in repos:
-        if r["role"] in ("library", "acceptance"):
+        if r["role"] in ("library", "acceptance", "sdk"):
             continue
-        vis = {"bff": "external", "event-worker": "none", "mobile": "none", "job": "none",
+        vis = {"bff": "external", "event-worker": "none", "notifications": "none", "mobile": "none", "job": "none",
+               "transform": "none", "ledger": "none", "search": "none", "api-edge": "external", "site": "external",
                "connector": "external", "channel": "external"}.get(r["role"], "project")
         targets = calls.get(r["role"], [])
         out.append(f"- {r['name']}: {vis}" + (f"; calls {', '.join(targets)}" if targets else ""))

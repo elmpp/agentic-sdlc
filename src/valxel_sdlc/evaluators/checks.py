@@ -7,6 +7,8 @@ import re
 
 from ..agents.parse import (
     CASE_KINDS,
+    CASE_LEVELS,
+    LEVELS_BY_VIA,
     NFR_KINDS,
     bullets,
     is_testable,
@@ -15,6 +17,8 @@ from ..agents.parse import (
     parse_affected_repos,
     parse_cases,
     parse_deferred,
+    parse_endpoints,
+    parse_events,
     parse_nfrs,
     parse_tasks,
     parse_trace,
@@ -78,6 +82,10 @@ def _spec(text: str, ctx: dict) -> list[str]:
                 out.append(f"{ac_id} serves {g}, which isn't one of the PRD's goals")
     out += _nfrs(text, goals)
     out += _instrumentation(text, ctx)
+    if "rules" in ((ctx.get("knowledge") or {}).get("architecture") or {}):
+        from ..knowledge.rules import problems
+
+        out += problems(text, ctx["knowledge"], ctx["feature_id"])
     return out
 
 
@@ -209,8 +217,32 @@ def _ux_structure(text: str, ctx: dict) -> list[str]:
     return out
 
 
+def _options(text: str) -> list[str]:
+    """The design weighs its options: the recommended one (the rest of the HLD), and a second only when
+    one genuinely differs, each with its fit, effort, risk and cost, the second with why not."""
+    from ..agents.parse import parse_options
+
+    opts = parse_options(text)
+    if not opts:
+        return ["HLD has no Options: name the recommended approach (and a second when one genuinely differs), each "
+                "with fit, effort, risk and cost a month per environment"]
+    out = []
+    if len(opts) > 2:
+        out.append("Options: at most two, the recommended one and one genuinely different alternative")
+    if [o["n"] for o in opts if o["recommended"]] != [1]:
+        out.append("Options: Option 1 is the recommended one, marked '(recommended)', and the only one")
+    for o in opts:
+        missing = [k for k in ("fit", "effort", "risk", "cost") if not o.get(k)]
+        if missing:
+            out.append(f"Option {o['n']}: say its {', '.join(missing)}")
+        if not o["recommended"] and not o.get("why not"):
+            out.append(f"Option {o['n']}: say 'why not': why Option 1 is recommended over it")
+    return out
+
+
 def _architecture(text: str, ctx: dict) -> list[str]:
     out = coverage(text, ctx, "HLD")
+    out += _options(text)
     if not bullets(section(text, "ADRs")):
         out.append("HLD records no ADRs")
     repos = parse_affected_repos(text)
@@ -219,7 +251,7 @@ def _architecture(text: str, ctx: dict) -> list[str]:
     new = parse_new_repos(text)
     known = {r["name"] for r in ctx.get("repos", []) + ctx.get("dependency_repos", [])}
     if new:
-        from ..provisioning import check_proposal
+        from ..repo_policy import check_proposal
 
         if ctx.get("repo_policy"):
             out += check_proposal(ctx["repo_policy"], new, known)
@@ -243,9 +275,16 @@ def _architecture(text: str, ctx: dict) -> list[str]:
     out += _emitters(text, repos, ctx)
     out += _acceptance(repos, ctx)
     out += _endpoints(text, repos, ctx)
+    out += call_cycles(text)
     from ..jobs import design_findings as schedule_findings
 
     out += schedule_findings(text, repos + [r for r in new if r["name"] not in {x["name"] for x in repos}])
+    from ..pipelines import design_findings as pipeline_findings
+
+    out += pipeline_findings(text, repos + [r for r in new if r["name"] not in {x["name"] for x in repos}])
+    from ..pipelines import login_findings
+
+    out += login_findings(text, ctx.get("aws_catalog") or {})
     from ..connectors import design_findings as integration_findings
 
     out += integration_findings(text, repos + [r for r in new if r["name"] not in {x["name"] for x in repos}])
@@ -256,6 +295,10 @@ def _architecture(text: str, ctx: dict) -> list[str]:
     from ..agent_tools import design_findings as agent_tools_design
 
     out += agent_tools_design(text, repos + [r for r in new if r["name"] not in {x["name"] for x in repos}])
+    from ..access_model import design_findings as access_design
+
+    out += access_design(text, repos + [r for r in new if r["name"] not in {x["name"] for x in repos}],
+                         ctx.get("access_record") or {})
     from ..documents import design_findings as documents_design
 
     out += documents_design(text, repos + [r for r in new if r["name"] not in {x["name"] for x in repos}])
@@ -278,15 +321,52 @@ def _architecture(text: str, ctx: dict) -> list[str]:
         from ..knowledge import design_review
 
         out += design_review(text, ctx["knowledge"], ctx.get("feature_id", ""))["findings"]
+        from ..knowledge import owners
+
+        if "rules" in (ctx["knowledge"].get("architecture") or {}):
+            out += owners.problems(text, (ctx.get("parent_texts") or {}).get("PRD", ""), ctx["knowledge"],
+                                   {r["name"] for r in [*(ctx.get("repos") or []), *new]})
     return out
 
 
-RUNTIME_ROLES = ("provider", "event-worker", "consumer", "agent", "mcp-server", "knowledge", "reporting", "job",
+RUNTIME_ROLES = ("provider", "event-worker", "notifications", "ledger", "search", "realtime", "api-edge", "site",
+                 "consumer", "agent", "mcp-server", "knowledge", "reporting", "transform",
+                 "job", "workflow",
                  "connector", "code-sandbox", "document-intake",
                  "channel")
 
 
 EXPOSED_ROLES = RUNTIME_ROLES + ("bff", "mobile")
+
+
+def call_cycles(text: str) -> list[str]:
+    """Synchronous calls (the Endpoints section's `calls`) never go round in a circle: a cycle couples
+    the components into one deployment and can deadlock under load (the dependency graph, ADR 0018)."""
+    from ..agents.parse import parse_endpoints
+
+    graph: dict[str, list[str]] = {}
+    for e in parse_endpoints(text):
+        graph.setdefault(e["repo"].split("/", 1)[-1], []).extend(c.split("/", 1)[-1] for c in e["calls"])
+    out, seen, done = [], set(), set()
+
+    def visit(node: str, path: list[str]) -> None:
+        if node in path:
+            loop = [*path[path.index(node):], node]
+            key = frozenset(loop)
+            if key not in seen:
+                seen.add(key)
+                out.append(f"Synchronous calls go round in a cycle: {' -> '.join(loop)}: break it with an "
+                           "event or by turning one call around")
+            return
+        if node in done:
+            return
+        for nxt in graph.get(node, []):
+            visit(nxt, [*path, node])
+        done.add(node)
+
+    for start in sorted(graph):
+        visit(start, [])
+    return out
 
 
 def _endpoints(text: str, repos: list[dict], ctx: dict) -> list[str]:
@@ -310,8 +390,11 @@ def _endpoints(text: str, repos: list[dict], ctx: dict) -> list[str]:
         bad = [v for v in e["visibility"] if v not in VISIBILITIES]
         if bad:
             out.append(f"{repo}: unknown visibility {', '.join(bad)} (use {', '.join(VISIBILITIES)})")
-        # A connector is external exactly when the vendor calls its webhooks (connectors.endpoint_findings).
-        if "external" in e["visibility"] and roles.get(repo) not in ("bff", "connector", "channel"):
+        # A connector is external exactly when the vendor calls its webhooks (connectors.endpoint_findings);
+        # the API edge is the partners' entry and a public site the search engines', each with no sign-in of
+        # people (template-api-edge, template-site).
+        public = ("bff", "connector", "channel", "api-edge", "site")
+        if "external" in e["visibility"] and roles.get(repo) not in public:
             if roles.get(repo) == "consumer":
                 out.append(f"{repo} is a web app: it reaches the internet through the product's BFF, not directly (VX-17)")
             elif not external_adr:
@@ -476,7 +559,7 @@ def _datasets(text: str, repos: list[dict], ctx: dict) -> list[str]:
     or indexes it, and stays compatible with the version already released."""
     from .. import datasets as ds
     from ..agents.parse import parse_events
-    from ..repo_standards import standard_file_path
+    from ..repo_files import standard_file_path
     from ..retrieval import parse_knowledge
 
     contracts, out = ds.parse_hld(text)
@@ -645,7 +728,7 @@ def _plan(text: str, ctx: dict) -> list[str]:
         if not named and not str(t.get("why") or "").strip():
             out.append(f"{t.get('id')} implements no acceptance criterion and doesn't say why it's needed "
                        "(work the PRD doesn't ask for)")
-    out += _cases(text, reqs, deferred, tasks)
+    out += _cases(text, reqs, deferred, tasks) + _integration_cases(text, ctx)
     affected = {r["name"] for r in parse_affected_repos(ctx.get("parent_texts", {}).get("HLD", ""))}
     for t in tasks:
         if affected and t.get("repo") not in affected:
@@ -655,6 +738,33 @@ def _plan(text: str, ctx: dict) -> list[str]:
     from .. import acceptance
 
     out += acceptance.check_plan(text, {**ctx, "plan_tasks": tasks})
+    return out
+
+
+def _integration_cases(text: str, ctx: dict) -> list[str]:
+    """Each interaction the design adds between components is tested where they meet, not only in
+    each one's unit tests: every event the HLD names, and every call from or to a repo the feature
+    changes, needs a case at level integration or acceptance whose description or test names it
+    (the event type, or both components)."""
+    hld = ctx.get("parent_texts", {}).get("HLD", "")
+    if not hld:
+        return []
+    joined = [(c["what"] + " " + c["ref"]).lower() for c in parse_cases(text)
+              if c["level"] in ("integration", "acceptance")]
+    out = []
+    for e in parse_events(hld):
+        if not any(e["type"].lower() in j for j in joined):
+            out.append(f"No integration test for event {e['type']}: add a case at level integration or "
+                       "acceptance that names it (published, then applied by its readers)")
+    changed = {_short(r["name"]) for r in parse_affected_repos(hld)}
+    for ep in parse_endpoints(hld):
+        caller = _short(ep["repo"])
+        for callee in (_short(c) for c in ep["calls"]):
+            if changed and caller not in changed and callee not in changed:
+                continue  # neither side changes in this feature
+            if not any(caller.lower() in j and callee.lower() in j for j in joined):
+                out.append(f"No integration test for {caller} calling {callee}: add a case at level "
+                           "integration or acceptance whose description names both")
     return out
 
 
@@ -694,6 +804,16 @@ def _screens(tasks: list[dict], ctx: dict) -> list[str]:
     return out
 
 
+def _level(c: dict) -> list[str]:
+    """A case's level is a known one, and fits its test reference."""
+    if c["level"] and c["level"] not in CASE_LEVELS:
+        return [f"{c['id']}'s level {c['level']!r} is not one of: {', '.join(CASE_LEVELS)}"]
+    if c["level"] and c["via"] in LEVELS_BY_VIA and c["level"] not in LEVELS_BY_VIA[c["via"]]:
+        return [f"{c['id']} is at level {c['level']}, but its test '{c['ref']}' runs at "
+                f"{' or '.join(LEVELS_BY_VIA[c['via']])}"]
+    return []
+
+
 def _cases(text: str, reqs: list[str], deferred: dict, tasks: list[dict]) -> list[str]:
     """The plan's test cases: every requirement not deferred has one, each names a requirement the
     PRD has, a known kind and a test reference the pipeline can check."""
@@ -709,6 +829,7 @@ def _cases(text: str, reqs: list[str], deferred: dict, tasks: list[dict]) -> lis
             out.append(f"{c['id']} tests {c['req']}, which the PRD doesn't have")
         if c["kind"] not in CASE_KINDS:
             out.append(f"{c['id']}'s kind {c['kind']!r} is not one of: {', '.join(CASE_KINDS)}")
+        out += _level(c)
         if c["via"] == "unknown":
             out.append(f"{c['id']}'s test '{c['ref']}' is not 'TASK-n <file>::<name>', 'acceptance <file> \"<title>\"', "
                        "'suite <name>' or 'manual: <why>'")
@@ -737,6 +858,26 @@ def _operate(text: str, ctx: dict) -> list[str]:
     return [] if bullets(section(text, "What to watch")) else ["Nothing to watch: name the brief's metrics and targets"]
 
 
+FEATURE_ID = re.compile(r"\b[A-Z][A-Z0-9]*-FEAT-\d+\b")
+UNDONE = re.compile(r"\broll(?:ed|ing)? ?back|\bflag(?:ged)? off|\bturned off|\bswitched off", re.I)
+
+
+def _postmortem(text: str, ctx: dict) -> list[str]:
+    """An incident's postmortem against the incident's record (ops/incident.postmortem_record): the
+    sections on-call reads, no feature the record doesn't name, and no undo the record doesn't show."""
+    out = [f"No '## {h}' section" for h in POSTMORTEM_SECTIONS if not section(text, h).strip()]
+    invented = sorted(set(FEATURE_ID.findall(text)) - set(ctx.get("known_features") or []))
+    if invented:
+        out.append(f"Names features the incident's record doesn't: {', '.join(invented)}")
+    if not ctx.get("done") and UNDONE.search(section(text, "What we did")):
+        out.append("'What we did' describes a rollback or flag off; the record shows none was taken")
+    if section(text, "Follow-ups").strip() and not bullets(section(text, "Follow-ups")):
+        out.append("Follow-ups has no bullet: one per follow-up, with who owns it")
+    return out
+
+
+POSTMORTEM_SECTIONS = ("Timeline", "Cause", "What we did", "Follow-ups")
+
 CHECKS = {
     "discovery": _discovery,
     "spec": _spec,
@@ -745,6 +886,7 @@ CHECKS = {
     "plan": _plan,
     "release": _release,
     "operate": _operate,
+    "postmortem": _postmortem,
 }
 
 

@@ -10,8 +10,13 @@ from langgraph.types import Command, interrupt
 from ..agents import GATE_APPROVE_TARGET, GATE_PHASE, NEXT_AFTER_PHASE, PHASE_SPECS
 from ..agents.parse import hld_adrs, parse_affected_repos, parse_cases, parse_tasks
 from ..state import FeatureState
+from ..trace_links import deployed_image
 from .. import lessons, profiles, separation
 from ..independent_review import for_feature as independent_reviews
+from ..knowledge import owners
+from ..knowledge import rules as business
+from ..knowledge.selector import at_gate
+from . import spec_rules
 from .phase import capability_id, design_knowledge, event, gates_status, now, touched_lanes
 from .briefs import hotfix_approvers
 from .infra import _alarms_firing, _apply_capacity, _build_cost, _capacity_change, aws_plan, aws_summary, bind_resource, env_for, oc_target
@@ -98,6 +103,9 @@ def make_gate(gate: str, services):
         # overrides, the contract changes from the versions actually merged, related decisions it
         # doesn't mention, and other approved designs in flight that change the same APIs.
         review = design_review_for(services, snap, ref, state) if gate == "g4" and ref else None
+        # Approving the spec approves its business rules: at G2, or at G4 when there is no G2.
+        prd = (state.get("artifacts") or {}).get("PRD")
+        rules_pack = spec_rules.rules_record(services, snap) if prd and gate == spec_rules.rules_gate(state) else {}
 
         # A feature in a release train is approved with its train: it waits here until the train's
         # release gate decides, then promotes like any approved G6 (a cancelled train falls back to G6).
@@ -134,14 +142,23 @@ def make_gate(gate: str, services):
             if hosted(snap.product.runtime):
                 interrupt({"type": "external", "wait": "go_live", "product_id": state["product_id"],
                            "feature_id": state["feature_id"], "since": now(),
-                           "label": (f"Waiting for {state['product_id']} to go live: Valxel hosts it while it's "
-                                     "built, so it has no production until it moves to the customer's VM")})
+                           "label": (f"Waiting for {state['product_id']} to go live: while it's built it runs on the "
+                                     "shared non-production plane, so it has no production until it moves to its VMs")})
 
         limits = services.settings.limits
         history, sent_back = correction_history(state, phase), times_sent_back(state, phase)
         allowed = [x for x in GATE_DECISIONS if not (x == "revise" and sent_back >= limits.max_gate_revisions)]
         records, d = [], None
         trace_decision: tuple[dict, dict] | None = None
+        # G4: each component's targets and template (ADR 0013), and what the product's lane chose.
+        from ..ops import observability as obs
+
+        obs_recs = obs.for_feature(services, state, snap) if gate == "g4" else []
+        obs_choice: list | None = None
+        from ..ops import evals as evals_mod
+
+        eval_recs = evals_mod.for_feature(services, state, snap) if gate == "g4" else []
+        eval_choice: list | None = None
         corrections: list[dict] = []
         taken: list[tuple[dict, str, str]] = []  # (decision, agents' draft, person's version)
         human: str | None = None
@@ -195,7 +212,16 @@ def make_gate(gate: str, services):
                 # G6 approves binding them in production.
                 "aws_resources": (aws_summary(services, state, snap, ref)
                                   if gate in ("g4", "g6") and lane_id == state["product_id"] else None),
+                # Approving G4 approves these AWS actions for the design's own services, granted in the
+                # workspace's cloud-access repository after an approval in GitHub (cloud_access_flow).
+                "aws_access": (_aws_access(services.artifacts.load(ref))
+                               if gate == "g4" and ref and lane_id == state["product_id"] else []),
                 "design_review": review,
+                "rules": (business.view(human if human is not None and kind == "PRD" else services.artifacts.load(prd),
+                                        rules_pack, state)
+                          if rules_pack and lane_id == state["product_id"] else None),
+                # What the phase's agents had in front of them, and what was left out (ADR 0019).
+                "knowledge": at_gate(services, state, phase, PHASE_SPECS[phase].role),
                 # G6 sees each screen built in staging beside the mockup G3 approved (valxel_sdlc.screens).
                 "screens": (__import__("valxel_sdlc.screens", fromlist=["g6"]).g6(state) if gate == "g6" else None),
                 # G3 looks at a mockup of each screen, with what their checks found.
@@ -211,6 +237,16 @@ def make_gate(gate: str, services):
                 # G4: what the design's added load does to the product's approved capacity (valxel_sdlc.capacity).
                 "capacity_change": (_capacity_change(services, state, snap)
                                     if gate == "g4" and lane_id == state["product_id"] else None),
+                # G4: each component's targets, alerts and dashboard template, to keep, reuse or create.
+                "observability": (obs_recs or None) if gate == "g4" and lane_id == state["product_id"] else None,
+                # G4: each agent's eval plan (ops/evals.py): task types, thresholds, budgets, red team.
+                "evals": (eval_recs or None) if gate == "g4" and lane_id == state["product_id"] else None,
+                # G5: each agent's drafted cases against its plan, and how much is labelled for the judge.
+                "eval_coverage": (evals_mod.coverage(services, state)
+                                  if gate == "g5" and lane_id == state["product_id"] else None),
+                # G6: each changed component's approved plan, and whether staging saw traffic for it.
+                "observability_evidence": (_observability_evidence(services, state, lane)
+                                           if gate == "g6" and lane_id == state["product_id"] else None),
                 # G4: whether the architect read the code, and which commit of each repo.
                 "code_read": ({"checked": bool(state.get("code_read")), **(state.get("code_read") or {})}
                               if gate == "g4" else None),
@@ -270,6 +306,10 @@ def make_gate(gate: str, services):
                                               "workflow has published it, or send it back."}
                 d = normalize(interrupt(packet), tuple(allowed))
             records.append(_record(gate, phase, d, lane_id))
+            if lane_id == state["product_id"] and d.get("observability") is not None:
+                obs_choice = list(d["observability"])
+            if lane_id == state["product_id"] and d.get("evals") is not None:
+                eval_choice = list(d["evals"])
             if predicted:  # kept beside the decision: how often each level held up (confidence.calibration)
                 records[-1]["confidence"] = {k: predicted[k] for k in ("level", "lower_bound", "decisions")}
                 if lane_id == approving[0]:
@@ -305,6 +345,8 @@ def make_gate(gate: str, services):
                         # the rewriter here, and remembers them for later rounds of this phase.
                         d = normalize(interrupt({
                             **packet, "rewritten_by": hb["approver"], "preview": mine[:2000],
+                            **({"rules": business.view(mine, rules_pack, state)}
+                               if rules_pack and kind == "PRD" else {}),
                             "allowed": ["approve", "abort"],
                             "separation": f"{hb['approver']} rewrote this document: another approver approves it.",
                         }), ("approve", "abort"))
@@ -361,6 +403,9 @@ def make_gate(gate: str, services):
                 update["ship"] = ship
             if said is not None:
                 update["events"].append(said)
+        ruled, said_rules = spec_rules.for_gate(services, state, rules_pack, gate, records, ref)
+        update |= ruled
+        update["events"] += said_rules
         if gate == "g2":
             # G2 settles whether UX design runs: the creation-time judgement, or what the approver said.
             said = next((r.get("ui") for r in [d] if r.get("ui") is not None), None)
@@ -397,16 +442,33 @@ def make_gate(gate: str, services):
                                           artifact=ref["id"]))
         update["events"] += learned
         update["events"].append(record_documents(services, {**state, **human_update}, gate, approvers))
+        if gate == "g4" and obs_recs:
+            update.update(_observability_plan(services, state, obs_recs, obs_choice, approvers, update["events"]))
+        if gate == "g4" and eval_recs:
+            update.update(_eval_plan(services, state, eval_recs, eval_choice, approvers, update["events"]))
         if gate == "g4" and review is not None:
             # Approved designs are visible to every other feature of the product while in flight.
             design = {k: review[k] for k in ("builds_on", "supersedes", "contracts", "record")}
             design["adrs"] = _hld_adrs(services.artifacts.load(ref))
+            # New kinds of component and self-provisioned services: repeated, they become templates (patterns.py).
+            from .. import patterns
+
+            design["patterns"] = patterns.of_design(services.artifacts.load(ref))
             services.catalog.register({**_design_entry(state, design), "status": "in_design"})
             update["design"] = design
+            offered: set[str] = set()
+            if design["patterns"]:
+                from .phase import _offerings
+
+                offers = _offerings(services, state["product_id"])
+                offered = {t["kind"] for t in offers.get("templates", [])} | {
+                    s["service"] for s in offers.get("services", [])}
+            update["template_requests"] = patterns.repeating(services.catalog, design["patterns"],
+                                                             state["product_id"], offered)
             update["capacity_change"] = _capacity_change(services, state, snap) or []
             update["resources"] = aws_plan(services, state, snap, ref)
             # The approved cost is what the feature is held to after release (ops.cost).
-            from ..ops.cost import plan_from_g4
+            from ..ops.cost_plan import plan_from_g4
 
             update["cost_plan"] = plan_from_g4(aws_summary(services, state, snap, ref), state, approvers)
             # The feature's flag exists before any code does, so the coder builds behind it.
@@ -421,6 +483,7 @@ def make_gate(gate: str, services):
             update["events"].append(note)
             if not update["flag"] and (warn := launch_flag_warning(services, state)):
                 update["events"].append(event("g4", "launch_without_flag", warn))
+            update["events"].append(_propose_calls(services, state, ref))
         if gate == "g6":
             release = dict(state.get("release", {}))
             # Every feature reaches production behind a flag. In a launch group it stays off until the
@@ -479,9 +542,13 @@ def make_gate(gate: str, services):
                                                   namespace=t["namespace"], pipeline=t["pipeline"])
                 sized = _apply_capacity(services, snap, t, env, repo=repo, role=prior.get("role", ""),
                                         ref=prior.get("sha", ""))
+                image = deployed_image(services.openchoreo, t, rec)
                 update.setdefault("deployments", {})[repo] = {"repo": repo, **t, "env": env,
                                                               "release": rec.get("release", ""),
+                                                              "role": prior.get("role", ""),
                                                               "pipeline": list(t["pipeline"]),
+                                                              "sha": prior.get("sha", ""),
+                                                              **({"image": image} if image else {}),
                                                               **({"capacity": sized} if sized else {})}
             # Shared lanes own no runtime: their packages are marked stable for consumers to adopt.
             # The same commit as the release candidate, tagged as the stable version.
@@ -497,15 +564,19 @@ def make_gate(gate: str, services):
             update["release"] = release
             if release["production"] or release.get("flag_on"):
                 record_change(services, release_record_for(state, update, records, approvers), update, gate)
+        if gate == "g6" and (state.get("cloud_access") or {}).get("nonprod") == "applied":
+            return Command(goto="cloud_access_prod", update=update)  # its AWS actions, in prod (cloud_access_flow)
         return Command(goto="production_wait" if gate == "g6" else approve_target(gate, state), update=update)
 
-    dest = ("production_wait",) if gate == "g6" else (tuple(target) if isinstance(target, list) else (target,))
+    dest = (("production_wait", "cloud_access_prod") if gate == "g6"
+            else (tuple(target) if isinstance(target, list) else (target,)))
     return gate_node, (*dest, phase, END)
 
 
-# The suites that run an agent's evals (replayed on every PR, against the real model after dev),
+# The suites that run an agent's evals (replayed on every PR, against the real model after dev and
+# on the release build in staging),
 # and a knowledge repo's retrieval evals (the golden set on every PR, the real models after dev).
-AGENT_EVAL_SUITES = {"pr": "evals", "dev": "integration"}
+AGENT_EVAL_SUITES = {"pr": "evals", "dev": "integration", "staging": "evals-staging"}
 
 
 EVAL_SUITES = {"agent": AGENT_EVAL_SUITES, "knowledge": {"pr": "retrieval", "dev": "integration"}}
@@ -574,6 +645,76 @@ def package_check(services, state: FeatureState, lane) -> list[dict]:
         out.append({"repo": repo, "version": rc["version"], "rc": rc["tag"], "status": status,
                     "package": spec[repo]})
     return out
+
+
+def _observability_plan(services, state: FeatureState, recs: list[dict], choice: list | None, approvers: str,
+                        events: list) -> dict:
+    """G4 approved: the observability plan as the architect chose it (ADR 0013), and one pull request
+    that records it, its dashboard and its alert rules in the product's governance repo. The API
+    checks the choice first; a choice that still fails here falls back to the proposal, said in an
+    event. A pull request that can't be opened never stops the feature."""
+    from ..ops import observability as obs
+
+    try:
+        plan = obs.choose(recs, choice, approver=approvers)
+    except obs.ObservabilityError as exc:
+        plan = obs.choose(recs, None, approver=approvers)
+        events.append(event("g4", "observability_choice_refused", str(exc)[:500], approver=approvers))
+    comps = plan["components"]
+    events.append(event("g4", "observability_plan", "; ".join(
+        f"{repo.split('/', 1)[-1]}: dashboard template {p['template']} v{p['version']} ({p['choice']}), "
+        f"{p['availability_pct']:g}%"
+        + (f", {p['latency_ms']} ms" if p.get("latency_ms") else "") for repo, p in sorted(comps.items()))[:1000],
+        approver=approvers, components=len(comps),
+        new_templates=sum(1 for p in comps.values() if p.get("draft_template"))))
+    out: dict = {"observability_plan": plan}
+    pr = obs.record(services, state, plan)
+    if pr.get("url"):
+        out["observability_pr"] = pr["url"]
+        events.append(event("g4", "observability_pr", pr["url"], files=pr["files"]))
+    elif pr.get("error"):
+        events.append(event("g4", "observability_pr_failed", pr["error"]))
+    # The dashboard into the product's Grafana, through its file for the platform.
+    try:
+        shown = obs.to_platform(services, state, plan)
+    except Exception as exc:  # noqa: BLE001 - never stops the feature
+        shown = {"skipped": True, "why": f"{type(exc).__name__}: {exc}"[:500]}
+    if shown.get("url"):
+        out["observability_dashboard_pr"] = shown["url"]
+        events.append(event("g4", "observability_dashboard_pr", shown["url"], files=shown.get("files", [])))
+    else:
+        events.append(event("g4", "observability_dashboard_skipped", str(shown.get("why", ""))[:500]))
+    return out
+
+
+def _eval_plan(services, state: FeatureState, recs: list[dict], choice: list | None, approvers: str,
+               events: list) -> dict:
+    """G4 approved: each agent's eval plan as people chose it, and its pull request (ADR 0017). The
+    API checks the choice first; one that still fails here falls back to the proposal, said."""
+    from ..ops import evals as evals_mod
+
+    try:
+        plan = evals_mod.choose(recs, choice, approver=approvers)
+    except evals_mod.EvalPlanError as exc:
+        plan = evals_mod.choose(recs, None, approver=approvers)
+        events.append(event("g4", "eval_choice_refused", str(exc)[:500], approver=approvers))
+    events.append(event("g4", "eval_plan", "; ".join(
+        f"{repo.split('/', 1)[-1]}: k {p['k']}, {len(p['task_types'])} task types, {len(p['red_team'])} red-team"
+        for repo, p in sorted(plan["agents"].items()))[:1000], approver=approvers))
+    out: dict = {"eval_plan": plan}
+    pr = evals_mod.record(services, state, plan)
+    if pr.get("url"):
+        out["eval_pr"] = pr["url"]
+        events.append(event("g4", "eval_pr", pr["url"], files=pr["files"]))
+    elif pr.get("error"):
+        events.append(event("g4", "eval_pr_failed", pr["error"]))
+    return out
+
+
+def _observability_evidence(services, state: FeatureState, lane) -> dict | None:
+    from ..ops import observability as obs
+
+    return obs.evidence(services, state, lane)
 
 
 def release_traceability(services, state: FeatureState, lane) -> dict:
@@ -658,7 +799,11 @@ def design_review_for(services, snap, ref, state: FeatureState) -> dict | None:
     pack, _ = design_knowledge(services, snap)
     if not pack:
         return None
-    return design_review(services.artifacts.load(ref), pack, state["feature_id"])
+    hld, prd = services.artifacts.load(ref), (state.get("artifacts") or {}).get("PRD")
+    # Approving G4 approves who keeps each rule and decision (ADR 0021).
+    return {**design_review(hld, pack, state["feature_id"]),
+            "owners": owners.review(hld, services.artifacts.load(prd) if prd else "", pack,
+                                    owners.product_repos(snap, hld))}
 
 
 _hld_adrs = hld_adrs  # moved to agents.parse (the core): knowledge.writeback reads it too
@@ -666,7 +811,7 @@ _hld_adrs = hld_adrs  # moved to agents.parse (the core): knowledge.writeback re
 
 def _design_entry(state: FeatureState, design: dict) -> dict:
     return {"id": capability_id(state), "product_id": state["product_id"], "name": state["title"],
-            "feature": state["feature_id"], "adrs": design.get("adrs", []),
+            "feature": state["feature_id"], "adrs": design.get("adrs", []), "patterns": design.get("patterns", []),
             "contracts": [c for c in design.get("contracts", []) if c.get("next")]}
 
 
@@ -745,6 +890,9 @@ def make_escalation(phase: str, services):
             # Approvals build has now undone didn't hold: the confidence record counts them as misses.
             services.gate_outcomes.missed(state["feature_id"], REOPEN_UNDOES[d["decision"]],
                                           f"reopened from build: {d['decision']}")
+        if d["decision"] == "spec" and state.get("rules"):  # its rules aren't approved any more
+            spec_rules.carry_rules(services, state, {})
+            update["rules"] = {}
         if d["decision"] in REOPEN:  # build found the approved design wrong: back to that document
             return Command(goto=d["decision"], update=update | reopen(state, d["decision"], esc, d) | {
                 "events": [event(f"escalate_{phase}", "reopened", d["feedback"], approver=d["approver"],
@@ -773,6 +921,9 @@ def make_escalation(phase: str, services):
             return Command(goto=spec.gate, update=update)
         if spec.gate:  # the human's resolution stands in for the gate approval
             update["approvals"] = {spec.gate: True}
+            if phase == "spec":
+                update |= spec_rules.resolved_spec(
+                    services, state, (update.get("artifacts") or state["artifacts"]).get("PRD"), d["approver"])
             if phase == "spec" and "g2" in profiles.get(state.get("profile")).skips_gates:
                 return Command(goto="architecture", update=update)  # express: G4 reviews the spec too
             return Command(goto=approve_target(spec.gate, state), update=update)
@@ -884,3 +1035,22 @@ def launch_flag_warning(services, state: FeatureState) -> str:
     return (f"This feature is in launch {rel['id']}, which ships its features dark behind flags, but "
             f"{state['product_id']} has no flag service: it will wait after staging until the launch is "
             "approved, like a train. Set up the product's flags, or move it to a train or on its own.")
+
+
+def _propose_calls(services, state, ref) -> dict:
+    """The design's new calls, proposed to the product's security repo (valxel_sdlc.product_security)."""
+    from ..product_security import propose
+
+    try:
+        out = propose(services, state["product_id"], state["feature_id"], services.artifacts.load(ref) if ref else "")
+    except Exception as exc:  # noqa: BLE001 - the gate stands; the calls can be added by hand
+        return event("g4", "mesh_calls_not_proposed", f"{type(exc).__name__}: {exc}"[:500])
+    if out.get("url"):
+        return event("g4", "mesh_calls_proposed", out["url"], calls=len(out["calls"]))
+    return event("g4", "mesh_calls_unchanged", out.get("why") or "the security repo already allows them")
+
+
+def _aws_access(hld: str) -> list[dict]:
+    from ..cloud_access_flow import g4_view
+
+    return g4_view(hld)

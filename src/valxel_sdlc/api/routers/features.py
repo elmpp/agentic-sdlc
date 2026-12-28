@@ -27,6 +27,49 @@ from ..models import FeatureIn, ProblemIn, BatchIn, DecisionIn, ReadTimeIn
 log = logging.getLogger(__name__)
 
 
+def _check_observability(item: dict, body: DecisionIn) -> None:
+    """G4's observability choices and a postmortem's alert verdicts (ADR 0013): only where the
+    question is asked, and checked against it, so a bad answer is a 422 here rather than a surprise
+    in the pipeline."""
+    if body.product_cause is not None and item.get("gate") != "postmortem":
+        raise HTTPException(422, "Only an incident's postmortem takes what broke (product_cause)")
+    if body.alert_verdicts is not None:
+        from ...ops import tuning
+
+        if item.get("gate") != "postmortem":
+            raise HTTPException(422, "Only an incident's postmortem takes alert verdicts")
+        try:
+            tuning.check_verdicts(item.get("alert_review"), [v.model_dump() for v in body.alert_verdicts])
+        except tuning.TuningError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    if body.observability is None:
+        return
+    from ...ops import observability as obs
+
+    recs = item.get("observability") or []
+    if item.get("gate") != "g4" or not recs:
+        raise HTTPException(422, "Only G4 takes observability choices, where it proposes a plan")
+    try:
+        obs.choose(recs, [c.model_dump(exclude_none=True) for c in body.observability])
+    except obs.ObservabilityError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _check_evals(item: dict, body: DecisionIn) -> None:
+    """G4's eval plan choices (ADR 0017): only where it proposes one, and checked against it."""
+    if body.evals is None:
+        return
+    from ...ops import evals as evals_mod
+
+    recs = item.get("evals") or []
+    if item.get("gate") != "g4" or not recs:
+        raise HTTPException(422, "Only G4 takes eval plan choices, where it proposes a plan")
+    try:
+        evals_mod.choose(recs, [c.model_dump(exclude_none=True) for c in body.evals])
+    except evals_mod.EvalPlanError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 def build(ctx: SimpleNamespace) -> APIRouter:
     api = APIRouter()
     eng = ctx.eng
@@ -40,7 +83,6 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         return product_id == "INCEPTION" or product_id in lanes_for(user)
 
     may_start = ctx.may_start
-    item_approvers = ctx.item_approvers
     confirm_decider = ctx.confirm_decider
     decorate = ctx.decorate
     member_of = ctx.member_of
@@ -276,11 +318,11 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         approved, skipped = [], []
         for ref in body.items:
             try:
-                item = eng().item(ref.feature_id, ref.interrupt_id)
+                item = eng().item(ref.feature_id, ref.interrupt_id, fresh=True)
                 pid = eng().view(ref.feature_id)["product_id"]
                 item = {**item, "safe_mode": safe_mode.get(eng().cluster, pid)}
                 ok, why = low_risk(item, eng().services.snapshot(pid).product.data_class)
-                who = item_approvers(ref.feature_id, {**item, "product_id": pid})
+                who = item["approvers"]
                 if ok and not can_decide(user, {"approvers": who}):
                     ok, why = False, "not yours to decide"
                 if ok:
@@ -302,7 +344,10 @@ def build(ctx: SimpleNamespace) -> APIRouter:
             except (KeyError, RuntimeError, InvalidDecision, PermissionError) as exc:
                 # A fixed reason per kind of failure: the exception's text stays in the log.
                 log.info("batch approval skipped %s: %s", ref.feature_id, exc)
+                from ...pause import WorkspacePaused
+
                 why = ("no longer waiting for a decision" if isinstance(exc, KeyError)
+                       else "the workspace is paused" if isinstance(exc, WorkspacePaused)
                        else "you wrote this work: another approver decides it" if isinstance(exc, PermissionError)
                        else "doesn't take this decision" if isinstance(exc, InvalidDecision)
                        else "running right now: try again in a moment")
@@ -312,10 +357,13 @@ def build(ctx: SimpleNamespace) -> APIRouter:
     @api.post("/features/{feature_id}/decisions/{interrupt_id}", status_code=202)
     def decide(feature_id: str, interrupt_id: str, body: DecisionIn, user: User = Depends(current_user)) -> dict:
         try:
-            item = eng().item(feature_id, interrupt_id)
+            item = eng().item(feature_id, interrupt_id, fresh=True)
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
-        approvers = item_approvers(feature_id, {**item, "product_id": eng().view(feature_id)["product_id"]})
+        except GovernanceError as exc:  # who decides it is read now; not knowing means wait
+            log.warning("%s", exc)
+            raise HTTPException(503, "The product's approvers can't be read right now; try again shortly") from exc
+        approvers = item["approvers"]
         if not can_decide(user, {"approvers": approvers}):
             raise HTTPException(403, PASSKEY_NEEDED if needs_passkey(user, approvers)
                                 else f"Only {', '.join(approvers) or 'the listed approvers'} can decide this")
@@ -333,6 +381,8 @@ def build(ctx: SimpleNamespace) -> APIRouter:
                 raise HTTPException(403, f"Only {', '.join(who) or 'the traceability approvers'} can release "
                                     "with traceability gaps")
             confirm_decider(user, who)
+        _check_observability(item, body)
+        _check_evals(item, body)
         decision = body.model_dump(exclude_none=True) | {"approver": user.login,
                                                           "viewed_s": read_s(interrupt_id, user.login)}
         if item.get("type") == "gate" and decision.get("decision") == "approve":
@@ -447,8 +497,8 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         """A screenshot of a built screen from the staging scan, for the people at G6."""
         from ... import screens
 
-        if width not in ("desktop", "phone"):
-            raise HTTPException(404, "desktop or phone")
+        if width not in ("desktop", "phone", "desktop-diff", "phone-diff"):
+            raise HTTPException(404, "desktop, phone or corresponding diff")
         try:
             state = eng()._state(feature_id)
         except KeyError as exc:

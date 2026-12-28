@@ -12,18 +12,20 @@ from __future__ import annotations
 
 import operator
 import re
-from datetime import datetime, timezone
 from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
+from ..agent_calls import run_agent  # the core's; incidents call it too
 from ..agents import untrusted
 from ..agents.context import build_layers, skills_dir_of
+from ..gate_decisions import lane_approvers  # the core's
 from ..gateway import CallTags
+from ..graph_events import event, now  # the core's; kept importable from here
+from ..knowledge.selector import enabled as knowledge_enabled
 from ..research import DOC_SECTIONS
 from ..research import summary as research_summary
-from ..runtime import AgentTask
 from ..state import last, merge_dict
 from . import governance_pr, read_roadmap
 from .initiative import check_draft, parse_draft, stub_draft
@@ -34,35 +36,10 @@ RELEASE_DECISIONS = ("approve", "abort")
 DATE_DECISIONS = ("ship_ready", "move_date")  # a release's date came and not everything is ready
 
 
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def event(node: str, kind: str, detail: str = "", **extra) -> dict:
-    return {"at": now(), "node": node, "kind": kind, "detail": detail, **extra}
-
-
 def _decide(raw, allowed: tuple[str, ...]) -> dict:
-    from ..graph.pipeline import normalize
+    from ..gate_decisions import normalize
 
     return normalize(raw, allowed)
-
-
-def run_agent(services, *, role: str, product_id: str, thread_id: str, phase: str, skills: tuple[str, ...],
-              tail: str, stub_text: str, max_tokens: int = 3000):
-    snap = services.snapshot(product_id)
-    layers = build_layers(role=role, skills=skills, constitution=snap.constitution, product=snap.product,
-                          parent_texts={}, tail=tail, product_context=snap.product_context,
-                          skills_dir=skills_dir_of(services), caps=services.settings.context_caps)
-    tags = CallTags(product_id=product_id, feature_id=thread_id, phase=phase, role=role,
-                    data_class=snap.product.data_class, workspace=snap.product.workspace, prompt_version=f"{phase}@1")
-    return services.runtime_for(role).run(AgentTask(role=role, phase=phase, tags=tags, layers=layers, skills=tuple(skills),
-                                                    stub_text=stub_text, max_tokens=max_tokens))
-
-
-def lane_approvers(lane, gate: str) -> list[str]:
-    """G0 falls back to G1's approvers (product owners); a release gate uses G6's."""
-    return list(lane.approvers.get(gate) or lane.approvers.get({"g0": "g1", "release": "g6"}.get(gate, gate)) or [])
 
 
 # --------------------------------------------------------------------------- initiative
@@ -76,6 +53,7 @@ class InitiativeState(TypedDict, total=False):
     measure_hint: str
     horizon_hint: str
     research_depth: str  # quick | thorough | own (valxel_sdlc.research)
+    program_id: str  # a domain's share of a program (roadmap.programs): it ships in the program's release
     created_by: str
     research: Annotated[str, last]
     research_report: Annotated[dict, last]
@@ -231,7 +209,10 @@ def build_initiative_graph(services, checkpointer=None):
                       "status": "approved", "budget_usd": d["budget_usd"], "lanes": d["lanes"],
                       "release_model": d["release_model"], "target_date": d.get("target_date", ""),
                       "measure": d["measure"], "owner": state.get("created_by", ""),
-                      "scope": "product", "approved_by": approvers, "approved_at": now()[:10]}
+                      "scope": "product", "program": state.get("program_id", ""),
+                      "approved_by": approvers, "approved_at": now()[:10]}
+        if state.get("program_id"):  # a program's share ships dark and launches with the program's other domains
+            initiative["release_model"] = "launch"
         body = state["content"].split("\n", 1)[1] if state["content"].startswith("# ") else state["content"]
         files = {f"roadmap/initiatives/{state['initiative_id']}.md": render_initiative(initiative, body=body)}
         if state.get("research"):
@@ -297,6 +278,7 @@ class ReleaseState(TypedDict, total=False):
     model: str  # launch | train
     target_date: str
     initiative: str
+    program: str  # a domain's share of a program: the program's portfolio release decides (roadmap.programs)
     created_by: str
     features: Annotated[list[str], last]
     candidates: list[dict]  # the initiative's planned features: {title, must}
@@ -414,12 +396,17 @@ def build_release_graph(services, checkpointer=None):
         titles = services.feature_titles(state["features"]) if callable(getattr(services, "feature_titles", None)) else {}
         stub = "\n".join([f"# Release notes: {state['title']}", ""] +
                          [f"- {fid}: {titles.get(fid, fid)}" for fid in state["features"]])
+        # The record helps it say what changed; what it knows of incidents and decisions stays inside.
+        private = (" The existing design is for your understanding only: name no decision, incident or internal "
+                   "service." if knowledge_enabled(services) else "")
         res = run_agent(services, role="release", product_id=state["product_id"], thread_id=state["release_id"],
                         phase="release_notes", skills=("engineering:deploy-checklist",),
                         tail=(f"Write user-facing release notes for {state['release_id']} ({state['model']}), covering: "
                               + "; ".join(f"{f} {titles.get(f, '')}" for f in state["features"])
-                              + ". No patient data, identifiers or internal hostnames."),
-                        stub_text=stub, max_tokens=1500)
+                              + ". No patient data, identifiers or internal hostnames." + private),
+                        stub_text=stub, max_tokens=1500,
+                        about={"title": state["title"],
+                               "description": " ".join(titles.get(f, "") for f in state["features"])})
         return {"notes": res.text, "cost_usd": res.cost_usd, "tokens_used": res.tokens}
 
     def gate(state: ReleaseState) -> Command:
@@ -428,7 +415,19 @@ def build_release_graph(services, checkpointer=None):
         order = [state["product_id"]] + [lane for lane in state.get("lanes") or [] if lane in lanes and lane != state["product_id"]]
         records, decision = [], None
         what = ("turns on the flags of" if state["model"] == "launch" else "promotes to production")
-        for lane_id in order:
+        if state.get("program"):
+            # A domain's share of a program: its program's portfolio release decides, for every domain
+            # together (roadmap.programs), instead of this product's approvers alone.
+            res = interrupt({"type": "external", "wait": "program_release", "program_id": state["program"],
+                             "release_id": state["release_id"], "feature_id": state["release_id"],
+                             "product_id": state["product_id"], "since": now(),
+                             "label": f"Waiting for program {state['program']}'s portfolio release"})
+            ok = res.get("status") == "success"
+            decision = {"decision": "approve" if ok else "abort", "approver": res.get("approver", ""),
+                        "feedback": "" if ok else res.get("reason", ""), "via": state["program"]}
+            records.append({"gate": "release", "lane": state["product_id"], "at": now(), **decision})
+            order = [state["product_id"]]
+        for lane_id in [] if state.get("program") else order:
             packet = {
                 "type": "gate", "gate": "release", "phase": "release", "kind": "release", "lane": lane_id,
                 "lanes": order, "feature_id": state["release_id"], "product_id": state["product_id"],
@@ -520,10 +519,10 @@ def build_release_graph(services, checkpointer=None):
 
     def launch_rollout(state: ReleaseState) -> Command:
         """Widen every flag of the launch together, per the plan its gate approved."""
-        from ..graph.pipeline import ESCALATION_DECISIONS, normalize
+        from ..gate_decisions import ESCALATION_DECISIONS, normalize
         from ..ops import rollout as ro
         from ..ops.changes import new as new_change
-        from ..ops.remediation import ROLLOUT_AGENT
+        from ..ops.rollout import ROLLOUT_AGENT
 
         plan = dict(state.get("rollout_plan") or {})
         flags = dict(state.get("flags") or {})

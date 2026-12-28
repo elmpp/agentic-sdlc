@@ -14,10 +14,17 @@ _NFR = re.compile(r"^- (NFR-\d+)\s*\(\s*([a-z][a-z -]*?)\s*(?:,\s*(G\d+)\s*)?\):
 NFR_KINDS = ("performance", "availability", "reliability", "scalability", "security", "privacy",
              "accessibility", "compliance", "usability", "maintainability", "observability", "other")
 # '- TC-1 (AC-1, error): <what it checks> -> TASK-1 tests/test_x.py::test_name'
-_CASE = re.compile(r"^- (TC-\d+)\s*\(\s*((?:AC|NFR)-\d+)\s*,\s*([a-z][a-z -]*?)\s*\):\s*(.+?)\s*->\s*(.+?)\s*$", re.M)
+_CASE = re.compile(r"^- (TC-\d+)\s*\(\s*((?:AC|NFR)-\d+)\s*,\s*([a-z][a-z -]*?)\s*"
+                   r"(?:,\s*([a-z][a-z -]*?)\s*)?\):\s*(.+?)\s*->\s*(.+?)\s*$", re.M)
 CASE_KINDS = ("happy", "error", "edge", "permission", "dependency", "data", *NFR_KINDS)
+# Where a case runs, from smallest to whole: a level that doesn't fit its test reference is a finding.
+CASE_LEVELS = ("unit", "contract", "integration", "acceptance", "suite", "manual")
+LEVELS_BY_VIA = {"test": ("unit", "contract", "integration"), "acceptance": ("acceptance",),
+                 "suite": ("suite",), "manual": ("manual",)}
 _DEFER = re.compile(r"^- ((?:AC|NFR)-\d+)\s*->\s*deferred\s*:\s*(.*?)\s*$", re.M | re.I)
-_REPO = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+) \((" + ROLE_PATTERN + r")\)\s*$", re.M)
+_KIND = r"(?:\s+as\s+[a-z][a-z0-9-]*)?"  # a new kind of component's name: '(new: event-worker as model-scorer)'
+_REPO = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+) \((?:new:\s*)?(" + ROLE_PATTERN + r")" + _KIND
+                   + r"\)\s*$", re.M)
 _TRACE = re.compile(r"^- ((?:AC|NFR)-\d+) -> (TASK-\d+)(?: / (\S+))?\s*$", re.M)
 _JSON_BLOCK = re.compile(r"```json\n(.*?)\n```", re.S)
 
@@ -26,10 +33,15 @@ def section(text: str, heading: str) -> str:
     """Body of a '## heading' section, up to the next '## ' heading, with its lists tidied (tidy).
 
     The heading matches whatever its case, with a number in front ('## 3. Acceptance criteria'),
-    bold, or a colon after it, since models and people write all of these."""
+    bold, or a colon after it, since models and people write all of these. Of a heading written
+    twice this is the first: a reader keyed by id would let the second replace it (see sections)."""
+    return next(iter(sections(text, heading)), "")
+
+
+def sections(text: str, heading: str) -> list[str]:
+    """The body of every section with this heading, for a reader that compares what they say."""
     pattern = rf"^##[ \t]+(?:\d+[.)][ \t]*)?(?:\*\*|__)?{re.escape(heading)}(?:\*\*|__)?[ \t]*:?[ \t]*$(.*?)(?=^##[ \t]|\Z)"
-    m = re.search(pattern, text or "", re.M | re.S | re.I)
-    return tidy(m.group(1).strip()) if m else ""
+    return [tidy(m.group(1).strip()) for m in re.finditer(pattern, text or "", re.M | re.S | re.I)]
 
 
 _MARKER = re.compile(r"^ {0,3}(?:[-*+\u2022]|\d{1,3}[.)])[ \t]+")
@@ -108,13 +120,16 @@ def parse_nfrs(prd: str) -> dict[str, dict]:
 
 
 def parse_cases(plan: str) -> list[dict]:
-    """'## Test cases' lines. The test reference after '->' is one of:
+    """'## Test cases' lines: '- TC-1 (AC-1, happy[, level]): what -> test'. The level is unit,
+    contract or integration for a repo's own test (unit when not given), acceptance, suite or manual.
+    The test reference after '->' is one of:
     'TASK-1 <path>::<test name>' (a test in that task's repo), 'acceptance <file> "<title>"' (the
     product's acceptance repo), 'suite <name>' (a quality suite: performance, perf-smoke, sast, ...),
     or 'manual: <why>' (a check people do; it needs an override at G6)."""
     out = []
-    for cid, req, kind, what, ref in _CASE.findall(section(plan, "Test cases")):
-        case = {"id": cid, "req": req, "kind": kind.strip(), "what": what, "ref": ref, "via": "unknown"}
+    for cid, req, kind, level, what, ref in _CASE.findall(section(plan, "Test cases")):
+        case = {"id": cid, "req": req, "kind": kind.strip(), "level": level.strip(), "what": what, "ref": ref,
+                "via": "unknown"}
         if m := re.match(r"^(TASK-\d+)\s+(\S+?)::(\S+)$", ref):
             case.update(via="test", task=m.group(1), file=m.group(2), test=m.group(3))
         elif m := re.match(r'^acceptance\s+(\S+)(?:\s+"([^"]+)")?$', ref):
@@ -123,8 +138,17 @@ def parse_cases(plan: str) -> list[dict]:
             case.update(via="suite", suite=m.group(1))
         elif m := re.match(r"^manual\s*:\s*(.+)$", ref):
             case.update(via="manual", why=m.group(1))
+        # No level written: the smallest the reference allows ('TASK-n ...' is a unit test).
+        case["level"] = case["level"] or (LEVELS_BY_VIA.get(case["via"]) or ("",))[0]
         out.append(case)
     return out
+
+
+def parse_critical_acs(prd: str) -> list[str]:
+    """Criteria the spec marks critical ('- AC-1 (G1, critical): ...'): a journey the product can't
+    work without. The product owners confirm them by approving the spec at G2."""
+    return [ac for ac, tags, _ in _AC.findall(section(prd, "Acceptance criteria"))
+            if re.search(r"\bcritical\b", tags or "", re.I)]
 
 
 def parse_deferred(plan: str) -> dict[str, str]:
@@ -241,18 +265,46 @@ def parse_tasks(plan: str) -> list[dict]:
     return list(data.get("tasks", []))
 
 
-_NEW_REPO = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+) \((" + ROLE_PATTERN + r"|[a-z][a-z-]*)\):\s*(.*?)"
+_NEW_REPO = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+) \(((?:new:\s*)?[a-z][a-z-]*" + _KIND + r")\):\s*(.*?)"
                        r"(?:\s*\[(ADR-[^\]]+)\])?\s*$", re.M)
 
 
 def parse_new_repos(hld: str) -> list[dict]:
     """`## New repos` lines: `- org/name (role): purpose [ADR-id]`. The ADR must exist in the
-    HLD's ADRs section and name the repo, or the proposal carries no ADR."""
+    HLD's ADRs section and name the repo, or the proposal carries no ADR.
+
+    `(new: <role> as <kind>)` proposes a component no template fits: it starts from the nearest
+    role's template (so the platform's security, audit, observability and metrics come with it) and
+    is built beyond it; its ADR says why no template fits and what's different (`new`, `why`). The
+    kind ('model-scorer') names what it is, the same across products, so repeats become a template."""
     adrs = {ln.split(":", 1)[0].strip(): ln for ln in bullets(section(hld, "ADRs"))}
     out = []
-    for name, role, purpose, adr in _NEW_REPO.findall(section(hld, "New repos")):
+    for name, written, purpose, adr in _NEW_REPO.findall(section(hld, "New repos")):
         ok = adr if adr and adr in adrs and name in adrs[adr] else ""
-        out.append({"name": name, "role": role, "purpose": purpose.strip(), "adr": ok})
+        new = written.startswith("new:")
+        role, _, kind = written.removeprefix("new:").strip().partition(" as ")
+        out.append({"name": name, "role": role.strip(), "purpose": purpose.strip(), "adr": ok, "new": new,
+                    "kind": kind.strip() if new else "",
+                    "why": adrs[ok].split(":", 1)[1].strip() if new and ok else ""})
+    return out
+
+
+_OPTION = re.compile(r"^-\s*Option\s+(\d+)\s*(\(recommended\))?\s*:\s*(.+?)\s*$", re.I)
+
+
+def parse_options(hld: str) -> list[dict]:
+    """'## Options': each option with its indented lines (fit, effort, risk, cost, why not) as keys."""
+    out: list[dict] = []
+    for raw in section(hld, "Options").splitlines():
+        line = raw.strip()
+        m = _OPTION.match(line)
+        if m:
+            out.append({"n": int(m.group(1)), "recommended": bool(m.group(2)), "summary": m.group(3)})
+        elif out and line and not line.startswith("- "):
+            for part in line.split(";"):
+                if ":" in part:
+                    k, v = part.split(":", 1)
+                    out[-1][k.strip().lower()] = v.strip()
     return out
 
 
@@ -388,13 +440,24 @@ def parse_threats(hld: str) -> dict:
 
 
 def hld_adrs(hld: str) -> list[dict]:
-    """The HLD's own ADR lines as {id, title, supersedes}."""
-    import re
+    """The HLD's own ADR lines as {id, title, supersedes}, with the context, alternatives,
+    consequences and owner written under each."""
+    return adr_lines(section(hld, "ADRs"))
 
-    out = []
-    for line in bullets(section(hld, "ADRs")):
-        m = re.match(r"(ADR-[A-Za-z0-9-]+):\s*(.*)", line)
-        if m:
+
+def adr_lines(body: str) -> list[dict]:
+    """hld_adrs, of one ADRs section."""
+    out: list[dict] = []
+    for line in body.splitlines():
+        if m := re.match(r"- (ADR-[A-Za-z0-9-]+):\s*(.*)", line):
             sup = re.search(r"[Ss]upersedes\s+(ADR-[A-Z0-9-]+)", line)
             out.append({"id": m.group(1), "title": m.group(2).strip(), "supersedes": sup.group(1) if sup else ""})
-    return out
+        elif line.startswith("- "):
+            out.append({})  # another bullet: what is under it isn't the last ADR's
+        elif out and out[-1] and (
+                f := re.match(r"\s+(?:- )?(context|alternatives|consequences|owner):\s*(.+)", line, re.I)):
+            key, said = f.group(1).lower(), f.group(2).strip()
+            if key == "owner" and out[-1].get(key, said) != said:
+                out[-1]["owners"] = [*out[-1].get("owners", [out[-1][key]]), said]  # knowledge/owners.py refuses it
+            out[-1][key] = said
+    return [a for a in out if a]

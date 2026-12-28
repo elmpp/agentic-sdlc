@@ -61,12 +61,16 @@ class Services:
     initiatives: object = None  # product_id -> initiatives the engine is running, set by the engine
     feature_titles: object = None  # feature ids -> titles, set by the engine
     release_waits: object = None  # resolves release waits (feature trains, release readiness), set by the engine
+    program_ask: object = None  # a program asks a domain for its share: a child initiative (roadmap.programs)
+    program_roll_back: object = None  # turns off a program wave's flags in every domain, set by the engine
+    estate_mapper: object = None  # reads existing code (integrations/estate_mapper.py); None: not set up
     release_for: object = None  # feature_id -> the release it belongs to, set by the engine
     roadmap_fit: object = None  # feature state -> its initiative and budget, set by the engine
     flags: object = None  # valxel_sdlc.integrations.flags.FlagService
     signals: object = None  # valxel_sdlc.ops.signals.SignalStore
     incident_signals: object = None  # incident id -> its signals, set by the engine
     suspects: object = None  # (product, repo) -> released features that changed it, set by the engine
+    built_by: object = None  # (product, image) -> the features whose releases put it there, set by the engine
     feature_state: object = None  # feature id -> its state, set by the engine
     flag_of: object = None  # feature id -> its flag key, set by the engine
     start_hotfix: object = None  # starts an expedited fix feature, set by the engine
@@ -85,6 +89,8 @@ class Services:
     agents: object = None  # valxel_sdlc.integrations.openchoreo_agents: OpenChoreo's SRE and FinOps agents
     change_receipts: object = None  # valxel_sdlc.ops.servicenow receipts store: ServiceNow numbers per change
     effort: object = None  # valxel_sdlc.pilot.EffortStore: people's effort the pilot report counts
+    knowledge_selections: object = None  # valxel_sdlc.knowledge.selector.SelectionStore: the ids each agent was shown
+    knowledge_links: object = None  # valxel_sdlc.knowledge.links.RecordLinks: what depends on what
     gate_outcomes: object = None  # valxel_sdlc.confidence.OutcomeStore: each gate's first decision, for confidence
     lessons: object = None  # valxel_sdlc.lessons store: people's corrections, and the lessons proposed from them
     remediation_record: object = None  # (product, window_days) -> the tool's own fixes' track record, set by the engine
@@ -103,9 +109,14 @@ class Services:
     # until the API wires Postgres)
     workspaces: object = None
     connections: object = None  # valxel_sdlc.connections: each workspace's tools
+    db_pool: object = None  # the tool's Postgres pool, where it has one (the API and the worker)
 
     def _stack(self, variant: str = ""):
         return self.canary if variant == "canary" and self.canary is not None else self
+
+    def settings_for(self, variant: str = "") -> Settings:
+        """The config a feature's agents run with: the canary's for a canary feature."""
+        return self._stack(variant).settings
 
     def canary_variant(self, feature_id: str, data_class: str, track: str = "standard") -> str:
         """"canary" for the share of new features the candidate config runs; "" for the rest."""
@@ -116,6 +127,17 @@ class Services:
             return ""
         return "canary" if int(hashlib.sha1(feature_id.encode(), usedforsecurity=False).hexdigest(), 16) % 100 < c.percent else ""
 
+    def governance_variant(self, feature_id: str, product_id: str, track: str = "standard") -> str:
+        """"canary" for the share of a product's new features that pin its canary_ref (a merged governance
+        change, before everyone moves to it; ADR 0018); "" for the rest and for hotfixes."""
+        import hashlib
+
+        g = self.settings.entry(product_id).governance
+        if not g.canary_ref or not g.canary_percent or track == "hotfix":
+            return ""
+        h = int(hashlib.sha256(f"governance:{feature_id}".encode()).hexdigest(), 16)
+        return "canary" if h % 100 < g.canary_percent else ""
+
     def runtime_for(self, role: str, variant: str = "") -> AgentRuntime:
         stack = self._stack(variant)
         kind = stack.settings.role(role).runtime
@@ -125,8 +147,10 @@ class Services:
 
             runtime = TracedRuntime(runtime, self.telemetry)
         from .metrics import MeteredRuntime
+        from .pause import PausableRuntime
 
-        return MeteredRuntime(runtime)  # each session counted, by role and how it ended
+        # Each session counted, by role and how it ended; none for a paused workspace (fix 8).
+        return PausableRuntime(MeteredRuntime(runtime), getattr(self.workspaces, "paused", None))
 
     def roles_for(self, role: str, data_class: str, variant: str = "") -> list[str]:
         """The role, then its fallbacks for when its provider is unavailable."""
@@ -330,6 +354,9 @@ def build_services(
 
     svc.notifier = Notifier(settings.artifact_dir)
     svc.connections = make_connections(svc)
+    from .integrations.estate_mapper import estate_mapper_client
+
+    svc.estate_mapper = estate_mapper_client(stub=settings.mode != "live")
     svc.canary = default_canary(settings, ledger)
     from .evals import InMemoryEvalStore
 
@@ -556,15 +583,19 @@ def openchoreo_client(settings: Settings, *, needs: str = "VALXEL_DELIVERY=live"
                               oc.setting("client_secret"), scope=oc.setting("scope"),
                               resource=oc.setting("resource"))
     server = McpHttp("openchoreo", oc.url, auth=creds)
-    observer = None
-    if oc.setting("observer_url"):  # its tokens name the observer as their audience when the API's do
+    def open_observer(url: str) -> McpHttp:
+        # An observer's tokens name it as their audience when the API's name the API.
         ocreds = ClientCredentials(oc.setting("token_url"), oc.setting("client_id") or "service_mcp_client",
                                    oc.setting("client_secret"), scope=oc.setting("scope"),
-                                   resource=oc.setting("observer_url") if oc.setting("resource") else None)
-        observer = McpHttp("openchoreo-observer", oc.setting("observer_url"), auth=ocreds)
+                                   resource=url if oc.setting("resource") else None)
+        return McpHttp("openchoreo-observer", url, auth=ocreds)
+
+    # Each environment's observer comes from OpenChoreo's records (its data plane's observability
+    # plane); observer_url is the one used when they don't name one.
+    observer = open_observer(oc.setting("observer_url")) if oc.setting("observer_url") else None
     return OpenChoreoMcp(server, default_namespace=oc.setting("namespace") or "default",
                          console_url=oc.setting("console_url"), git_secret_ref=oc.setting("git_secret_ref"),
-                         observer=observer)
+                         observer=observer, observers=open_observer)
 
 
 def local_tokens(settings: Settings, permissions=None):
@@ -598,10 +629,32 @@ def make_connections(svc):
     if clients:
         public = (os.environ.get("VALXEL_PUBLIC_URL") or "http://localhost:8080").rstrip("/")
         oauth = OAuthTools(clients, redirect_uri=f"{public}/api/connections/oauth/callback", vault=vault_for())
-    conns = Connections(svc.workspaces, github=github, aws=AwsConnect.from_env(), notify=notify, health=health,
-                        oauth=oauth)
+    from .cloud import provider
+
+    gcp = azure = None
+    if provider() == "gcp":
+        from .cloud.gcp.accounts import GcpConnect
+
+        gcp = GcpConnect.from_env()
+    if provider() == "azure":
+        from .cloud.azure.accounts import AzureConnect
+
+        azure = AzureConnect.from_env()
+    conns = Connections(svc.workspaces, github=github,
+                        aws=AwsConnect.from_env() if provider() == "aws" else None,
+                        notify=notify, health=health, oauth=oauth, gcp=gcp, azure=azure)
+    if azure is not None:
+        from .cloud.azure.accounts import set_reach
+        from .connections import azure_health
+
+        set_reach(conns.azure_reach)  # cost and inventory reads sign in with the connection's IDs
+        conns.health_checks["azure"] = azure_health(conns)
     if conns.aws is not None:
         conns.health_checks["aws"] = aws_health(conns)
+    if conns.gcp is not None:
+        from .connections import gcp_health
+
+        conns.health_checks["gcp"] = gcp_health(conns)
     for tool in clients:
         conns.health_checks[tool] = oauth.health(tool)
     from .billing import provider_for

@@ -13,7 +13,7 @@ from valxel_sdlc.engine import FeatureEngine
 from valxel_sdlc.services import build_services
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "governance"
-CATALOG = resources.load_catalog((EXAMPLES / "valxel-platform/sdlc-governance/platform/aws-resources.yaml").read_text())
+CATALOG = resources.load_catalog((EXAMPLES / "valxel-platform/sdlc-governance/platform/catalog.yaml").read_text())
 REPOS = [{"name": "o/farm-api", "role": "provider"}, {"name": "o/farm-worker", "role": "event-worker"},
          {"name": "o/farm-web", "role": "consumer"}]
 AWS = {"region": "us-east-2", "accounts": {"dev": "1" * 12, "staging": "2" * 12, "production": "3" * 12}}
@@ -37,7 +37,7 @@ GOOD = """- field-state: dynamodb-table; partition_key=field_id, indexes=by-farm
 def test_the_catalog_and_the_products_accounts_are_checked():
     assert "workload-identity" in CATALOG["types"] and CATALOG["types"]["workload-identity"]["internal"]
     assert resources.check_aws(AWS, "general", ["dev", "staging", "production"], CATALOG) == []
-    same = {"region": "eu-west-1", "accounts": {"dev": "1" * 12, "staging": "1" * 12, "production": "x"}}
+    same = {"region": "eu-west-1", "accounts": {"dev": "1" * 12, "staging": "x", "production": "x"}}
     problems = resources.check_aws(same, "payments", ["dev", "staging", "production"], CATALOG)
     assert any("not allowed for payments" in p for p in problems)
     assert any("accounts.production" in p for p in problems) and any("its own AWS account" in p for p in problems)
@@ -90,7 +90,7 @@ def test_naming_a_service_needs_a_resources_section():
 
 
 def test_restricted_data_classes_are_enforced():
-    catalog = {**CATALOG, "types": {**CATALOG["types"], "kinesis-stream": {**CATALOG["types"]["kinesis-stream"],
+    catalog = {**CATALOG, "types": {**CATALOG["types"], "event-stream": {**CATALOG["types"]["event-stream"],
                                                                           "data_classes": ["general"]}}}
     findings = resources.check(hld(GOOD), REPOS, ctx(aws_catalog=catalog, data_class="phi"))
     assert any("not approved for phi" in f for f in findings)
@@ -118,11 +118,11 @@ def test_coders_get_the_workload_bindings():
     snippet = resources.workload_snippet(hld(GOOD), CATALOG, "farm-worker")
     assert "- ref: readings" in snippet and "stream: READINGS_STREAM" in snippet and "field-state" not in snippet
     text = resources.instruction({"hld_text": hld(GOOD), "aws_catalog": CATALOG}, {"repo": "o/farm-api"})
-    assert "field-state (dynamodb-table, read/write)" in text and "FIELD_STATE_TABLE" in text
+    assert "field-state (key-value-table, read/write)" in text and "FIELD_STATE_TABLE" in text
     assert "DynamoDB Local" in text and "never keys" in text
     assert resources.instruction({"hld_text": hld(GOOD), "aws_catalog": CATALOG}, {"repo": "o/farm-web"}) == ""
     guide = resources.catalog_guide(CATALOG, "general")
-    assert "dynamodb-table (Amazon DynamoDB)" in guide and "workload-identity" not in guide
+    assert "key-value-table (Amazon DynamoDB)" in guide and "workload-identity" not in guide
 
 
 @pytest.fixture
@@ -159,14 +159,18 @@ def test_g4_approves_the_services_and_the_pipeline_creates_them_in_every_environ
                                        description="Keep each field's latest state in DynamoDB")["feature_id"])
     assert v["status"] == "done"
     g4 = seen["g4"]
-    assert [r["type"] for r in g4["resources"]] == ["dynamodb-table"] and g4["region"] == "us-east-2"
+    assert [r["type"] for r in g4["resources"]] == ["key-value-table"] and g4["region"] == "us-east-2"
     assert g4["monthly_usd"]["production"] == 60.0
+    assert seen["g6"]["monthly_usd"] == g4["monthly_usd"]
 
-    assert set(oc.resources) == {"farm-field-api-identity", "field-log-dynamodb"}
+    # The product's Keycloak realm comes with the design's Access section (access_model.py).
+    assert set(oc.resources) == {"farm-field-api-identity", "field-log-dynamodb", "farm-realm"}
+    assert oc.resources["farm-realm"]["type"] == "keycloak-realm"
     assert oc.resources["field-log-dynamodb"]["parameters"]["consumers"][0]["component"] == "farm-field-api"
     binds = [(b["name"], b["env"], b["size"], b["actor_type"]) for b in oc.resource_bindings]
     assert ("field-log-dynamodb", "dev", "small", "agent") in binds
     assert ("field-log-dynamodb", "production", "medium", "human") in binds
+    assert any(b[0] == "farm-realm" and b[1] == "production" and b[3] == "human" for b in binds)
     # In each environment the resources are bound before any component is deployed.
     for env in ("dev", "staging", "production"):
         steps = [kind for kind, _, e in order if e == env]
@@ -361,3 +365,13 @@ def test_the_code_sandboxes_coder_binds_the_pool_and_defines_no_sandbox():
     text = coder_instruction("", "acme-farm/farm-calc")
     assert "SANDBOX_EXECUTOR=kubernetes" in text and "ref: farm-calc-runner" in text
     assert "pool: SANDBOX_SANDBOX_TEMPLATE" in text and "Never define a SandboxTemplate" in text
+
+
+def test_a_connector_may_only_read_a_bucket():
+    repos = [*REPOS, {"name": "o/farm-labs", "role": "connector"}]
+    ok = resources.check(hld("- lab-drop: object-bucket\n  reads: farm-labs", ""), repos, ctx(repos=repos))
+    assert not any("farm-labs" in f for f in ok), ok
+    for body in ("- lab-drop: object-bucket\n  reads, writes: farm-labs",
+                 "- jobs: queue\n  reads: farm-labs"):
+        found = resources.check(hld(body, ""), repos, ctx(repos=repos))
+        assert any("is a connector, which may only read an object-bucket" in f for f in found), found

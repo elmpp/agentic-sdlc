@@ -26,6 +26,8 @@ CONTRACTS = {
 - A1: We believe <what the plan bets on>; test: <how we'd know: a number, an event or a goal, and by when>
 ## Non-goals
 - <what this product won't do, that someone might expect>
+## Business rules            (what the business requires from the start; every feature keeps to them)
+- <one rule, in one sentence>                                        or '- None: <why>'
 ## Scope
 - <what the first year covers>
 ## Scale                    (the volumes the capacity plan is computed from; cite assumptions)
@@ -53,7 +55,9 @@ CONTRACTS = {
 ## Context
 <who and what the product talks to>
 ## Components
-- <component> (<role>): <its one responsibility> [repo: <org>/<repo prefix><name>]
+- <component> (<role>): <its one responsibility>, for <brief goal (G1) or user job> [repo: <org>/<repo prefix><name>]
+- <component> (new: <role> as <kind>): ... when no template fits: built on the nearest role's template
+  (an ADR names it, why none fits and what's different)
         roles: provider, consumer, bff, mobile, event-worker, knowledge, agent, mcp-server, library
 ## Resources                  (managed services from the platform catalog; omit when the defaults do)
 - <name>: <catalog type>; <key>=<value>, ...[; size <env>=<size>]
@@ -187,7 +191,8 @@ def product(text: str) -> dict:
 
 # ------------------------------------------------------------------------------ architecture
 
-_COMPONENT = re.compile(r"^([a-z][a-z0-9-]*)\s*\(([a-z-]+)\)\s*:\s*(.+?)(?:\s*\[repo:\s*([^\]]+)\])?\s*$")
+_COMPONENT = re.compile(r"^([a-z][a-z0-9-]*)\s*\(((?:new:\s*)?[a-z-]+(?:\s+as\s+[a-z][a-z0-9-]*)?)\)\s*:\s*(.+?)"
+                        r"(?:\s*\[repo:\s*([^\]]+)\])?\s*$")
 _NFR = re.compile(r"^(NFR-\d+)\s*\(([a-z]+)\)\s*:\s*(.+)$")
 _ADR = re.compile(r"^(ADR-[A-Z0-9]+-\d+)\s*:\s*(.+)$")
 
@@ -196,8 +201,11 @@ def components(text: str) -> list[dict]:
     out = []
     for b in bullets(text, "Components"):
         m = _COMPONENT.match(b)
-        out.append({"name": m.group(1), "role": m.group(2), "does": m.group(3).strip(),
-                    "repo": (m.group(4) or "").strip()} if m else {"name": "", "line": b})
+        # "(new: <role>)": a component no template fits, built on the nearest role's template.
+        role, _, kind = m.group(2).removeprefix("new:").strip().partition(" as ") if m else ("", "", "")
+        out.append({"name": m.group(1), "role": role.strip(), "does": m.group(3).strip(),
+                    "repo": (m.group(4) or "").strip(), "new": m.group(2).startswith("new:"), "kind": kind.strip()}
+                   if m else {"name": "", "line": b})
     return out
 
 
@@ -209,6 +217,15 @@ def nfrs(text: str) -> list[dict]:
 def adrs(text: str) -> list[dict]:
     return [{"id": m.group(1), "text": m.group(2)} if (m := _ADR.match(b)) else {"id": "", "line": b}
             for b in bullets(text, "ADRs")]
+
+
+_WEIGHED = re.compile(r"\s*\(alternatives:\s*(.*?)(?:;\s*consequences:\s*(.*))?\)\.?\s*$", re.I)
+
+
+def adr_parts(text: str) -> tuple[str, str, str]:
+    """An ADR line's decision, alternatives and consequences. A line in another form is all decision."""
+    m = _WEIGHED.search(text)
+    return (text[:m.start()].strip(), m.group(1).strip(), (m.group(2) or "").strip()) if m else (text.strip(), "", "")
 
 
 # ----------------------------------------------------------------------------------- roadmap
@@ -248,3 +265,12 @@ def initiatives(text: str) -> list[dict]:
                 {"title": m.group(1), "does": m.group(2),
                  "builds": [c.strip() for c in m.group(3).split(",") if c.strip()]} if m else {"title": "", "line": line})
     return out
+
+
+def ids(brief: str) -> dict:
+    p = product(brief)
+    return {"product_id": p["id"], "org": p["org"], "prefix": p["prefix"], "budget_usd": p["budget_usd"],
+            "data_class": data_class(brief)[0] or "general",
+            "governance_repo": f"{p['org']}/{p['prefix']}governance",
+            "security_repo": f"{p['org']}/{p['prefix']}security"}
+

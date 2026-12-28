@@ -17,7 +17,7 @@ from ..agents import structured, untrusted
 from ..agents.context import load_skill, persona
 from ..evaluators.critic import judge, stub_verdict
 from ..gateway import CallTags, PromptLayers
-from ..resources import load_catalog, summary
+from ..resources import load_catalog, read_catalog, summary
 from ..runtime import AgentTask
 from . import DOCS, ENVIRONMENTS, KIND, ROLE, SKILLS, STRICTEST, Vision, checks, formats, rubrics, templates
 
@@ -49,20 +49,25 @@ def platform(services) -> dict:
     src = services.governance.source
     sha = src.resolve(p.org, p.repo, p.ref)
     constitution = src.read(p.org, p.repo, s.platform_constitution_path, sha) or ""
-    catalog = load_catalog(src.read(p.org, p.repo, s.platform_resources_path, sha, optional=True) or "")
+    catalog = load_catalog(read_catalog(lambda path: src.read(p.org, p.repo, path, sha, optional=True),
+                                        s.platform_resources_path))
     from .. import capacity
 
     sizing = capacity.load_platform(src.read(p.org, p.repo, s.platform_capacity_path, sha, optional=True) or "")
     return {"constitution": constitution, "catalog": catalog, "sha": sha, "capacity": sizing}
 
 
-def existing_context(services, product_id: str) -> str:
+def existing_context(services, vision: Vision) -> str:
     """For an existing product: what it is today, its repos and the decisions already made."""
-    from ..graph.phase import design_knowledge
+    from ..knowledge import design_knowledge, selector
 
+    product_id = vision.product_id
     snap = services.snapshot(product_id)
     p = snap.product
-    _, knowledge = design_knowledge(services, snap)
+    pack, knowledge = design_knowledge(services, snap)
+    chosen = selector.for_agent(services, {"knowledge": pack, "title": vision.name, "description": "\n".join(
+        [vision.vision, *vision.goals])}, "architect")
+    knowledge = knowledge if chosen is None else chosen.text
     repos = "\n".join(f"- {r.name} ({r.role})" for r in p.repos)
     return (f"# The product today: {p.name} ({product_id}, org {p.org}, data class {p.data_class})\n"
             f"Repositories:\n{repos}\n\n{snap.product_context or ''}\n\n{knowledge or ''}").strip()
@@ -81,6 +86,10 @@ def context_for(services, vision: Vision, doc: str, *, brief: str = "", architec
            "brief": brief if doc == "architecture" else "", "capacity_platform": plat.get("capacity")}
     if vision.existing and vision.product_id:
         ctx["product_id"] = vision.product_id
+        if doc == "architecture":  # outside the try: an unreadable record must never pass for an empty one
+            from .setup import recorded_decisions
+
+            ctx["adr_ids"] = sorted(recorded_decisions(services, vision.product_id))
         try:
             repos = services.snapshot(vision.product_id).product.repos
             ctx["prefix"] = ctx["prefix"] or (repos[0].name.split("/", 1)[1].split("-", 1)[0] + "-" if repos else "")
@@ -139,7 +148,7 @@ def write(services, vision: Vision, doc: str, ctx: dict, *, parents: dict[str, s
 
 
 def critique(services, vision: Vision, doc: str, text: str, *, constitution: str, data_class: str) -> tuple[bool, list[dict], list[str], float]:
-    items = rubrics.RUBRICS[doc]
+    items = rubrics.for_doc(services.settings.config_dir, doc)
     ask = (f"Check this product {doc} against the checklist below and the constitution. Try to refute it: assume "
            "an item isn't met until the document's own words show it is. For each item, say whether it is met; "
            "when it is, copy a short exact quote that shows it; when it isn't, say specifically why."
@@ -194,7 +203,7 @@ def draft(services, vision: Vision, doc: str, *, brief: str = "", architecture: 
     # starting the inception declared, and strictest of all when they declared nothing.
     data_class = ctx["data_class"] if doc != "brief" and ctx["data_class"] else started_under(vision)
     constitution = plat["constitution"]
-    product_context = existing_context(services, vision.product_id) if vision.existing and vision.product_id else ""
+    product_context = existing_context(services, vision) if vision.existing and vision.product_id else ""
     parents = {"research": research if doc == "brief" else "", "brief": brief, "architecture": architecture}
     loops = max_loops or services.settings.limits.max_loops
     # A gate's feedback starts the loop: the people's words first, then the draft they read.
@@ -242,13 +251,38 @@ def started_under(vision: Vision) -> str:
     return vision.data_class or STRICTEST
 
 
+def replay(services, case) -> dict:
+    """An inception eval case drafted again under the config in `services` (valxel_sdlc.evals): whether
+    the checks and the critic pass, the share of must-haves met, and whether this config's critic,
+    reading the document people decided on, agrees with them."""
+    from ..eval_case import people_approved
+
+    doc = case.phase.removeprefix("inception_")
+    v = Vision(**case.ctx["vision"])
+    c = case.ctx
+    d = draft(services, v, doc, brief=c.get("brief", ""), architecture=c.get("architecture", ""),
+              research=c.get("research", ""))
+    musts = [i for i in d.checklist if i.get("must", True)]
+    agrees, expected = None, people_approved(case)
+    if expected is not None and case.output:
+        ctx = context_for(services, v, doc, brief=c.get("brief", ""), architecture=c.get("architecture", ""),
+                          plat=platform(services), research=c.get("research", ""))
+        if not checks.run(doc, case.output, ctx):
+            passed, _, _, _ = critique(services, v, doc, case.output, constitution=platform(services)["constitution"],
+                                       data_class=d.data_class)
+            agrees = passed == expected
+    return {"passed": d.status == "passed", "findings": len(d.findings),
+            "must_met": round(sum(1 for i in musts if i.get("met")) / len(musts), 4) if musts else None,
+            "critic_agrees": agrees}
+
+
 def research(services, vision: Vision, max_loops: int | None = None):
     """The research note the brief cites (valxel_sdlc.research). Runs under the class the inception
     was started under: no class is approved until the brief gate."""
     from .. import research as rs
 
     plat = platform(services)
-    product_context = existing_context(services, vision.product_id) if vision.existing and vision.product_id else ""
+    product_context = existing_context(services, vision) if vision.existing and vision.product_id else ""
     role = ROLE["brief"]
 
     def layers_for(skills, tail):

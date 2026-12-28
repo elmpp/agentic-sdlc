@@ -3,11 +3,12 @@ each as a pull request, so the platform owners review the setup before it takes 
 
     <org>/<prefix>governance     product.yaml, constitution.md, context.md, CODEOWNERS,
                                  architecture/brief.md, architecture/product-architecture.md,
+                                 architecture/overview.md, architecture/decisions/ADR-<PID>-<n>.md,
                                  architecture/diagrams/*.drawio (draw.io products),
                                  roadmap/goals.yaml, roadmap/initiatives/<PID>-INI-<n>.md
-    the tool's config repo       config/registry.yaml gains the product's line
+    the deployment's registry    registry.yaml gains the product's line (VALXEL_REGISTRY_REPO)
 
-Once both merge and the tool reloads its config, the product is like any other: the Roadmap page
+Once both merge (the tool reads its registry within a minute), the product is like any other: the Roadmap page
 shows its initiatives with their candidate features to start, and each feature creates the repos
 the product architecture names when its design passes G4. An existing product gets one pull
 request to its own governance repo instead (the architecture, the brief and its roadmap).
@@ -18,6 +19,7 @@ Every step is safe to repeat; a failure is recorded and the rest carries on.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timezone
 
 import yaml
@@ -25,6 +27,7 @@ import yaml
 from ..outcomes import stub_from_measure
 from ..roadmap.record import render_initiative
 from . import Vision, formats
+from .formats import ids  # the core's; delivery's provisioning queue reads it too
 
 TEAMS = {"g1": "product-owners", "g2": "product-owners", "g3": "design", "g4": "architects",
          "g5": "tech-leads", "security": "security", "g6": "release-managers"}
@@ -33,13 +36,6 @@ BRANCH = "valxel/inception"
 
 def _today() -> str:
     return datetime.now(timezone.utc).date().isoformat()
-
-
-def ids(brief: str) -> dict:
-    p = formats.product(brief)
-    return {"product_id": p["id"], "org": p["org"], "prefix": p["prefix"], "budget_usd": p["budget_usd"],
-            "data_class": formats.data_class(brief)[0] or "general",
-            "governance_repo": f"{p['org']}/{p['prefix']}governance"}
 
 
 def product_yaml(vision: Vision, brief: str) -> str:
@@ -54,7 +50,8 @@ def product_yaml(vision: Vision, brief: str) -> str:
         "product_id": pid, "name": vision.name, "constitution": "constitution.md", "context": "context.md",
         "depends_on": [],
         "runtime": {"openchoreo_project": pid.lower(), "pipeline": ["dev", "staging", "production"],
-                    **environments.runtime_entry(pid, tier, environments.default_mode(), _today())},
+                    **environments.runtime_entry(pid, tier, environments.default_mode(), _today()),
+                    **_runtime_cloud(vision)},
         # A first-year envelope spread over its features: the per-feature ceiling starts at a tenth of it.
         "budget_usd": max(50, round(i["budget_usd"] / 10)),
         "repos": [],
@@ -66,6 +63,52 @@ def product_yaml(vision: Vision, brief: str) -> str:
             "# Written from the product brief approved at the product gate; changes are pull requests.\n"
             "# Repos are added here as features create them (the product architecture lists them).\n")
     return head + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+
+
+def _runtime_cloud(vision: Vision) -> dict:
+    """runtime.cloud (and, for a product that shares, the workspace's clusters as its data planes),
+    when the accounts are known (cloud/onboarding.py, resolve_cloud)."""
+    from ..cloud import onboarding
+
+    c = vision.cloud or {}
+    accounts = c.get("accounts") or {}
+    if not (c.get("provider") and c.get("region") and all(accounts.get(k) for k in onboarding.PLANES)):
+        return {}
+    placement = c.get("placement") or "dedicated"
+    out: dict = {"cloud": onboarding.runtime_cloud(c["provider"], accounts, c["region"], placement)}
+    if placement == "shared" and c.get("workspace"):
+        out["cloud"]["workspace"] = c["workspace"]
+        out["data_planes"] = {k: onboarding.shared_plane(c["workspace"], k) for k in onboarding.PLANES}
+    return out
+
+
+def resolve_cloud(services, vision: Vision, brief: str) -> tuple[Vision, dict | None]:
+    """A product that shares gets its workspace's two accounts, unless its brief puts it in a data
+    class that never shares (PHI, payments): then it needs accounts of its own, and the product gate
+    waits for them. Returns the vision to set up with, and a step saying why, when it changed."""
+    from dataclasses import replace
+
+    from ..cloud import onboarding
+
+    c = dict(vision.cloud or {})
+    if c.get("placement") != "shared":
+        return vision, None
+    dc = ids(brief)["data_class"]
+    noun = onboarding.noun(c.get("provider", ""))
+    if onboarding.needs_dedicated(dc):
+        why = (f"{dc} data never shares clusters: the product needs two {noun}s of its own. Set runtime.cloud in "
+               "product.yaml (placement: dedicated) and connect them; the product gate waits for them")
+        return (replace(vision, cloud={"provider": c.get("provider"), "placement": "dedicated", "later": True}),
+                {"step": "cloud_placement", "ok": True, "skipped": True, "why": why})
+    ws = vision.workspace or f"wrkspc-{ids(brief)['product_id'].lower()}"
+    wsx = getattr(services, "workspaces", None)
+    shared = onboarding.shared_accounts((wsx.get(ws) if wsx is not None else None) or {})
+    if not shared:
+        why = (f"{ws} has no shared {noun}s yet: an admin sets them in the workspace's settings, then "
+               "`valxel environments --product` carries on")
+        return (replace(vision, cloud={**c, "workspace": ws, "later": True}),
+                {"step": "cloud_placement", "ok": True, "skipped": True, "why": why})
+    return replace(vision, cloud={**c, **shared, "workspace": ws}), None
 
 
 def constitution_md(vision: Vision, brief: str) -> str:
@@ -89,7 +132,8 @@ def context_md(vision: Vision, brief: str, architecture: str) -> str:
     from ..agents.parse import section
 
     users = "\n".join(f"- {u['id']}: {u['who']}" for u in formats.users(brief))
-    comps = "\n".join(f"- {c['name']} ({c['role']}): {c['does']}" for c in formats.components(architecture) if c.get("name"))
+    comps = "\n".join(f"- {c['name']} ({'new kind, on the ' + c['role'] + ' template' if c.get('new') else c['role']}):"
+                      f" {c['does']}" for c in formats.components(architecture) if c.get("name"))
     return (f"# {vision.name}\n\n{section(brief, 'Problem')}\n\n## Users\n\n{users}\n\n## Components\n\n{comps}\n\n"
             "The product architecture (architecture/product-architecture.md) is the reference for every feature's "
             "design; a design that departs from it proposes an amendment with an ADR.\n")
@@ -145,8 +189,82 @@ def capacity_file(brief: str, architecture: str, plat: dict | None) -> str:
     return capacity.capacity_yaml(p, ids(brief)["product_id"]) if p["components"] else ""
 
 
+def recorded_decisions(services, product_id: str) -> set[str]:
+    """The ids and file names taken in an existing product's architecture record, at its governance
+    repo's current head. Raises when the record can't be read."""
+    from ..knowledge.record import parse_adr
+
+    gov, src = services.settings.entry(product_id).governance, services.governance.source
+    sha = src.resolve(gov.org, gov.repo, gov.ref)
+    taken = set()
+    for path in src.list(gov.org, gov.repo, "architecture/decisions", sha):
+        adr = parse_adr(src.read(gov.org, gov.repo, path, sha) or "", path)
+        taken |= {path.rsplit("/", 1)[-1].removesuffix(".md"), *([adr["id"]] if adr else [])}
+    return taken
+
+
+def recorded_rules(services, product_id: str) -> dict[str, dict]:
+    """An existing product's rules. Raises when one can't be read: its number must not be given out again."""
+    from ..knowledge.rules import parse_rule
+
+    gov, src = services.settings.entry(product_id).governance, services.governance.source
+    sha = src.resolve(gov.org, gov.repo, gov.ref)
+    return {r["id"]: r for path in src.list(gov.org, gov.repo, "rules", sha) if path.endswith((".yaml", ".yml"))
+            for r in [parse_rule(src.read(gov.org, gov.repo, path, sha) or "", path)]}
+
+
+def decision_clashes(services, vision: Vision, architecture: str) -> list[str]:
+    """Founding ADRs whose number the product's record has taken, read again just before setup writes."""
+    if not vision.existing:
+        return []
+    taken = recorded_decisions(services, vision.product_id)
+    return sorted({a["id"] for a in formats.adrs(architecture)} & taken)
+
+
+def decision_files(architecture: str) -> dict[str, str]:
+    """The approved architecture's founding ADRs as records, where features read decisions and cite them."""
+    from ..knowledge.record import render_adr
+
+    repos = [c["repo"] for c in formats.components(architecture) if c.get("repo")]
+    out = {}
+    for a in formats.adrs(architecture):
+        if not a["id"]:
+            continue
+        decision, alternatives, consequences = formats.adr_parts(a["text"])
+        out[f"architecture/decisions/{a['id']}.md"] = render_adr(
+            {"id": a["id"], "title": decision[:120], "status": "accepted", "date": _today(), "repos": repos},
+            context="Decided at product inception. See architecture/product-architecture.md.", decision=decision,
+            alternatives=alternatives, consequences=consequences or "See architecture/product-architecture.md.")
+    return out
+
+
+def rule_files(brief: str, approved_by: str, have: dict[str, dict] | None = None) -> dict[str, str]:
+    """The rules the brief states, as BR-<product id>-<n>, numbered after the ones the product has (`have`)."""
+    from ..knowledge.rules import render_rule
+
+    pid, have = ids(brief)["product_id"], have or {}
+    stated = {" ".join(r["statement"].split()).rstrip(".") for r in have.values()}
+    n = max((int(m[1]) for i in have if (m := re.fullmatch(rf"BR-{pid}-(\d+)", i))), default=0)
+    new = [b.rstrip(".") for b in formats.bullets(brief, "Business rules") if not b.lower().startswith("none")]
+    return {f"rules/BR-{pid}-{k}.yaml": render_rule(
+        {"id": f"BR-{pid}-{k}", "statement": b}, feature_id="", capabilities=[], repos=[],
+        approved={"by": approved_by, "at": _today(), "gate": "product"})
+        for k, b in enumerate([b for b in dict.fromkeys(new) if b not in stated], n + 1)}
+
+
+def overview_md(vision: Vision, architecture: str) -> str:
+    """The current design, as features first read it. Each release logs its changes here (knowledge.writeback)."""
+    from ..agents.parse import section
+
+    parts = "".join(f"\n## {h}\n\n{body}\n" for h in ("Context", "Components", "NFRs")
+                    if (body := section(architecture, h).strip()))
+    return (f"# {vision.name}: architecture overview\n\nFrom the approved product architecture "
+            f"(architecture/product-architecture.md).\n{parts}")
+
+
 def governance_files(vision: Vision, brief: str, architecture: str, roadmap: str, approved_by: str,
-                     research: str = "", plat: dict | None = None, launch: dict | None = None) -> dict[str, str]:
+                     research: str = "", plat: dict | None = None, launch: dict | None = None,
+                     rules: dict[str, dict] | None = None) -> dict[str, str]:
     i = ids(brief)
     goals, _ = goals_yaml(brief)
     sized = capacity_file(brief, architecture, plat)
@@ -154,6 +272,8 @@ def governance_files(vision: Vision, brief: str, architecture: str, roadmap: str
         **({"runtime/capacity.yaml": sized} if sized else {}),
         "architecture/brief.md": brief,
         "architecture/product-architecture.md": architecture,
+        **decision_files(architecture),
+        **rule_files(brief, approved_by, rules),
         "roadmap/goals.yaml": goals,
         **initiative_files(brief, roadmap, approved_by, launch),
         **({"architecture/research.md": research} if research else {}),
@@ -164,6 +284,7 @@ def governance_files(vision: Vision, brief: str, architecture: str, roadmap: str
         files |= starter_files()  # the design record starts here; releases add screens and components
         files |= {"product.yaml": product_yaml(vision, brief), "constitution.md": constitution_md(vision, brief),
                   "context.md": context_md(vision, brief, architecture),
+                  "architecture/overview.md": overview_md(vision, architecture),
                   "CODEOWNERS": f"* @{i['org']}/product-owners\n"}
     return files
 
@@ -172,7 +293,7 @@ def starter_contracts(services) -> dict[str, str]:
     """A new product's contracts (audit records, product-event and flag-cohort lines), copied from
     the platform's as a starting point. From then on they're the product's: it changes them in its
     governance repo, and its components are held to its copy, never the platform's."""
-    from ..repo_standards import contracts_for, managed_content
+    from ..repo_files import contracts_for, managed_content
 
     out = {}
     for path, source in contracts_for(services.settings.repos, None).items():
@@ -185,16 +306,17 @@ def starter_contracts(services) -> dict[str, str]:
     return out
 
 
-def registry_line(brief: str, workspace: str = "") -> str:
-    """The product's registry entry: in the workspace that started it (sign-up), or a workspace of its own."""
+def registry_line(brief: str, workspace: str = "", domain: str = "") -> str:
+    """The product's registry entry: in the workspace that started it (sign-up), or a workspace of its own.
+    In a workspace with an estate it names its domain map entry (valxel_sdlc.estate)."""
     i = ids(brief)
     ws = workspace or f"wrkspc-{i['product_id'].lower()}"
     return (f"  {i['product_id']}: {{ kind: product, org: {i['org']}, repo: {i['prefix']}governance, ref: main, "
-            f"data_class: {i['data_class']}, workspace: {ws} }}")
+            f"data_class: {i['data_class']}, workspace: {ws}" + (f", domain: {domain}" if domain else "") + " }")
 
 
 def add_to_registry(text: str, line: str) -> str:
-    """config/registry.yaml with the product's line at the end of `products:` (unchanged if present)."""
+    """registry.yaml with the product's line at the end of `products:` (unchanged if present)."""
     pid = line.strip().split(":", 1)[0]
     lines = text.rstrip("\n").splitlines()
     if any(ln.strip().startswith(f"{pid}:") for ln in lines):
@@ -212,7 +334,7 @@ def add_to_registry(text: str, line: str) -> str:
 
 
 def run(services, vision: Vision, *, brief: str, architecture: str, roadmap: str, approved_by: str,
-        thread_id: str, config_repo: str | None = None, research: str = "", launch: dict | None = None) -> dict:
+        thread_id: str, registry_repo: str | None = None, research: str = "", launch: dict | None = None) -> dict:
     """Open the pull requests that record the approved product. Returns what was done, step by step."""
     gh = services.github
     i = ids(brief)
@@ -223,7 +345,11 @@ def run(services, vision: Vision, *, brief: str, architecture: str, roadmap: str
         plat = platform(services)
     except Exception:
         plat = {}
-    files = governance_files(vision, brief, architecture, roadmap, approved_by, research, plat, launch)
+    vision, placed = resolve_cloud(services, vision, brief)
+    if placed:
+        steps.append(placed)
+    files = governance_files(vision, brief, architecture, roadmap, approved_by, research, plat, launch,
+                             recorded_rules(services, vision.product_id) if vision.existing else None)
     if not vision.existing:
         files.update(starter_contracts(services))
     from .diagrams import drawio_files
@@ -248,6 +374,18 @@ def run(services, vision: Vision, *, brief: str, architecture: str, roadmap: str
             product_id=i["product_id"], repo=gov, private=False, description=description, inception_id=thread_id)
             if callable(queued) else gh.create_repo(repo=gov, template=None, private=False, description=description)})
 
+    if not vision.existing:
+        sec = i["security_repo"]
+        sec_description = (f"{vision.name}: security (security.yaml: who may call whom in the mesh, clients "
+                           "and scopes; reviewed by the product's security owners)")
+        queued_sec = getattr(services.provisioner, "create_security_repo", None)
+        from ..product_security import template as security_template
+
+        step("security_repo", lambda: {"repo": sec, "result": queued_sec(
+            product_id=i["product_id"], repo=sec, description=sec_description, inception_id=thread_id)
+            if callable(queued_sec) else gh.create_repo(repo=sec, template=security_template(), private=True,
+                                                        description=sec_description)})
+
     def governance_pr() -> dict:
         for path, content in files.items():
             gh.put_file(repo=gov, branch=BRANCH, path=path, content=content, message=f"{thread_id}: {path}")
@@ -262,23 +400,63 @@ def run(services, vision: Vision, *, brief: str, architecture: str, roadmap: str
     step("governance_pr", governance_pr)
 
     if not vision.existing:
-        config_repo = config_repo if config_repo is not None else os.environ.get("VALXEL_CONFIG_REPO", "")
-        line = registry_line(brief, vision.workspace)
+        from .. import estate
+
+        registry_repo = registry_repo if registry_repo is not None else os.environ.get("VALXEL_REGISTRY_REPO", "")
+        est = estate.estate_of(services.settings, vision.workspace) if vision.workspace else None
+        starting = est is None and estate.needs_estate(services.settings, vision.workspace)
+        domain = (vision.domain or estate.domain_id(i["product_id"])) if est is not None or starting else ""
+        line = registry_line(brief, vision.workspace, domain)
+        if starting:  # its second domain: the product gate approved the workspace's estate too (ADR 0016)
+            def start_estate() -> dict:
+                res = estate.create(
+                    services, vision.workspace, vision.estate_org, name=f"{vision.workspace} estate",
+                    architects=list(vision.architects) or [f"group:{vision.workspace}/architecture"],
+                    by=approved_by, registry_repo=registry_repo, backed_by=thread_id,
+                    domains=[{"id": domain, "name": vision.name, "org": i["org"], "product": i["product_id"],
+                              "owners": [f"{i['org']}/product-owners"]}])
+                if not res["ok"]:
+                    raise RuntimeError("; ".join(f"{s['step']}: {s['error']}" for s in res["steps"] if not s["ok"]))
+                return {"repo": res["estate_repo"], "steps": res["steps"]}
+
+            step("estate", start_estate)
+        if est is not None:  # the workspace's domain map gains the product before the registry does
+            def domain_map_pr() -> dict:
+                path = f"{estate.DOMAINS_DIR}/{domain}.yaml"
+                entry = {"id": domain, "name": vision.name, "org": i["org"], "product": i["product_id"],
+                         "owners": [f"{i['org']}/product-owners"]}
+                if vision.domain:  # a mapped domain: its repos, dependencies and level stay as recorded
+                    old = estate.domain_entry(services, vision.workspace, domain)
+                    entry = {**old, "product": i["product_id"], "name": old.get("name") or vision.name,
+                             "owners": old.get("owners") or entry["owners"]}
+                text = estate.render_domain(entry)
+                br = f"valxel/domain-{domain}"
+                gh.put_file(repo=est.full_name, branch=br, path=path, content=text, message=f"{thread_id}: {path}")
+                pr = gh.open_pr(repo=est.full_name, branch=br, title=f"Domain {domain}: {vision.name}", files=[path],
+                                labels=["valxel", "inception"],
+                                body=(f"Adds {vision.name} ({i['product_id']}) to {vision.workspace}'s domain map, "
+                                      f"approved at its product gate by {approved_by}. Merge before the registry "
+                                      "pull request."))
+                return {"url": pr["url"], "repo": est.full_name, "domain": domain}
+
+            step("domain_map_pr", domain_map_pr)
 
         def registry_pr() -> dict:
-            if not config_repo:
+            # Its second domain: the estate first (created above when the inception named its org).
+            estate.require_for_new_domain(services.settings, vision.workspace, vision.estate_org)
+            if not registry_repo:
                 return {"skipped": True, "line": line,
-                        "why": "VALXEL_CONFIG_REPO isn't set: add the line to config/registry.yaml yourself"}
-            current = gh.get_file(repo=config_repo, path="config/registry.yaml", ref="") or ""
-            gh.put_file(repo=config_repo, branch=f"valxel/register-{i['product_id'].lower()}",
-                        path="config/registry.yaml", content=add_to_registry(current, line),
+                        "why": "VALXEL_REGISTRY_REPO isn't set: add the line to the registry yourself"}
+            current = gh.get_file(repo=registry_repo, path="registry.yaml", ref="") or ""
+            gh.put_file(repo=registry_repo, branch=f"valxel/register-{i['product_id'].lower()}",
+                        path="registry.yaml", content=add_to_registry(current, line),
                         message=f"Register {i['product_id']} ({thread_id})")
-            pr = gh.open_pr(repo=config_repo, branch=f"valxel/register-{i['product_id'].lower()}",
-                            title=f"Register {i['product_id']}: {vision.name}", files=["config/registry.yaml"],
+            pr = gh.open_pr(repo=registry_repo, branch=f"valxel/register-{i['product_id'].lower()}",
+                            title=f"Register {i['product_id']}: {vision.name}", files=["registry.yaml"],
                             labels=["valxel", "inception"],
                             body=(f"Adds {i['product_id']} to the registry, reading {gov}.\n\nMerge after the "
-                                  "governance pull request; the tool picks it up when it next loads its config."))
-            return {"url": pr["url"], "repo": config_repo, "line": line}
+                                  "governance pull request; the tool picks it up within a minute."))
+            return {"url": pr["url"], "repo": registry_repo, "line": line}
 
         step("registry_pr", registry_pr)
         from .. import capacity, environments
@@ -296,7 +474,9 @@ def run(services, vision: Vision, *, brief: str, architecture: str, roadmap: str
         steps.extend(environments.setup(services, product_id=i["product_id"], tier=tier, approver=approved_by,
                                         template=template, zones=zones, thread_id=thread_id,
                                         awake=(plat.get("capacity") or capacity.DEFAULTS).get("awake")
-                                        or environments.AWAKE, mode=environments.default_mode()))
+                                        or environments.AWAKE, mode=environments.default_mode(),
+                                        cloud=_runtime_cloud(vision).get("cloud"),
+                                        planes=_runtime_cloud(vision).get("data_planes")))
         teams = sorted({f"{i['org']}/{t}" for t in (*TEAMS.values(), "qa")})
         steps.append({"step": "teams", "ok": True, "skipped": True, "teams": teams,
                       "why": "The approver teams product.yaml names; an org admin creates any that are missing"})

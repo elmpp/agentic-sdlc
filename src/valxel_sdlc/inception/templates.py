@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 
+from ..research import evidence_lines  # the core's; the roadmap's initiatives read it too
 from . import Vision, formats
 
 _PHI = re.compile(r"\b(patient|clinic|clinical|health|medical|hipaa|phi|diagnos|prescription|dental)\w*", re.I)
@@ -51,6 +52,9 @@ def brief(v: Vision, ctx: dict) -> str:
         "", "## Users", *users, "", "## Goals", *goals,
         *evidence_lines(ctx.get("research", "")),
         "", "## Non-goals", f"- {v.name} doesn't replace the systems its users already rely on for other work",
+        "", "## Business rules", *([f"- {c}" for c in v.constraints if c not in {x.removeprefix("- ") for x in comp}
+                                    and re.search(r"\b(must|only|at most|never)\b", c, re.I)]
+                                   or ["- None: the vision states none"]),
         "", "## Scope", "- The first year covers the goals above, for the users above",
         "", "## Scale", "- launch: 50 customers", "- year one: 500 customers",
         "- busy hour: 3 times the daily average, over a 10-hour day", "- where: the country the vision names",
@@ -66,18 +70,6 @@ def brief(v: Vision, ctx: dict) -> str:
         "", "## Agent notes", "- Assumed: the goals and users are the ones the person gave, in their words",
     ]
     return "\n".join(lines) + "\n"
-
-
-def evidence_lines(research: str) -> list[str]:
-    """The Evidence and Assumptions sections from a research note (none without one)."""
-    from .. import research as rs
-
-    if not research:
-        return []
-    ev = [e for e in rs.evidence(research) if e["id"]]
-    asm = [a for a in rs.assumptions(research) if a["id"] and a["test"]]
-    return (["", "## Evidence", *[f"- {e['claim'].rstrip('.')} ({e['id']})" for e in ev],
-             "", "## Assumptions", *[f"- {a['line']}" for a in asm]])
 
 
 def plan_components(v: Vision, prefix: str) -> list[tuple[str, str, str]]:
@@ -99,12 +91,14 @@ def plan_components(v: Vision, prefix: str) -> list[tuple[str, str, str]]:
 def architecture(v: Vision, ctx: dict) -> str:
     pid, org, prefix, dc = ctx["product_id"], ctx["org"], ctx["prefix"], ctx.get("data_class", "general")
     comps = plan_components(v, prefix)
+    taken = [int(m.group(1)) for i in ctx.get("adr_ids") or [] if (m := re.fullmatch(rf"ADR-{pid}-(\d+)", i))]
+    n = max(taken, default=0)
     lines = [f"# Product architecture: {v.name}", "", "## Context",
              f"People reach {v.name} through its {'mobile app' if any(r == 'mobile' for _, r, _ in comps) else 'web app'}; "
              "everything runs on the platform's OpenChoreo, with records in Postgres and events on Kafka.",
              "", "## Components"]
     lines += [f"- {n} ({r}): {d} [repo: {org}/{prefix}{n}]" for n, r, d in comps]
-    lines += ["", "## Resources", f"- records: postgres-crossplane; database={prefix.rstrip('-')}",
+    lines += ["", "## Resources", f"- records: postgres; database={prefix.rstrip('-')}",
               "    writes: api; reads: api"]
     lines += load_lines(comps)
     lines += ["", "## Shared services", "- None: the product starts on the platform's own services",
@@ -112,9 +106,9 @@ def architecture(v: Vision, ctx: dict) -> str:
               "- NFR-2 (availability): 99.9% a month in production",
               "- NFR-3 (accessibility): WCAG 2.1 AA for every screen",
               "", "## ADRs",
-              f"- ADR-{pid}-1: keep records in Postgres through the platform's catalog (alternatives: DynamoDB; "
+              f"- ADR-{pid}-{n + 1}: keep records in Postgres through the platform's catalog (alternatives: DynamoDB; "
               "consequences: one relational store to back up and migrate)",
-              f"- ADR-{pid}-2: one provider owns every record; clients reach it only through its API "
+              f"- ADR-{pid}-{n + 2}: one provider owns every record; clients reach it only through its API "
               "(alternatives: a database per client; consequences: one place for rules and audit)"]
     lines += diagram_lines(comps)
     if dc in ("phi", "payments"):

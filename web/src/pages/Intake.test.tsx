@@ -49,6 +49,9 @@ function draft(over: Partial<Draft> = {}): Draft {
     name: "",
     org: "",
     budget_usd: 0,
+    cloud: "",
+    cloud_accounts: {},
+    region: "",
     ...over,
   };
 }
@@ -251,10 +254,10 @@ describe("chat", () => {
     const link = await screen.findByRole("link", { name: "CLN-5" });
     expect(link).toHaveAttribute("href", "/features/CLN-5");
     expect(screen.getByText(/Agents have started discovery/)).toBeInTheDocument();
-    expect(screen.getAllByText("Submitted")).toHaveLength(2);
+    expect(screen.getAllByText("Started")).toHaveLength(2);
     expect(screen.getByLabelText("Message to the intake agent")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    expect(screen.queryByRole("button", { name: "Submit intent" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Start this feature" })).not.toBeInTheDocument();
   });
 });
 
@@ -295,7 +298,7 @@ describe("intent panel", () => {
   it("renders the needs checklist with the count in place", async () => {
     apiMock.intake.mockResolvedValue(session());
     renderIntake();
-    expect(await screen.findByRole("heading", { name: "The intent" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Your request" })).toBeInTheDocument();
     expect(screen.getAllByText("0 of 4 in place")).toHaveLength(2);
     expect(screen.getByText("Still needed: Product, Problem, Users, Success measure")).toBeInTheDocument();
   });
@@ -577,7 +580,7 @@ describe("duplicates", () => {
     renderIntake();
     expect(await screen.findByText(/Looks like existing work. Add to it instead/)).toBeInTheDocument();
     expect(screen.getByText("Likely the same")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Submit intent" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Start this feature" })).toBeDisabled();
     expect(screen.getByText("Say how this differs from the existing work")).toBeInTheDocument();
   });
 
@@ -630,7 +633,7 @@ describe("duplicates", () => {
     expect(
       await screen.findByText(/You said why it's different: This one is for clinics, not hospitals/),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Submit intent" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Start this feature" })).toBeEnabled();
   });
 });
 
@@ -647,7 +650,7 @@ describe("submit", () => {
     expect(workflow).toHaveValue("feature");
     await user.selectOptions(workflow, "express");
     await user.click(screen.getByLabelText(/Pilot feature/));
-    await user.click(screen.getByRole("button", { name: "Submit intent" }));
+    await user.click(screen.getByRole("button", { name: "Start this feature" }));
     expect(apiMock.intakeSubmit).toHaveBeenCalledWith("sess-1", true, "express");
   });
 
@@ -656,7 +659,7 @@ describe("submit", () => {
       session({ draft: draft({ product_id: "PAY" }), missing: [], ready: true }),
     );
     renderIntake();
-    await screen.findByRole("button", { name: "Submit intent" });
+    await screen.findByRole("button", { name: "Start this feature" });
     expect(screen.queryByLabelText("Workflow")).not.toBeInTheDocument();
   });
 
@@ -665,7 +668,7 @@ describe("submit", () => {
     apiMock.intake.mockResolvedValue(session({ missing: [], ready: true }));
     apiMock.intakeSubmit.mockRejectedValue(new Error("Submit failed"));
     renderIntake();
-    await user.click(await screen.findByRole("button", { name: "Submit intent" }));
+    await user.click(await screen.findByRole("button", { name: "Start this feature" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Submit failed");
   });
 });
@@ -728,7 +731,7 @@ describe("attachments", () => {
   it("does not attach once submitted", async () => {
     apiMock.intake.mockResolvedValue(session({ feature_id: "CLN-5", kind: "feature" }));
     renderIntake();
-    expect(await screen.findAllByText("Submitted")).toHaveLength(2);
+    expect(await screen.findAllByText("Started")).toHaveLength(2);
     const picker = document.querySelector('input[type="file"]') as HTMLInputElement;
     fireEvent.change(picker, { target: { files: [new File(["x"], "late.png", { type: "image/png" })] } });
     expect(apiMock.intakeAttach).not.toHaveBeenCalled();

@@ -10,6 +10,7 @@ from pathlib import Path
 from ..config import ProductConfig
 from ..constitution import Constitution
 from ..gateway import PromptLayers, fit, serialize_tools
+from ..gateway.prompt import NOTE_TOKENS, cap_tokens
 from . import untrusted
 
 # Design knowledge (decisions, contracts, catalog) is put in the prompt by the pipeline rather than
@@ -75,10 +76,20 @@ def product_pack(product: ProductConfig, context: str = "", design_knowledge: st
     repos = "\n".join(f"- {r.name} ({r.role})" for r in product.repos) or (
         f"- None yet. Propose them in the HLD's 'New repos' section, named {product.org}/"
         f"{product.repo_prefix or '<prefix>'}<words>, each with an ADR.")
+    from ..repo_roles import ROLES
+
+    roles = (f"Templates: the platform has one for each of these roles: {', '.join(ROLES)}. Design for the "
+             "requirement, then fit each component to the role whose template does that job, so it gets "
+             "the platform's security, audit, observability and metrics built in. When the requirement needs a "
+             "component none of them fits, propose it as '(new: <nearest role> as <kind>)' with an ADR saying "
+             "why none fits and what it adds or replaces: the build starts from that template and goes beyond it."
+             " Name the kind as other designs would ('model-scorer'): when the same kind recurs, the tool builds "
+             "a template for it.\n")
     return (
         f"# Product context: {product.name} ({product.product_id}, org {product.org})\n"
         f"Data class: {product.data_class}\n"
         f"Repositories:\n{repos}\n"
+        + roles +
         f"High-risk paths: {', '.join(product.high_risk_paths)}\n"
         "Conventions: contracts first (expand, then contract); every acceptance criterion has a test; "
         "structured logs and traces in every service.\n"
@@ -87,7 +98,6 @@ def product_pack(product: ProductConfig, context: str = "", design_knowledge: st
     )
 
 
-PERSONAS = Path(__file__).parent / "personas"
 # Variants of a role (fallbacks, second opinions, pilot shadows) work from the same persona.
 _VARIANT = re.compile(r"_(codex|open|second|shadow)$")
 # Roles whose work runs as an agent session with a turn or time cap.
@@ -107,14 +117,29 @@ def base_role(role: str) -> str:
 
 @lru_cache(maxsize=64)
 def persona(role: str) -> str:
-    """Who the agent is (agents/personas/<role>.md), then the rules every role follows."""
+    """Who the agent is (personas/<role>.md in the config: sdlc-config, ADR 0018), then the rules every
+    role follows, which stay in code so no config change can drop them."""
+    from ..config import default_config_dir
+
     base = base_role(role)
-    path = PERSONAS / f"{base}.md"
-    text = path.read_text(encoding="utf-8").strip() if path.is_file() else f"# Role: {base}"
+    path = default_config_dir() / "personas" / f"{base}.md"
+    if not path.is_file():  # an agent with no instructions of ours doesn't run
+        raise FileNotFoundError(f"No persona for the {base} role: {path} (sdlc-config's config/personas/)")
+    text = path.read_text(encoding="utf-8").strip()
     parts = [text, untrusted.RULE]
     if base in SESSION_ROLES:
         parts.append(SAVE_BEFORE_CAP)
     return "\n\n".join(parts)
+
+
+def product_floor(product: ProductConfig) -> int:
+    """The tokens L4 keeps for the product's own facts (and the note that its context was cut)."""
+    return cap_tokens(product_pack(product)) + NOTE_TOKENS
+
+
+def selection_room(product: ProductConfig, cap: int) -> int:
+    """How many characters selected knowledge may take of an L4 of `cap` tokens."""
+    return max(0, cap - product_floor(product) - 1) * 7 // 2
 
 
 def build_layers(
@@ -127,28 +152,35 @@ def build_layers(
     tail: str,
     product_context: str = "",
     design_knowledge: str = "",
+    selected: str = "",
     skills_dir: str = "",
     caps: dict | None = None,
 ) -> PromptLayers:
     """The six layers, each of L2 to L5 cut to its cap (config `context_caps`) with a note saying
-    what was left out; `meta["trimmed"]` lists the notes."""
+    what was left out; `meta["trimmed"]` lists the notes. `selected` (knowledge.selector) is never cut: what
+    an agent was shown is kept and shown at the gate, so the product's context makes room for it."""
     caps = caps or {}
     tools = serialize_tools(_BASE_TOOLS + _ROLE_TOOLS.get(role, []))
     skill_text = "\n\n".join(load_skill(s, skills_dir or None) for s in sorted(skills))
     feature = "\n\n".join(f"<artifact kind=\"{k}\">\n{parent_texts[k]}\n</artifact>" for k in sorted(parent_texts))
     trimmed = {}
 
-    def capped(layer: str, text: str, label: str) -> str:
-        out, note = fit(text, int(caps.get(layer) or 0), label)
+    def capped(layer: str, text: str, label: str, cap: int | None = None) -> str:
+        out, note = fit(text, int(caps.get(layer) or 0) if cap is None else cap, label)
         if note:
             trimmed[layer] = note
         return out
+
+    l4_cap, record = int(caps.get("L4") or 0), f"\n{selected.strip()}\n" if selected.strip() else ""
+    if l4_cap and record:
+        l4_cap = max(l4_cap - cap_tokens(record), product_floor(product))
+    pack = capped("L4", product_pack(product, product_context, design_knowledge), "The product context", l4_cap)
 
     return PromptLayers(
         tools=tools,
         skills=capped("L2", f"{persona(role)}\n\n{skill_text}", "The role's skills"),
         constitution=capped("L3", constitution.text, "The constitution"),
-        product_context=capped("L4", product_pack(product, product_context, design_knowledge), "The product context"),
+        product_context=pack + record,
         feature_context=capped("L5", feature, "The feature context"),
         tail=tail,
         meta={"trimmed": trimmed} if trimmed else {},

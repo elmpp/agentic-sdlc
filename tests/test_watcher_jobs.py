@@ -71,7 +71,7 @@ def test_interval_jobs_run_on_their_interval():
     assert len(calls) == 2  # at 0 and 900 s
 
 
-def test_a_job_without_success_for_26_hours_alerts_once_then_daily_and_on_recovery(caplog):
+def test_a_job_without_success_for_26_hours_alerts_once_then_daily_and_on_mapping(caplog):
     clock = Clock()
     jobs, said = jobs_with(clock)
     broken = {"on": True}
@@ -129,8 +129,8 @@ def test_an_alert_channel_failure_never_stops_the_watcher(caplog):
 
 def test_the_engine_runs_every_job_through_the_health_runner(engine):
     names = [j.name for j in engine.watcher_jobs()]
-    assert len(names) == len(set(names)) == 23
-    assert {"snapshot_inventories", "collect_outcomes", "upkeep_sweep", "collect_costs", "tool_health", "drift_evals", "remove_drafts", "warn_release_dates", "check_backups", "publish_audit", "check_tool_metrics", "anchor_audit_chains"} <= set(names)
+    assert len(names) == len(set(names)) == 35
+    assert {"snapshot_inventories", "collect_outcomes", "upkeep_sweep", "collect_costs", "tool_health", "remove_drafts", "warn_release_dates", "check_estates", "check_backups", "publish_audit", "check_tool_metrics", "anchor_audit_chains", "review_observability", "review_agent_evals"} <= set(names)
 
 
 def test_monitoring_sees_stale_jobs(engine):

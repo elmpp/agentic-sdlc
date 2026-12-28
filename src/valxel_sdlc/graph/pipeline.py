@@ -17,7 +17,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ..state import GATES, PHASES, FeatureState
 from .phase import make_phase_node
-from .briefs import make_hotfix_brief, make_intake, make_profile_brief
+from .briefs import make_eval_seed, make_hotfix_brief, make_intake, make_profile_brief, seed_target
 from .delivery import make_build_wait, make_cs_build_wait, make_cs_deploy, make_cs_env, make_cs_wait, make_deploy, make_env_wait
 from .gates import join, make_escalation, make_gate
 from .merge_train import make_ci_wait, make_merge_train
@@ -65,6 +65,12 @@ def build_pipeline(services, checkpointer=None):
     g.add_node("fit_gate", node, destinations=dest)
     node, dest = make_provision(services)
     g.add_node("provision", node, destinations=dest)
+    from ..cloud_access_flow import make_node as cloud_access_node
+
+    for kind, after in (("nonprod", "provision"), ("prod", "production_wait")):  # cloud_access_flow
+        (node, dest), (wait, wait_dest) = cloud_access_node(services, kind, after)
+        g.add_node(f"cloud_access_{kind}", node, destinations=dest)
+        g.add_node(f"cloud_access_{kind}_wait", wait, destinations=wait_dest)
     node, dest = make_provision_wait(services)
     g.add_node("provision_wait", node, destinations=dest)
     g.add_node("merge_train", make_merge_train(services))
@@ -94,7 +100,9 @@ def build_pipeline(services, checkpointer=None):
     g.add_node("hotfix_brief", make_hotfix_brief(services))
     g.add_node("profile_brief", make_profile_brief(services))
     g.add_edge(START, "intake")
-    g.add_conditional_edges("intake", first_step, ["hotfix_brief", "profile_brief", "discovery"])
+    g.add_node("eval_seed", make_eval_seed(services))
+    g.add_conditional_edges("intake", first_step, ["hotfix_brief", "profile_brief", "discovery", "eval_seed"])
+    g.add_conditional_edges("eval_seed", seed_target, list(PHASES[:5]))  # through plan: build onward needs repos
     g.add_edge("hotfix_brief", "plan")
     g.add_edge("profile_brief", "spec")
     for phase in PHASES:

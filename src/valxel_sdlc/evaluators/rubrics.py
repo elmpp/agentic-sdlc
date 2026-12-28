@@ -50,12 +50,18 @@ RUBRICS: dict[str, tuple[Item, ...]] = {
         Item("failure", "Describes what happens when a new dependency is slow or down"),
         Item("threats", "Each threat says how it is prevented and how it is detected, and each Authorization line "
                         "says which records a caller may touch, not only who may call"),
+        Item("stride", "Every way in the design adds or changes (endpoint, consumed topic, webhook, upload, outbound "
+                       "call) has its spoofing, tampering, disclosure and privilege threats addressed in Threats, or "
+                       "says why one can't apply"),
         Item("data", "The Data section says what happens to data written by the new version if the release is "
                      "rolled back, and a destructive change is split into expand and contract", must=False),
         Item("blast", "Says what else breaks if a new or changed component fails, and how that is contained",
              must=False),
         Item("performance", "States the expected load and whether the feature adds traffic or data volume",
              must=False),
+        Item("simplest", "The recommended option is the simplest design that meets the requirements, expected load, "
+                         "availability and data class, and every new component or cloud service it adds names the "
+                         "requirement, policy or measured need behind it"),
     ),
     "plan": (
         Item("small", "Each task changes one repo and is small enough for one pull request"),
@@ -72,6 +78,15 @@ RUBRICS: dict[str, tuple[Item, ...]] = {
         Item("measured", "Compares each success metric from the brief with a measured value"),
         Item("followups", "Lists follow-ups for metrics that missed their target", must=False),
     ),
+    # An incident's postmortem (ops/incident.py), written by the ops agent once it's quiet.
+    "postmortem": (
+        Item("blameless", "Blameless: says what happened and what let it happen, without blaming a person"),
+        Item("cause", "The cause is supported by the timeline, the triage or the evidence it quotes; or the "
+                      "postmortem says the cause is unknown"),
+        Item("followups", "Each follow-up addresses the cause or how it was detected, not only the symptom, and "
+                          "names the component or team that owns it"),
+        Item("impact", "Says who or what was affected and for how long", must=False),
+    ),
 }
 
 
@@ -84,9 +99,17 @@ BRIEF = Item("brief", "Follows the request's experience brief: the screen or flo
                      "notes as a choice made")
 
 
-def for_request(phase: str, description: str) -> tuple[Item, ...]:
-    """The phase's items, plus the experience brief's when the person gave one (intake)."""
+RULES = Item("rules", "Nothing in the PRD conflicts with a business rule in force that its Business rules section "
+                      "doesn't say it supersedes (quote that section when it is met; name the rule and the "
+                      "criterion when not)")
+
+
+def for_request(phase: str, description: str, rules: bool = False) -> tuple[Item, ...]:
+    """The phase's items, plus the experience brief's when the person gave one (intake), and `rules` when the
+    product has any."""
     items = for_phase(phase)
+    if phase == "spec" and rules:
+        items = (*items, RULES)
     if phase == "design" and "Experience brief:" in (description or ""):
         items = items + (BRIEF,)
     return items

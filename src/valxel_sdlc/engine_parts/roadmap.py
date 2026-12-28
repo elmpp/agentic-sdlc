@@ -91,17 +91,17 @@ class RoadmapMixin:
                         "goal": d.get("goal") or ((d.get("new_goal") or {}).get("title", "")), "horizon": d.get("horizon", ""),
                         "budget_usd": d.get("budget_usd", 0.0), "lanes": d.get("lanes", []),
                         "release_model": d.get("release_model", "launch"), "candidates": d.get("candidates", []),
-                        "record_pr": (s.get("record_pr") or {}).get("url", "")})
+                        "record_pr": (s.get("record_pr") or {}).get("url", ""), "program": s.get("program_id", "")})
         return out
 
     def create_initiative(self, *, product_id: str, title: str, request: str, created_by: str = "",
                           measure: str = "", horizon: str = "", background: bool = False,
-                          research: str = "quick") -> str:
+                          research: str = "quick", program_id: str = "") -> str:
         self.services.snapshot(product_id)  # validates the product's governance
         iid = self._new_id(product_id, "initiative", title)
         inp = {"initiative_id": iid, "product_id": product_id, "title": title, "request": request,
                "created_by": created_by, "measure_hint": measure, "horizon_hint": horizon, "attempt": 0,
-               "research_depth": research}
+               "research_depth": research, "program_id": program_id}
         self.bus.publish({"type": "feature.created", "feature_id": iid, "product_id": product_id})
         (self._submit if background else self._execute)(iid, inp)
         return iid
@@ -473,11 +473,20 @@ class RoadmapMixin:
         """Start a product inception: the brief first, then the product council's brief gate."""
         from dataclasses import asdict
 
+        from .. import estate
         from ..inception.graph import PRODUCT_ID
 
+        if not vision.existing and vision.workspace:  # a workspace's second domain needs its estate first (ADR 0016)
+            estate.require_for_new_domain(self.services.settings, vision.workspace, vision.estate_org)
         tid = self._new_id(PRODUCT_ID, "inception", vision.name, workspace=vision.workspace or "")
-        inp = {"inception_id": tid, "product_id": PRODUCT_ID, "title": vision.name, "vision": asdict(vision),
-               "created_by": created_by, "status": "researching"}
+        inp = {
+            "inception_id": tid,
+            "product_id": PRODUCT_ID,
+            "title": vision.name,
+            "vision": asdict(vision),
+            "created_by": created_by,
+            "status": "researching",
+        }
         self.bus.publish({"type": "feature.created", "feature_id": tid, "product_id": PRODUCT_ID})
         (self._submit if background else self._execute)(tid, inp)
         return tid
@@ -540,15 +549,19 @@ class RoadmapMixin:
         d = s.get("draft") or {}
         if s.get("status") != "approved":  # not approved here: a merged record (an inception's initiatives)
             d = self._merged_initiative(pid, initiative_id)
-            s = {"title": d.get("title", ""), "created_by": d.get("approved_by", "")} if d else {}
+            s = {"title": d.get("title", ""), "created_by": d.get("approved_by", ""),
+                 "program_id": d.get("program", "")} if d else {}
             if not d or d.get("status") not in ("approved", "active"):
                 return None
-        if d.get("release_model") not in ("launch", "train"):
+        program = s.get("program_id") or d.get("program", "")
+        model = "launch" if program else d.get("release_model")  # a program's share launches with the program
+        if model not in ("launch", "train"):
             return None
-        rid = self.create_release(product_id=pid, title=s.get("title") or initiative_id, model=d["release_model"],
+        rid = self.create_release(product_id=pid, title=s.get("title") or initiative_id, model=model,
                                   features=[], target_date=d.get("target_date", ""), initiative=initiative_id,
-                                  candidates=d.get("candidates") or [], created_by=s.get("created_by", ""))
-        return {"id": rid, "model": d["release_model"], "status": "planned", "open": True}
+                                  candidates=d.get("candidates") or [], created_by=s.get("created_by", ""),
+                                  program=program)
+        return {"id": rid, "model": model, "status": "planned", "open": True}
 
     def _merged_initiative(self, product_id: str, initiative_id: str) -> dict:
         from ..roadmap import read_roadmap
@@ -738,7 +751,7 @@ class RoadmapMixin:
 
     def create_release(self, *, product_id: str, title: str, model: str, features: list[str], target_date: str = "",
                        initiative: str = "", created_by: str = "", background: bool = False,
-                       candidates: list[dict] | None = None) -> str:
+                       candidates: list[dict] | None = None, program: str = "") -> str:
         if model not in ("launch", "train"):
             raise ValueError("model must be launch (default) or train")
         if not features and not initiative:
@@ -758,13 +771,469 @@ class RoadmapMixin:
         rid = self._new_id(product_id, "release", title)
         inp = {"release_id": rid, "product_id": product_id, "title": title, "model": model,
                "features": list(dict.fromkeys(features)), "target_date": target_date, "initiative": initiative,
-               "created_by": created_by,
+               "created_by": created_by, "program": program,
                # The initiative's planned features ({title, must}): the ones not started yet keep it waiting.
                "candidates": [{"title": c["title"], "must": bool(c.get("must"))} for c in candidates or []]}
         self.bus.publish({"type": "feature.created", "feature_id": rid, "product_id": product_id})
         (self._submit if background else self._execute)(rid, inp)
         return rid
 
+
+    # ------------------------------------------------------------------ programs (ADR 0016)
+
+    def create_program(
+        self,
+        *,
+        workspace: str,
+        title: str,
+        request: str,
+        changes: list[dict] | None = None,
+        contracts: list[dict] | None = None,
+        created_by: str = "",
+        background: bool = False,
+        plans: list[dict] | None = None,
+    ) -> str:
+        """Start a program across a workspace's domains: its steps from plain changes and contract
+        changes (roadmap.sequence), then G1-P. Needs the workspace's estate."""
+        from .. import estate
+        from ..roadmap import sequence
+        from ..roadmap.programs import PRODUCT_ID
+
+        if estate.estate_of(self.services.settings, workspace) is None:
+            raise estate.EstateError(
+                f"{workspace} has no estate: a program runs across an estate's domains "
+                f"(valxel estate create --workspace {workspace})"
+            )
+        steps = sequence.steps_from(list(changes or []), list(contracts or []))
+        services = self.services
+        approved = estate.read_estate(services, workspace) if plans else {}
+        for ask in plans or []:  # Estate Mapper's draft plans ({domain, program}): their packages become steps
+            if services.estate_mapper is None:
+                raise estate.EstateError("Estate Mapper isn't set up here, so its plans can't be read")
+            have = {st["id"] for st in steps}
+            owners = estate.component_map(approved)
+            domain, program = ask["domain"], ask["program"]
+            if approved["workspace"] != workspace or domain not in owners.values():
+                raise estate.EstateError(f"No approved component map for {domain} in {workspace}")
+            draft = services.estate_mapper.plan(
+                workspace, domain, program, components=owners, revision=approved["sha"]
+            )
+            brief = draft.get("brief") or {}
+            if (brief.get("domain"), brief.get("program"), brief.get("mapping_revision")) != (
+                domain, program, approved["sha"]
+            ):
+                raise estate.EstateError("The draft does not match the requested program and approved map")
+            more = sequence.steps_from_plan(domain, draft)
+            for step in more:
+                migration = step["migration"]
+                migration["domain"] = domain
+                migration["map_id"] = estate.mapping_id(approved, domain, migration["package"])
+                if not migration["map_id"]:
+                    raise estate.EstateError(f"{step['id']} has no verified component scope in {domain}")
+            if have & {st["id"] for st in more}:
+                raise sequence.SequenceError(f"{ask['domain']}'s plan repeats a step id already in this program")
+            steps += more
+        if not steps:
+            raise sequence.SequenceError("A program needs at least one domain change or contract change")
+        sequence.waves(steps)  # refuses a cycle or an unknown need now, not at G1-P
+        tid = self._new_id(PRODUCT_ID, "program", title, workspace=workspace)
+        inp = {
+            "program_id": tid,
+            "product_id": PRODUCT_ID,
+            "workspace": workspace,
+            "title": title,
+            "request": request,
+            "created_by": created_by,
+            "steps": steps,
+            "status": "planning",
+        }
+        self.bus.publish({"type": "feature.created", "feature_id": tid, "product_id": PRODUCT_ID})
+        (self._submit if background else self._execute)(tid, inp)
+        return tid
+
+    def program_summaries(self, workspaces: list[str] | None = None) -> list[dict]:
+        from ..roadmap.programs import PRODUCT_ID
+
+        out = []
+        for row in self._rows(PRODUCT_ID, "program"):
+            s = self._state(row["feature_id"])
+            if workspaces is not None and s.get("workspace") not in workspaces:
+                continue
+            out.append({"id": row["feature_id"], "title": s.get("title") or row["title"],
+                        "workspace": s.get("workspace", ""), "status": s.get("status", "planning"),
+                        "steps": len(s.get("steps") or []), "waves_left": len(s.get("waves") or []),
+                        "created_by": s.get("created_by", ""), "running": self.is_running(row["feature_id"])})
+        return out
+
+    def program_view(self, program_id: str) -> dict:
+        """A program and where each domain's share is: its child initiative, that initiative's status,
+        its release and the release's status; what's blocked and on whom."""
+        s = self._state(program_id)
+        if not s or s.get("product_id") != "ESTATE":
+            raise KeyError(f"Unknown program {program_id}")
+        children = s.get("children") or {}
+        shipped = set(s.get("shipped") or [])
+        current = set((s.get("waves") or [[]])[0]) if s.get("waves") else set()
+        steps = []
+        for st in s.get("steps") or []:
+            iid = children.get(st["id"], "")
+            cs = self._state(iid) if iid else {}
+            rel = self.initiative_release(iid, create=False) if iid else None
+            waiting = [p for p in self.pending(iid)] if iid else []
+            steps.append({**st, "product_id": (s.get("domains") or {}).get(st["domain"], ""), "initiative": iid,
+                          "initiative_status": cs.get("status", "") if cs else "",
+                          "release": (rel or {}).get("id", ""), "release_status": (rel or {}).get("status", ""),
+                          "where": ("shipped" if st["id"] in shipped else "this wave" if st["id"] in current
+                                    else "later" if iid == "" else "asked"),
+                          "blocked_on": [{"gate": p.get("gate", ""), "approvers": p.get("approvers") or []}
+                                         for p in waiting if p.get("type") == "gate"]})
+        return {"id": program_id, "title": s.get("title", ""), "workspace": s.get("workspace", ""),
+                "status": s.get("status", "planning"), "request": s.get("request", ""),
+                "waves": s.get("waves") or [], "shipped": sorted(shipped), "steps": steps,
+                "releases": s.get("releases") or {}, "approved_by": s.get("approved_by", ""),
+                "findings": s.get("findings") or [], "record_pr": (s.get("record_pr") or {}).get("url", ""),
+                "pending": [{k: p.get(k) for k in ("interrupt_id", "type", "gate", "wait", "label", "approvers")}
+                            for p in self.pending(program_id)],
+                "events": (s.get("events") or [])[-30:]}
+
+    def program_roll_back(self, program_id: str, releases: dict) -> list[str]:
+        """Turn off every flag a program's wave turned on, in every domain, and record each change.
+        Returns the flags turned off."""
+        from ..ops.changes import new as new_change
+
+        off = []
+        for rid in releases.values():
+            rs = self._state(rid) or {}
+            pid = rs.get("product_id") or rid.split("-", 1)[0]
+            for fid, key in (rs.get("flags") or {}).items():
+                try:
+                    self.services.flags.set(pid, key, False, actor=f"program {program_id}")
+                    off.append(f"{pid}:{key}")
+                except Exception:
+                    log.warning("%s: couldn't turn off %s in %s", program_id, key, pid, exc_info=True)
+                    continue
+                if getattr(self.services, "changes", None) is not None:
+                    try:
+                        self.services.changes.record(new_change(
+                            key=f"{program_id}:{rid}:rollback:{key}", product_id=pid, kind="flag", type="standard",
+                            action="flag_off", summary=f"{program_id} rolled back together: {key} off",
+                            targets=[{"kind": "flag", "name": key, "on": False, "feature_id": fid}], release_id=rid,
+                            requested_by=f"program {program_id}", approved_by=[],
+                            evidence={"why": "another domain's release in the same program wave stopped or failed"}))
+                    except Exception:
+                        log.warning("%s: rollback of %s not recorded", program_id, key, exc_info=True)
+        return off
+
+    def _accepted_mapping(self, workspace: str) -> dict:
+        """Without an estate repo, only a recorded human approval can seed the next mapping."""
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        for row in reversed(list(self._rows(PRODUCT_ID, "mapping"))):
+            if row.get("workspace") and row["workspace"] != workspace:
+                continue
+            state = self._state(row["feature_id"])
+            if (state.get("workspace") == workspace and state.get("status") == "recorded"
+                    and state.get("record", {}).get("kept") and len(state.get("domains", {})) == 1):
+                return {"domains": state["domains"], "catalogs": state.get("catalogs", {}),
+                        "revision": row["feature_id"]}
+        return {}
+
+    def create_mapping(
+        self,
+        *,
+        workspace: str,
+        repos: list[str],
+        prefix: str = "",
+        estate_org: str = "",
+        created_by: str = "",
+        background: bool = False,
+        mode: str = "",
+        previous: dict | None = None,
+    ) -> str:
+        """Read a workspace's existing systems with Estate Mapper: a person approves the repos first. With no
+        repos and an estate_org, it creates the workspace's estate from its registered products instead
+        (mode "estate"); the refresh job passes mode "refresh" for repos an earlier mapping read."""
+        import re
+
+        from .. import estate
+        from ..integrations.estate_mapper import EstateMapperError
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        services = self.services
+        settings = services.settings
+        if not repos and estate_org:
+            mode = "estate"
+            if estate.estate_of(settings, workspace) is not None:
+                raise ValueError(f"{workspace} already has an estate")
+        elif services.estate_mapper is None:
+            raise EstateMapperError("Estate Mapper isn't set up here (VALXEL_ESTATE_MAPPER_URL)")
+        bad = [r for r in repos if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", r)]
+        if (not repos and mode != "estate") or bad:
+            raise ValueError(f"Name repos as org/repo: {', '.join(bad) or 'none given'}")
+        title = (
+            f"Create {workspace}'s estate in {estate_org}"
+            if mode == "estate"
+            else f"{'Refresh' if mode == 'refresh' else 'Estate Mapper'} {len(repos)} repos in "
+            f"{', '.join(sorted({r.split('/', 1)[0] for r in repos}))}"
+        )
+        with self._create_lock:  # the check and the new thread together: two starts can't both pass it
+            if busy := self._estate_in_flight(workspace):
+                raise ValueError(
+                    f"{busy} may create {workspace}'s estate and its registry pull request isn't merged yet: "
+                    "start the next batch once it is, so the workspace doesn't get two estates"
+                )
+            if dup := self._repos_in_flight(workspace, repos):
+                busy, same = dup
+                raise ValueError(
+                    f"{busy} is already mapping {', '.join(same)} in {workspace}: leave them out of this "
+                    "mapping, or start it once that one finishes, so the same code isn't read twice"
+                )
+            tid = self._new_id_locked(PRODUCT_ID, "mapping", title, workspace)
+            self._mapping_repos[tid] = list(repos)
+        inp = {
+            "mapping_id": tid,
+            "product_id": PRODUCT_ID,
+            "workspace": workspace,
+            "title": title,
+            "created_by": created_by,
+            "repos": list(dict.fromkeys(repos)),
+            "prefix": prefix,
+            "estate_org": estate_org,
+            "estate_repo": f"{estate_org}/{estate.DEFAULT_REPO}" if mode == "estate" else "",
+            "mode": mode,
+            "previous": previous or {},
+            "accepted": self._accepted_mapping(workspace) if not estate.estate_of(settings, workspace) else {},
+            "status": "awaiting_scope",
+        }
+        self.bus.publish({"type": "feature.created", "feature_id": tid, "product_id": PRODUCT_ID})
+        (self._submit if background else self._execute)(tid, inp)
+        return tid
+
+    def _estate_in_flight(self, workspace: str) -> str:
+        """A mapping in a workspace with no estate yet that may still create one: unfinished, or
+        recorded with an estate whose registry entry isn't merged. '' when there's none."""
+        from .. import estate
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        if estate.estate_of(self.services.settings, workspace) is not None:
+            return ""
+        for row in self._rows(PRODUCT_ID, "mapping"):
+            s = self._state(row["feature_id"])
+            if (s.get("workspace") or row.get("workspace")) != workspace:  # a just-created one has no state yet
+                continue
+            fid, status = row["feature_id"], s.get("status", "awaiting_scope")
+            if status == "recorded" and s.get("estate_repo"):
+                return fid
+            if status == "failed" and (self.pending(fid) or self.is_running(fid)):  # its retry gate is open
+                return fid
+            if status not in ("recorded", "unchanged", "dropped", "failed"):
+                return fid
+        return ""
+
+    def _repos_in_flight(self, workspace: str, repos: list[str]) -> tuple[str, list[str]] | None:
+        """An unfinished mapping in this workspace that reads any of these repos, and which ones.
+        Mappings with distinct repos run side by side; only their recording takes turns."""
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        wanted = {r.lower() for r in repos}
+        for row in self._rows(PRODUCT_ID, "mapping"):
+            fid, s = row["feature_id"], self._state(row["feature_id"])
+            if (s.get("workspace") or row.get("workspace")) != workspace:
+                continue
+            status = s.get("status", "awaiting_scope")
+            open_retry = status == "failed" and (self.pending(fid) or self.is_running(fid))
+            if status in ("recorded", "unchanged", "dropped", "failed") and not open_retry:
+                continue
+            theirs = s.get("repos") or self._mapping_repos.get(fid) or []
+            if same := sorted(r for r in theirs if r.lower() in wanted):
+                return fid, same
+        return None
+
+    def mapped_repos(self, workspace: str) -> list[dict]:
+        """The repos a workspace's recorded mappings read, and which mapping read each last."""
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        out: dict[str, str] = {}
+        for row in self._rows(PRODUCT_ID, "mapping"):
+            s = self._state(row["feature_id"])
+            if s.get("workspace") == workspace and s.get("status") in ("recorded", "unchanged"):
+                out |= dict.fromkeys(s.get("repos") or [], row["feature_id"])
+        return [{"repo": r, "mapping": rid} for r, rid in sorted(out.items())]
+
+    def scale_estate_mapper(self) -> int | None:
+        """Estate Mapper's pods back to none once no mapping has been reading code for its idle time
+        (integrations/estate_mapper.py). Only ever down to none: a pod taken away mid-job would interrupt it."""
+        scale = getattr(self.services.estate_mapper, "scale", None)
+        if scale is None:
+            return None
+        return scale.idle(sum(1 for r in self.mapping_summaries() if r["status"] == "mapping"))
+
+    def refresh_mappings(self) -> list[str]:
+        """Daily: re-read the repos recorded mappings cover that have new commits since. Their
+        approvers already approved reading them; a person is asked only if the domain map changes."""
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        last: dict[str, dict] = {}  # workspace -> repo -> the latest mapping that read it
+        newest: dict[str, dict] = {}  # workspace -> its latest mapping (rows come oldest first)
+        for row in self._rows(PRODUCT_ID, "mapping"):
+            s = self._state(row["feature_id"])
+            if s.get("status") in ("recorded", "unchanged") and s.get("mode") != "estate":
+                newest[s["workspace"]] = s
+                for r in s.get("repos") or []:
+                    last.setdefault(s["workspace"], {})[r] = s
+        started = []
+        for ws, repos in sorted(last.items()):
+            changed = [r for r, s in sorted(repos.items()) if self._moved(r, (s.get("heads") or {}).get(r, ""))]
+            if not changed:
+                continue
+            try:
+                started.append(
+                    self.create_mapping(
+                        workspace=ws,
+                        repos=changed,
+                        prefix=newest[ws].get("prefix", ""),
+                        created_by="valxel (daily refresh)",
+                        mode="refresh",
+                        previous=newest[ws].get("domains") or {},
+                        background=True,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - one mapping still in flight there, or Estate Mapper down: tomorrow
+                log.info("refresh of %s skipped: %s", ws, exc)
+        return started
+
+    def _moved(self, repo: str, sha: str) -> bool:
+        try:
+            now = self.services.github.head_sha(repo=repo) or ""
+        except Exception:  # noqa: BLE001 - can't tell: leave it for tomorrow
+            return False
+        return bool(now) and now != sha
+
+    def mapping_summaries(self, workspaces: list[str] | None = None) -> list[dict]:
+        from ..roadmap.estate_mapping import PRODUCT_ID
+
+        out = []
+        for row in self._rows(PRODUCT_ID, "mapping"):
+            s = self._state(row["feature_id"])
+            ws = s.get("workspace") or row.get("workspace") or ""  # a just-created one has no state yet
+            if workspaces is not None and ws not in workspaces:
+                continue
+            out.append(
+                {
+                    "id": row["feature_id"],
+                    "title": s.get("title") or row["title"],
+                    "workspace": ws,
+                    "status": s.get("status", "awaiting_scope"),
+                    "repos": len(s.get("repos") or []),
+                    "domains": sorted(s.get("domains") or {}),
+                    "created_by": s.get("created_by", ""),
+                    "running": self.is_running(row["feature_id"]),
+                }
+            )
+        return out
+
+    def mapping_view(self, mapping_id: str) -> dict:
+        s = self._state(mapping_id)
+        if not s or "mapping_id" not in s:
+            raise KeyError(f"Unknown mapping {mapping_id}")
+        return {
+            "id": mapping_id,
+            "title": s.get("title", ""),
+            "workspace": s.get("workspace", ""),
+            "status": s.get("status", ""),
+            "repos": s.get("repos") or [],
+            "prefix": s.get("prefix", ""),
+            "estate_org": s.get("estate_org", ""),
+            "estate_repo": s.get("estate_repo", ""),
+            "batch": s.get("batch") or 0,
+            "delta": s.get("delta") or {},
+            "job": s.get("job") or {},
+            "record": s.get("record") or {},
+            "domains": [
+                {
+                    "id": did,
+                    "org": d.get("org") or "",
+                    "repos": [r.get("repo") for r in d.get("repos") or []],
+                    "depends_on": sorted(d.get("depends_on") or {}),
+                    "level": d.get("level") or "L0",
+                    "record_supports": d.get("record_supports") or "",
+                }
+                for did, d in sorted((s.get("domains") or {}).items())
+            ],
+            "pending": [
+                {k: p.get(k) for k in _PENDING_KEYS}
+                for p in self.pending(mapping_id)
+            ],
+            "events": (s.get("events") or [])[-30:],
+        }
+
+    def _wait_mapper_job(self, packet: dict) -> dict | None:
+        """A mapping's Estate Mapper job: done, failed, or still reading."""
+        from ..integrations.estate_mapper import EstateMapperError
+
+        try:
+            job = self.services.estate_mapper.job(packet["workspace"], packet["job_id"])
+        except EstateMapperError as exc:
+            log.warning("%s: Estate Mapper job %s: %s", packet.get("feature_id"), packet["job_id"], exc)
+            return None  # unreachable for now: the watcher asks again
+        summary = {k: job.get(k) for k in ("stage", "repos", "error", "counts", "updated_at")}
+        if job.get("stage") == "done":
+            return {"status": "success", "job": summary}
+        if job.get("stage") == "failed":
+            return {"status": "failure", "job": summary, "reason": str(job.get("error") or "the job failed")}
+        if stalled := _stalled(job.get("updated_at")):
+            return {"status": "failure", "job": summary, "reason": stalled}
+        return None
+
+    def _program_waits(self, packet: dict) -> dict | None:
+        """The program's waits and its releases' (roadmap.programs): domains answering at G0, their
+        releases ready, the portfolio release decided, every release shipped."""
+        handler = {"program_release": self._wait_program_release, "program_children": self._wait_program_children,
+                   "program_ready": self._wait_program_ready,
+                   "program_launched": self._wait_program_launched}.get(packet["wait"])
+        return handler(packet) if handler else None
+
+    def _wait_program_release(self, packet: dict) -> dict | None:
+        """A child release waiting for its program's portfolio release."""
+        p = self._state(packet["program_id"])
+        if p.get("status") in ("dropped", "rolled_back"):
+            return {"status": "failure", "reason": f"program {packet['program_id']} stopped"}
+        if p.get("status") == "launching" and packet["release_id"] in (p.get("releases") or {}).values():
+            return {"status": "success", "approver": p.get("approved_by", "")}
+        return None
+
+    def _wait_program_children(self, packet: dict) -> dict | None:
+        """Every domain of the wave has accepted (G0 approved) or declined (dropped) its share."""
+        children = packet.get("children") or {}
+        statuses = {sid: (self._state(iid) or {}).get("status", "") for sid, iid in children.items()}
+        if any(st not in ("approved", "dropped") for st in statuses.values()):
+            return None
+        return {"status": "success", "approved": [k for k, v in statuses.items() if v == "approved"],
+                "declined": [k for k, v in statuses.items() if v == "dropped"]}
+
+    def _wait_program_ready(self, packet: dict) -> dict | None:
+        """Every child's release has its features in production, dark, and waits for the program."""
+        releases: dict[str, str] = {}
+        for iid in (packet.get("children") or {}).values():
+            rel = self.initiative_release(iid, create=False)
+            if rel is None:
+                return None  # its features haven't started, so it has no release yet
+            if rel["status"] == "cancelled":
+                return {"status": "failure", "releases": releases, "reason": f"{rel['id']} ({iid}) was cancelled"}
+            if not any(p.get("wait") == "program_release" for p in self.pending(rel["id"])):
+                return None
+            releases[iid] = rel["id"]
+        return {"status": "success", "releases": releases}
+
+    def _wait_program_launched(self, packet: dict) -> dict | None:
+        """Every release of the wave has shipped, or one stopped."""
+        for iid, rid in (packet.get("releases") or {}).items():
+            st = (self._state(rid) or {}).get("status", "")
+            if st == "cancelled":
+                return {"status": "failure", "reason": f"{rid} ({iid}) stopped"}
+            if st != "shipped":
+                return None
+        return {"status": "success"}
 
 def summary_line(counts: dict, total: int, musts: list, missing: list) -> str:
     """'6 of 10 ready; 2 building; 1 in design; 1 not started; must-haves 4 of 5 ready'."""
@@ -774,3 +1243,19 @@ def summary_line(counts: dict, total: int, musts: list, missing: list) -> str:
     if musts:
         parts.append(f"must-haves {len(musts) - len(missing)} of {len(musts)} ready")
     return "; ".join(parts)
+
+
+_PENDING_KEYS = ("interrupt_id", "type", "gate", "wait", "label", "approvers", "allowed", "needs")
+MAPPER_STALL_S = 30 * 60  # Estate Mapper saves its job after every mapped unit: this long without one, it's stuck
+
+
+def _stalled(updated_at, now=None) -> str:
+    """Why an Estate Mapper job counts as stalled, or '' while it's still moving (or doesn't say)."""
+    try:
+        at = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    idle = ((now or datetime.now(UTC)) - at).total_seconds()
+    return f"stalled: no progress from Estate Mapper for {int(idle // 60)} minutes" if idle > MAPPER_STALL_S else ""

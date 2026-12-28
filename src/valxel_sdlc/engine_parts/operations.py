@@ -21,7 +21,7 @@ class OperationsMixin:
         With background, triage runs after this returns (webhooks answer at once)."""
         import logging
 
-        from ..ops import correlate
+        from ..ops import correlate, test_triage
         from ..ops.signals import resolve_product, unmatched_reason
 
         touched: list[str] = []
@@ -37,6 +37,11 @@ class OperationsMixin:
                 self.bus.publish({"type": "signal.unmatched", "fingerprint": sig.get("fingerprint", "")})
                 continue
             sig = {**sig, "product_id": product_id, "component": repo or sig.get("component", "")}
+            if not test_triage.is_production(sig.get("env")):
+                # Dev, staging, a change set's environment: no incident and no page. The signal goes in
+                # the environment's health record, which the non-production triage reads.
+                test_triage.record(getattr(self, "cluster", None), sig)
+                continue
             sig = self._with_traces(sig)
             joined, others = "", []
             with self._create_lock:
@@ -479,3 +484,43 @@ class OperationsMixin:
         from ..ops.remediation import track_record
 
         return track_record([self._state(r["feature_id"]) for r in self._rows(product_id, "incident")], window_days)
+
+    # --- the tuning review: targets and alerts from what production did (ADR 0013) ---------
+    def alert_verdicts(self, product_id: str, since: str = "") -> list[dict]:
+        """The postmortems' alert verdicts for a product (ops/tuning.py), newest last."""
+        out = []
+        for r in self._rows(product_id, "incident"):  # type: ignore[attr-defined]
+            try:
+                state = self._state(r["feature_id"])  # type: ignore[attr-defined]
+                out += [v for v in state.get("alert_verdicts") or [] if v.get("at", "") >= since]
+            except KeyError:
+                continue
+        return sorted(out, key=lambda v: v.get("at", ""))
+
+    def review_observability(self, product_id: str | None = None, at=None, force: bool = False,
+                             by: str = "") -> list[dict]:
+        """The monthly tuning review of targets and alerts (ops/tuning_review.py, ADR 0013); `force`
+        and `by` for a person's "Review now"."""
+        from ..ops import tuning_review
+
+        return tuning_review.run(self.services, self.cluster, self.alert_verdicts, self.errors,  # type: ignore[attr-defined]
+                                 product_id=product_id, at=at, force=force, by=by)
+
+    def review_agent_evals(self, at=None) -> list[dict]:
+        """The monthly eval review of each product's agents in production (ops/agent_evals.py, ADR 0017)."""
+        from ..ops import agent_evals
+
+        return agent_evals.monthly(self.services, self.cluster, self.errors, at=at)  # type: ignore[attr-defined]
+
+    def observability_status(self, product_id: str) -> dict:
+        """A product's observability plan in brief, and its last tuning review."""
+        from ..ops import tuning_review
+
+        snap = self.services.snapshot(product_id)  # type: ignore[attr-defined]
+        comps = (getattr(snap, "observability", None) or {}).get("components") or {}
+        return {"product_id": product_id,
+                "components": [{"repo": r, "template": p.get("template", ""), "version": p.get("version", 1),
+                                "availability_pct": p.get("availability_pct"), "latency_ms": p.get("latency_ms", 0)}
+                               for r, p in sorted(comps.items())],
+                "last_review": tuning_review.last(self.cluster, product_id),  # type: ignore[attr-defined]
+                "wait_minutes": tuning_review.too_soon(self.cluster, product_id)}  # type: ignore[attr-defined]

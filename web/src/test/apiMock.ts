@@ -62,6 +62,7 @@ function applyDefaults() {
     aws: "",
     problems: [],
   });
+  apiMock.designImpact.mockResolvedValue({ repos: [], affected: [], domains: [], new: [], unknown: [] });
   apiMock.featureCost.mockResolvedValue(undefined);
   apiMock.productCost.mockResolvedValue(undefined);
   apiMock.authConfig.mockResolvedValue({ mode: "dev" });
@@ -137,6 +138,11 @@ function applyDefaults() {
   apiMock.disconnect.mockResolvedValue({ revoke: "" });
   apiMock.workspaceAudit.mockResolvedValue([]);
   apiMock.lessons.mockResolvedValue(undefined);
+  apiMock.observabilityStatus.mockResolvedValue(undefined);
+  apiMock.evalCases.mockResolvedValue([]);
+  apiMock.toolCaseProposals.mockResolvedValue([]);
+  apiMock.decideEvalCase.mockResolvedValue(undefined);
+  apiMock.reviewObservability.mockResolvedValue(undefined);
   apiMock.pilotReport.mockResolvedValue(undefined);
 }
 
@@ -219,9 +225,18 @@ export const apiMock = {
   connections: vi.fn(),
   awsLaunch: vi.fn(),
   awsCheck: vi.fn(),
+  gcpLaunch: vi.fn(),
+  gcpCheck: vi.fn(),
   disconnect: vi.fn(),
   workspaceAudit: vi.fn(),
+  designImpact: vi.fn(),
   lessons: vi.fn(),
+  observabilityStatus: vi.fn(),
+  evalCases: vi.fn(),
+  toolCaseProposals: vi.fn(),
+  curateToolCase: vi.fn(),
+  decideEvalCase: vi.fn(),
+  reviewObservability: vi.fn(),
   pilotReport: vi.fn(),
 };
 

@@ -22,7 +22,9 @@ from __future__ import annotations
 import json
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import Protocol
+
+from ..cloud.ports import CostSource  # noqa: F401 - the port (ADR 0010), re-exported
+from .cost_plan import monthly, plan_from_g4  # noqa: F401  (the core's; re-exported)
 
 CATEGORY = "cost"
 DAYS_PER_MONTH = 30.0
@@ -30,19 +32,6 @@ DAYS_PER_MONTH = 30.0
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def plan_from_g4(summary: dict | None, state: dict, approvers: str) -> dict:
-    """The cost plan G4 approved: AWS services and their monthly cost per environment, and what
-    building the feature had cost when the design was approved."""
-    s = summary or {}
-    return {"approved_at": now().isoformat(), "approved_by": approvers,
-            "aws_monthly_usd": {k: float(v) for k, v in (s.get("monthly_usd") or {}).items()},
-            "resources": [{"name": r["name"], "type": r["type"], "monthly_usd": dict(r["monthly_usd"])}
-                          for r in s.get("resources") or []],
-            "accounts": dict(s.get("accounts") or {}),
-            "build_usd_at_g4": round(float(state.get("cost_usd", 0.0)), 4),
-            "token_budget_usd": state.get("token_budget_usd")}
 
 
 def released_at(state: dict) -> datetime | None:
@@ -55,18 +44,6 @@ def released_at(state: dict) -> datetime | None:
 
 
 # --------------------------------------------------------------------------- where costs come from
-class CostSource(Protocol):
-    def component_costs(self, *, namespace: str, project: str, env: str, components: list[str],
-                        start: datetime, end: datetime) -> dict[str, float]: ...  # component -> USD
-    def aws_costs(self, *, product_id: str, feature_id: str, account: str,
-                  start: datetime, end: datetime) -> dict[str, float]: ...  # AWS service -> USD
-    # For the cost ledger (valxel_sdlc.finops): day by day, everything in a project or account.
-    def component_costs_daily(self, *, namespace: str, project: str, env: str, start: datetime,
-                              end: datetime) -> list[dict]: ...  # [{day, component, usd}]
-    def aws_costs_daily(self, *, product_id: str, account: str, start: datetime,
-                        end: datetime) -> list[dict]: ...  # [{day, service, feature_id ('' = untagged), usd}]
-
-
 def _days(start: datetime, end: datetime):
     d = start.date()
     while datetime(d.year, d.month, d.day, tzinfo=timezone.utc) < end:
@@ -107,7 +84,7 @@ class StubCostSource:
             out[c] = round(total, 4)
         return out
 
-    def aws_costs(self, *, product_id, feature_id, account, start, end) -> dict[str, float]:
+    def cloud_costs(self, *, product_id, feature_id, account, start, end) -> dict[str, float]:
         rate = self.aws_daily.get((feature_id, account), 0.0)
         return {"Amazon DynamoDB": round(rate * (end - start).total_seconds() / 86400, 4)} if rate else {}
 
@@ -122,7 +99,7 @@ class StubCostSource:
                     out.append({"day": d.isoformat(), "component": c, "usd": usd})
         return out
 
-    def aws_costs_daily(self, *, product_id, account, start, end) -> list[dict]:
+    def cloud_costs_daily(self, *, product_id, account, start, end) -> list[dict]:
         out = []
         for d, a, b in _days(start, end):
             frac = (b - a).total_seconds() / 86400
@@ -161,7 +138,7 @@ class ObserverCostSource:
                 out[it["component"]] += float(it.get("cpuCost") or 0) + float(it.get("memoryCost") or 0)
         return {k: round(v, 4) for k, v in out.items()}
 
-    def aws_costs(self, **_) -> dict[str, float]:
+    def cloud_costs(self, **_) -> dict[str, float]:
         return {}
 
     def component_costs_daily(self, *, namespace, project, env, start, end) -> list[dict]:
@@ -177,87 +154,27 @@ class ObserverCostSource:
                  "usd": round(float(it.get("cpuCost") or 0) + float(it.get("memoryCost") or 0), 6)}
                 for it in items if it.get("component")]
 
-    def aws_costs_daily(self, **_) -> list[dict]:
+    def cloud_costs_daily(self, **_) -> list[dict]:
         return []
-
-
-class CostExplorerSource:
-    """AWS Cost Explorer: the feature's resources (tag valxel:feature, activated as a cost
-    allocation tag in the payer account), in one environment's account, by service. Runs with the
-    tool's own AWS credentials, which need ce:GetCostAndUsage and nothing else."""
-
-    def __init__(self, client=None) -> None:
-        if client is None:
-            import boto3  # the 'aws' extra
-
-            client = boto3.client("ce", region_name="us-east-1")
-        self.ce = client
-
-    def component_costs(self, **_) -> dict[str, float]:
-        return {}
-
-    def component_costs_daily(self, **_) -> list[dict]:
-        return []
-
-    def aws_costs_daily(self, *, product_id, account, start, end) -> list[dict]:
-        """Everything tagged valxel:product in the account, by day, feature tag and service."""
-        flt = {"And": [{"Tags": {"Key": "valxel:product", "Values": [product_id], "MatchOptions": ["EQUALS"]}},
-                       {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": [account]}}]}
-        out, token = [], None
-        while True:
-            kw = {"TimePeriod": {"Start": start.date().isoformat(), "End": end.date().isoformat()},
-                  "Granularity": "DAILY", "Metrics": ["UnblendedCost"], "Filter": flt,
-                  "GroupBy": [{"Type": "TAG", "Key": "valxel:feature"}, {"Type": "DIMENSION", "Key": "SERVICE"}]}
-            if token:
-                kw["NextPageToken"] = token
-            res = self.ce.get_cost_and_usage(**kw)
-            for day in res.get("ResultsByTime") or []:
-                for g in day.get("Groups") or []:
-                    tag, service = g["Keys"]
-                    out.append({"day": day["TimePeriod"]["Start"], "service": service,
-                                "feature_id": tag.split("$", 1)[1] if "$" in tag else "",
-                                "usd": float(g["Metrics"]["UnblendedCost"]["Amount"])})
-            token = res.get("NextPageToken")
-            if not token:
-                return out
-
-    def aws_costs(self, *, product_id, feature_id, account, start, end) -> dict[str, float]:
-        flt = {"And": [{"Tags": {"Key": "valxel:feature", "Values": [feature_id], "MatchOptions": ["EQUALS"]}},
-                       {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": [account]}}]}
-        out: dict[str, float] = {}
-        token = None
-        while True:
-            kw = {"TimePeriod": {"Start": start.date().isoformat(), "End": end.date().isoformat()},
-                  "Granularity": "DAILY", "Metrics": ["UnblendedCost"], "Filter": flt,
-                  "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}]}
-            if token:
-                kw["NextPageToken"] = token
-            res = self.ce.get_cost_and_usage(**kw)
-            for day in res.get("ResultsByTime") or []:
-                for g in day.get("Groups") or []:
-                    out[g["Keys"][0]] = out.get(g["Keys"][0], 0.0) + float(g["Metrics"]["UnblendedCost"]["Amount"])
-            token = res.get("NextPageToken")
-            if not token:
-                return {k: round(v, 4) for k, v in out.items()}
 
 
 class CostSources:
-    """Compute from one source, AWS from another."""
+    """Compute from one source, the cloud's own resources from another."""
 
-    def __init__(self, compute, aws) -> None:
-        self.compute, self.aws = compute, aws
+    def __init__(self, compute, cloud) -> None:
+        self.compute, self.cloud = compute, cloud
 
     def component_costs(self, **kw) -> dict[str, float]:
         return self.compute.component_costs(**kw)
 
-    def aws_costs(self, **kw) -> dict[str, float]:
-        return self.aws.aws_costs(**kw)
+    def cloud_costs(self, **kw) -> dict[str, float]:
+        return self.cloud.cloud_costs(**kw)
 
     def component_costs_daily(self, **kw) -> list[dict]:
         return self.compute.component_costs_daily(**kw)
 
-    def aws_costs_daily(self, **kw) -> list[dict]:
-        return self.aws.aws_costs_daily(**kw)
+    def cloud_costs_daily(self, **kw) -> list[dict]:
+        return self.cloud.cloud_costs_daily(**kw)
 
 
 def _iso(t: datetime) -> str:
@@ -265,8 +182,8 @@ def _iso(t: datetime) -> str:
 
 
 def default_sources(settings=None):
-    """Live sources when configured (VALXEL_OPENCHOREO_OBSERVER_URL, VALXEL_AWS_COST_EXPLORER=1);
-    otherwise the stub, which reports no spend."""
+    """Live sources when configured (VALXEL_OPENCHOREO_OBSERVER_URL; VALXEL_AWS_COST_EXPLORER=1, or
+    on Google Cloud VALXEL_GCP_BILLING_DATASET); otherwise the stub, which reports no spend."""
     import os
 
     compute = aws = None
@@ -280,7 +197,19 @@ def default_sources(settings=None):
             auth = ClientCredentials(oc.setting("token_url"), oc.setting("client_id") or "service_mcp_client",
                                      oc.setting("client_secret"), scope=oc.setting("scope"))
         compute = ObserverCostSource(url, auth)
-    if os.environ.get("VALXEL_AWS_COST_EXPLORER", "").lower() in ("1", "true", "yes"):
+    from ..cloud import provider
+
+    if provider() == "gcp" and os.environ.get("VALXEL_GCP_BILLING_DATASET"):
+        from ..cloud.gcp.costs import GcpBillingCosts
+
+        aws = GcpBillingCosts(os.environ["VALXEL_GCP_BILLING_DATASET"])
+    elif provider() == "azure":
+        from ..cloud.azure.costs import from_env as azure_costs
+
+        aws = azure_costs()
+    elif os.environ.get("VALXEL_AWS_COST_EXPLORER", "").lower() in ("1", "true", "yes"):
+        from ..cloud.aws.costs import CostExplorerSource
+
         aws = CostExplorerSource()
     if compute is None and aws is None:
         return StubCostSource()
@@ -296,8 +225,10 @@ def review(plan: dict, *, feature_id: str, product_id: str, released: datetime, 
     """Compare actuals with the plan. aws_actual: env -> service -> USD over the window;
     compute_*: production component -> USD over the window before and after release."""
     findings = []
+    provider = plan.get("provider", "aws")
+    label = {"aws": "AWS", "azure": "Azure", "gcp": "Google Cloud"}.get(provider, provider)
     aws = {}
-    for env, approved in sorted((plan.get("aws_monthly_usd") or {}).items()):
+    for env, approved in sorted(monthly(plan).items()):
         spent = round(sum((aws_actual.get(env) or {}).values()), 4)
         projected = round(spent / window_days * DAYS_PER_MONTH, 2) if window_days else 0.0
         aws[env] = {"approved_monthly_usd": approved, "spent_usd": spent, "projected_monthly_usd": projected,
@@ -306,9 +237,10 @@ def review(plan: dict, *, feature_id: str, product_id: str, released: datetime, 
         if over > floor_usd and projected > approved * (1 + tolerance):
             ratio = projected / approved if approved else None
             findings.append({
-                "kind": "aws", "env": env, "approved_monthly_usd": approved, "projected_monthly_usd": projected,
+                "kind": provider, "env": env, "approved_monthly_usd": approved, "projected_monthly_usd": projected,
                 "severity": "sev2" if env == "production" and (ratio is None or ratio >= 2) else "sev3",
-                "text": (f"AWS services in {env} run at ${projected:,.2f}/month against ${approved:,.2f} approved at G4"
+                "text": (f"{label} services in {env} run at ${projected:,.2f}/month "
+                         f"against ${approved:,.2f} approved at G4"
                          + (f" ({ratio:.1f}x)" if ratio else " (none approved)"))})
     compute = {}
     for comp in sorted(set(compute_before) | set(compute_after)):
@@ -331,7 +263,7 @@ def signals(rv: dict, *, title: str = "", repo_of=lambda c: c) -> list[dict]:
     """One cost signal per finding, in the shared signal shape."""
     out = []
     for f in rv["findings"]:
-        scope = f.get("component") or f"aws-{f['env']}"
+        scope = f.get("component") or f"{f['kind']}-{f['env']}"
         out.append({
             "source": "cost-review", "category": CATEGORY, "resolves": False, "status": "firing",
             "product_id": rv["product_id"], "component": repo_of(f["component"]) if f.get("component") else "",
@@ -390,3 +322,12 @@ class PostgresCostReviews:
 
     def for_product(self, product_id: str) -> list[dict]:
         return self._query("product_id", product_id)
+
+
+def __getattr__(name: str):
+    """Names that moved to valxel_sdlc.cloud.aws.costs (ADR 0010), still importable from here."""
+    if name in ("CostExplorerSource",):
+        from ..cloud.aws import costs
+
+        return getattr(costs, name)
+    raise AttributeError(name)

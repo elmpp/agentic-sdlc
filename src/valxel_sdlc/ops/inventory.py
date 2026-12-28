@@ -43,42 +43,22 @@ def resource_kubectl(name: str, namespace: str | None) -> str:
     return f"kubectl get resourcereleasebindings -n {namespace or 'default'} -o wide | grep -w {name}"
 
 
-class AwsTags:
-    """What is tagged valxel:product in an account: [{"arn", "resource" (valxel:resource tag), "feature"}].
-    `client_for(account, region)` returns a resourcegroupstaggingapi client; by default the tool
-    assumes VALXEL_AWS_INVENTORY_ROLE in the account (tag:GetResources only)."""
+def aws_tags_from_env(workspace_of=None):
+    """The installation's cloud inventory, when it is set up: AWS's tagging API, Cloud Asset
+    Inventory, or Azure Resource Graph. `workspace_of(product_id)`: Google Cloud searches as the
+    product's workspace's own account (ADR 0014)."""
+    from ..cloud import provider
 
-    def __init__(self, client_for=None, role: str | None = None) -> None:
-        self.role = role if role is not None else os.environ.get("VALXEL_AWS_INVENTORY_ROLE", "")
-        self.client_for = client_for or self._assume
+    if provider() == "gcp":
+        from ..cloud.gcp.inventory import from_env
 
-    def _assume(self, account: str, region: str):
-        import boto3  # the 'aws' extra
+        return from_env(workspace_of=workspace_of)
+    if provider() == "azure":
+        from ..cloud.azure.inventory import from_env as azure_inventory
 
-        creds = boto3.client("sts").assume_role(RoleArn=f"arn:aws:iam::{account}:role/{self.role}",
-                                                RoleSessionName="valxel-inventory")["Credentials"]
-        return boto3.client("resourcegroupstaggingapi", region_name=region,
-                            aws_access_key_id=creds["AccessKeyId"], aws_secret_access_key=creds["SecretAccessKey"],
-                            aws_session_token=creds["SessionToken"])
+        return azure_inventory()
+    from ..cloud.aws.inventory import AwsTags
 
-    def tagged(self, *, product_id: str, account: str, region: str) -> list[dict]:
-        client = self.client_for(account, region)
-        out, token = [], ""
-        while True:
-            kw = {"TagFilters": [{"Key": "valxel:product", "Values": [product_id]}], "ResourcesPerPage": 100}
-            if token:
-                kw["PaginationToken"] = token
-            res = client.get_resources(**kw)
-            for m in res.get("ResourceTagMappingList") or []:
-                tags = {t["Key"]: t["Value"] for t in m.get("Tags") or []}
-                out.append({"arn": m["ResourceARN"], "resource": tags.get("valxel:resource", ""),
-                            "feature": tags.get("valxel:feature", "")})
-            token = res.get("PaginationToken") or ""
-            if not token:
-                return out
-
-
-def aws_tags_from_env():
     return AwsTags() if os.environ.get("VALXEL_AWS_INVENTORY_ROLE") else None
 
 
@@ -90,7 +70,7 @@ def collect(oc, snap, known: dict, *, costs=None, aws=None, at: datetime | None 
     rt = snap.product.runtime or {}
     pipeline = list(rt.get("pipeline") or ["dev", "staging", "production"])
     project, ns = rt.get("openchoreo_project") or "", rt.get("namespace")
-    aws_cfg = rt.get("aws") or {}
+    aws_cfg = rt.get("cloud") or rt.get("aws") or {}  # the product's cloud (ADR 0010): AWS accounts or GCP projects
     accounts, region = dict(aws_cfg.get("accounts") or {}), aws_cfg.get("region") or ""
     catalog = snap.aws_catalog or {}
     rows, problems = [], []
@@ -132,7 +112,9 @@ def collect(oc, snap, known: dict, *, costs=None, aws=None, at: datetime | None 
             problems.append(f"{name}: {type(exc).__name__}: {exc}")
             continue
         info = meta.get(name) or {}
-        sizes = ((catalog.get("types") or {}).get(rtype) or {}).get("sizes") or {}
+        from ..resources import canonical
+
+        sizes = ((catalog.get("types") or {}).get(canonical(rtype, catalog)) or {}).get("sizes") or {}
         for b in bindings:
             size = b.get("size") or (info.get("sizes") or {}).get(b["env"], "")
             planned = (sizes.get(size) or {}).get("monthly_usd")
@@ -152,14 +134,20 @@ def collect(oc, snap, known: dict, *, costs=None, aws=None, at: datetime | None 
                      "state": "released", "release": a.get("version", ""), "feature_id": a.get("feature_id", ""),
                      "ids": {"stores": a.get("stores", "")}})
 
-    unmanaged, aws_note = [], "not checked: set VALXEL_AWS_INVENTORY_ROLE to list tagged AWS resources"
+    cloud = aws_cfg.get("provider") or "aws"
+    unmanaged, aws_note = [], {
+        "gcp": "not checked: set VALXEL_GCP_SERVICE_ACCOUNT to list labelled Google Cloud resources",
+        "azure": "not checked: set VALXEL_AZURE_FEDERATION_ISSUER and _SUBJECT, and connect the subscriptions, "
+                 "to list tagged Azure resources"}.get(cloud, "not checked: set VALXEL_AWS_INVENTORY_ROLE to list "
+                                                         "tagged AWS resources")
     if aws is not None and accounts:
         aws_note = "checked"
         for env, account in sorted(accounts.items()):
             try:
                 found = aws.tagged(product_id=snap.product.product_id, account=account, region=region)
             except Exception as exc:
-                problems.append(f"AWS {env} ({account}): {type(exc).__name__}: {exc}")
+                problems.append(f"{ {'gcp': 'Google Cloud', 'azure': 'Azure'}.get(cloud, 'AWS')} {env} ({account}): "
+                                f"{type(exc).__name__}: {exc}")
                 aws_note = "partly checked"
                 continue
             mine = {r["name"]: r for r in rows if r["kind"] == "resource" and r["env"] == env}
@@ -167,7 +155,7 @@ def collect(oc, snap, known: dict, *, costs=None, aws=None, at: datetime | None 
                 row = mine.get(f["resource"]) if f["resource"] else None
                 if row is not None:
                     row["ids"]["arn"] = row["ids"]["arn"] or f["arn"]
-                elif not f["resource"] and ":iam::" in f["arn"]:
+                elif not f["resource"] and (":iam::" in f["arn"] or "/serviceAccounts/" in f["arn"]):
                     continue  # a component's workload identity: tagged with the product only
                 else:
                     unmanaged.append({"env": env, "account": account, "arn": f["arn"], "resource_tag": f["resource"],
@@ -238,3 +226,12 @@ class PostgresSnapshots:
             rows = conn.execute("SELECT data FROM valxel_inventory_snapshots WHERE product_id = %s "
                                 "ORDER BY day DESC LIMIT %s", (product_id, days)).fetchall()
         return [dict(r["data"]) for r in reversed(rows)]
+
+
+def __getattr__(name: str):
+    """Names that moved to valxel_sdlc.cloud.aws.inventory (ADR 0010), still importable from here."""
+    if name in ("AwsTags",):
+        from ..cloud.aws import inventory
+
+        return getattr(inventory, name)
+    raise AttributeError(name)

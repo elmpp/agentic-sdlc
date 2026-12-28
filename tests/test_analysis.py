@@ -235,3 +235,72 @@ def test_the_http_client_asks_and_reads_reports():
     assert a.request_cost(namespace="default", project="farm", component="api", environment="production", budget=150,
                           actual=212.4, period="30d", at="t") == "f-1"
     assert http.calls[2][2]["budgetedCost"] == {"amount": 150.0, "period": "30d", "currency": "USD"}
+
+
+def test_the_triage_session_names_the_incidents_product_traces(tmp_path, root):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from valxel_sdlc.telemetry import Telemetry, TelemetryConfig
+
+    eng, svc, _ = make(tmp_path, root)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    svc.telemetry = Telemetry(TelemetryConfig(), provider=provider)
+    alert = {"alertName": "farm-field-api-errors", "alertSeverity": "critical", "alertType": "log",
+             "project": "farm", "component": "farm-field-api", "environment": "production", "namespace": "default"}
+    sig = from_openchoreo(alert)[0]
+    sig["labels"] = {**(sig.get("labels") or {}), "trace_ids": "4efaaf4d1e8720b39541901950019ee5,"
+                                                               "0af7651916cd43dd8448eb211c80319c"}
+    [iid] = eng.alarm_changes([sig])["incidents"]
+    [span] = [s for s in exporter.get_finished_spans() if s.attributes.get("valxel.phase") == "incident"]
+    assert span.attributes["valxel.incident_id"] == iid
+    assert span.attributes["valxel.incident_trace_ids"] == ("0af7651916cd43dd8448eb211c80319c,"
+                                                            "4efaaf4d1e8720b39541901950019ee5")
+
+
+def test_triage_reads_the_incidents_own_requests(tmp_path, root, monkeypatch):
+    from valxel_sdlc.ops import incident as incident_mod
+
+    eng, svc, _ = make(tmp_path, root)
+    tid = "4efaaf4d1e8720b39541901950019ee5"
+    svc.openchoreo.traces = {tid: [
+        {"span_id": "r", "name": "GET /fields", "parent": "", "duration_ms": 900.0, "status": "error", "message": ""},
+        {"span_id": "s", "name": "SELECT fields", "parent": "r", "duration_ms": 880.0, "status": "error",
+         "message": "connection refused"}]}
+    svc.openchoreo.span_attrs = {(tid, "s"): {"attributes": {"db.system": "postgresql"},
+                                              "resource": {"service.name": "farm-field-api"}}}
+    prompts = []
+    real = incident_mod.run_agent
+
+    def spy(services, **kw):
+        prompts.append(kw.get("tail", ""))
+        return real(services, **kw)
+
+    monkeypatch.setattr(incident_mod, "run_agent", spy)
+    alert = {"alertName": "farm-field-api-errors", "alertSeverity": "critical", "alertType": "log",
+             "project": "farm", "component": "farm-field-api", "environment": "production", "namespace": "default"}
+    sig = from_openchoreo(alert)[0]
+    sig["labels"] = {**(sig.get("labels") or {}), "trace_id": tid}
+    eng.alarm_changes([sig])
+    [tail] = [p for p in prompts if "Triage incident" in p]
+    assert "What the incident's own requests show" in tail
+    assert "failed at: SELECT fields in farm-field-api (880.0 ms): connection refused" in tail
+    assert "{'db.system': 'postgresql'}" in tail
+
+
+def test_a_staging_alert_opens_no_incident_and_pages_nobody(tmp_path, root):
+    from valxel_sdlc.ops import test_triage
+
+    eng, svc, _ = make(tmp_path, root)
+    staging = from_alertmanager({"alerts": [{
+        "status": "firing", "fingerprint": "fp-stg", "startsAt": "2026-11-06T21:00:00Z",
+        "labels": {"alertname": "HighErrorRate", "severity": "critical", "component": "cln-intake-api",
+                   "environment": "staging"}}]})
+    assert eng.ingest(staging) == []
+    assert urgent(svc) == []
+    # It went to staging's health record, which the non-production triage reads.
+    assert [s["status"] for s in test_triage.signals(eng.cluster, "CLN", "staging")] == ["firing"]
+    assert eng.ingest(alert(fp="fp-prod"))  # production still opens one

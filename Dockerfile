@@ -9,10 +9,10 @@ RUN npm run build
 
 # Stage 2: the plugins whose skills the agents follow: Anthropic's Product Management, Engineering
 # and Design plugins (Apache 2.0) at a pinned commit, and ours (plugins/valxel). The pin is config
-# (config/plugins.yaml), so moving it goes through the config repo's evals; this default must name
+# (sdlc-config's config/plugins.yaml), so moving it goes through the release evals; this default must name
 # the same commit (tests/test_plugins.py checks), and CI builds with the config's. CI also checks
 # that every skill the phases name is in them.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS plugins
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS plugins
 ARG KNOWLEDGE_WORK_PLUGINS_REF=e605d8ddbfb688da57dfaaceebd93f12a64ef1d3
 ADD --keep-git-dir=false https://github.com/anthropics/knowledge-work-plugins.git#${KNOWLEDGE_WORK_PLUGINS_REF} /upstream
 COPY plugins /src/plugins
@@ -22,7 +22,7 @@ RUN /src/plugins/prepare.sh /upstream /src/plugins/valxel /plugins \
  && echo "${KNOWLEDGE_WORK_PLUGINS_REF}" > /plugins/REF
 
 # Stage 3: OpenAI's Codex CLI, for roles that run on the codex runtime (models.yaml).
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS codex
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS codex
 ARG CODEX_VERSION=0.167.0
 # The download must match this checksum (moving the version moves both, by pull request).
 ADD --checksum=sha256:9d64836106d5b374e90ee4454c7ebcde7ca7106558bd7e41a34b9f26ebda251a \
@@ -56,9 +56,21 @@ RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
 COPY src ./src
 # config/ must be present before the wheel build: pyproject force-includes it as valxel_sdlc/_config.
 COPY config ./config
+# What steers the agents, at the sdlc-config commit this code is pinned to (the submodule): the
+# image's default, as the plugins above are. Deployments run the pinned config image (configImage).
+# Before the wheel build too: it ships as valxel_sdlc/_sdlc_config.
+COPY sdlc-config/config ./sdlc-config/config
 RUN pip install --no-cache-dir --no-deps .
 # Sample governance repos, used only when VALXEL_GOVERNANCE_SOURCE=local.
 COPY examples ./examples
+# The committed eval corpus (valxel_sdlc.release_evals), replayed in the tools staging plane.
+COPY evals ./evals
+# Synthetic code for the coder's and reviewer's evals, at the eval-sandbox commit this code is pinned
+# to (the submodule; valxel_sdlc.code_evals): its base project and tasks, not its scripts or CI.
+COPY eval-sandbox/base ./eval-sandbox/base
+COPY eval-sandbox/tasks ./eval-sandbox/tasks
+# The AWS connect stack: `valxel dev aws connect` deploys it into moto on the laptop tier.
+COPY deploy/customer-stack.yaml ./deploy/customer-stack.yaml
 COPY --from=web /web/dist ./web/dist
 COPY --from=plugins /plugins /opt/valxel/plugins
 # What lays out a copy at another pin (an eval run's or the canary's config): valxel_sdlc.plugins.

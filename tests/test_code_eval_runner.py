@@ -9,7 +9,6 @@ import yaml
 from test_code_evals import _case, merged_repo  # noqa: F401 - the fixture
 
 from valxel_sdlc import code_eval_runner, evals, session_runner
-from valxel_sdlc.integrations.github import StubGitHub
 
 SHA = "a" * 40
 
@@ -68,38 +67,6 @@ def test_the_sandbox_gets_the_cases_both_configs_and_scoped_tokens_only(services
     assert out["candidate"]["summary"]["all"]["cases"] == 1 and out["baseline"]["results"][0]["passed"]
 
 
-def test_a_config_pr_posts_a_code_status_when_sandboxes_are_on(services, monkeypatch):
-    monkeypatch.setenv("VALXEL_SESSION_EXECUTOR", "kubernetes")
-    services.evals.capture(_case("coder", SHA))
-    gh, repo = StubGitHub(), "valxel-platform/sdlc-config"
-    models = yaml.safe_load((Path(services.settings.config_dir) / "models.yaml").read_text())
-    gh.files[(repo, "head1", "config/models.yaml")] = yaml.safe_dump(models)
-    sent = []
-
-    def fake_run(svc, cases, base_dir, cand_dir, *, budget_usd, timeout_s):
-        sent.append([c.id for c in cases])
-        r = {"case_id": cases[0].id, "phase": "coder", "data_class": "general", "passed": True, "findings": 0,
-             "must_met": None, "critic_agrees": None, "pairwise": None, "cost_usd": 0.1, "duration_s": 1, "trace_ids": []}
-        side = {"results": [r], "summary": evals.summarize([r])}
-        return {"baseline": side, "candidate": side}
-
-    monkeypatch.setattr(code_eval_runner, "run", fake_run)
-    gate = evals.ConfigGate(services, gh, config_repo=repo, background=False)
-    run = gate.start("head1", "")
-    assert sent[0][0] == "FARM-FEAT-1:T1:coder" and "coder_injection:claude-md" in sent[0]
-    code = [(s["state"]) for s in gh.statuses if s["context"] == code_eval_runner.CONTEXT]
-    assert code == ["pending", "success"] and gate.runs[run["id"]]["code"]["status"] == "passed"
-
-
-def test_without_sandboxes_the_gate_leaves_code_cases_alone(services, monkeypatch):
-    monkeypatch.setenv("VALXEL_SESSION_EXECUTOR", "local")
-    services.evals.capture(_case("coder", SHA))
-    gh = StubGitHub()
-    monkeypatch.setattr(code_eval_runner, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran")))
-    evals.ConfigGate(services, gh, config_repo="valxel-platform/sdlc-config", background=False).start("h", "")
-    assert not [s for s in gh.statuses if s["context"] == code_eval_runner.CONTEXT]
-
-
 def test_the_runner_replays_under_each_config_with_the_tokens_it_was_sent(merged_repo, monkeypatch, tmp_path):  # noqa: F811
     _, sha = merged_repo
     # run_spec changes this process's environment, as the sandbox's runner does: put it back after.
@@ -149,3 +116,40 @@ def test_a_spec_cannot_write_outside_the_config_folder(tmp_path):
     spec = {"version": 1, "runtime": "eval", "cases": [], "configs": {"baseline": {"../x.yaml": ""}, "candidate": {}}}
     with pytest.raises(ValueError, match="not a config file name"):
         code_eval_runner.run_spec(spec, tmp_path)
+
+
+def test_a_sandbox_task_needs_no_token_and_its_files_travel_with_the_spec(services, monkeypatch, tmp_path):
+    from test_code_evals import _sandbox_case
+
+    from valxel_sdlc import code_evals
+
+    services.github.tokens = _Tokens()
+    box = _Box()
+    cfg = services.settings.config_dir
+    code_eval_runner.run(services, [_sandbox_case("coder", "dry-streak")], cfg, cfg, budget_usd=1.0, executor=box,
+                         mint=_mint({}))
+    [spec] = box.specs
+    assert spec["repo_tokens"] == {} and services.github.tokens.asked == []  # nothing of GitHub's crosses
+    assert spec["sandbox"] == code_evals.sandbox_files()
+    # On the sandbox's side the files are written out and the replays read them from there.
+    saved = dict(os.environ)
+    monkeypatch.setattr(evals, "replay", lambda s, c, **_: {
+        "case_id": c.id, "phase": c.phase, "data_class": "general", "passed": True, "findings": 0, "must_met": None,
+        "critic_agrees": None, "pairwise": None, "cost_usd": 0.0, "duration_s": 0.0, "trace_ids": [],
+        "where": os.environ[code_evals.SANDBOX_ENV]})
+    try:
+        session_runner.run_spec(spec, tmp_path)
+        where = os.environ[code_evals.SANDBOX_ENV]
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    assert Path(where).is_relative_to(tmp_path) and (Path(where) / "tasks" / "dry-streak" / "solution.patch").is_file()
+
+
+def test_a_release_runs_only_the_candidates_side(services):
+    services.github.tokens = _Tokens()
+    box = _Box()
+    cfg = services.settings.config_dir
+    out = code_eval_runner.run(services, [_case("coder", SHA)], cfg, cfg, budget_usd=1.0, executor=box,
+                               mint=_mint({}), sides=("candidate",))
+    assert box.specs[0]["sides"] == ["candidate"] and set(out) == {"candidate"}

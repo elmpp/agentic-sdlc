@@ -184,6 +184,18 @@ class ComposeRuntime:
             return [t["instanceName"] for t in add]
         return self._change(fn)
 
+    def set_parameters(self, *, component, parameters, project=None, namespace=None) -> str:
+        """Kept with the component: Compose has no mesh, so the callers are a record, not a rule."""
+        def fn(data):
+            c = data["components"].get(component)
+            if c is None:
+                raise LookupError(f"no component {component!r}")
+            have = c.setdefault("parameters", {})
+            merged = {**have, **parameters}
+            c["parameters"] = merged
+            return "unchanged" if merged == have else "updated"
+        return self._change(fn)
+
     def run_workflow(self, *, component, ref, kind, project=None, namespace=None) -> dict:
         def fn(data):
             c = data["components"].get(component) or {}
@@ -312,7 +324,19 @@ class ComposeRuntime:
             return {"component": component, "env": env, "from": current, "to": previous, "actor": actor}
         return self._change(fn)
 
-    def observe(self, *, component, env, project=None, namespace=None, minutes=60) -> dict:
+    def trace_spans(self, *, trace_id, env, project=None, namespace=None, minutes=360) -> dict:
+        """No trace store on the lite VM: triage works from logs and signals."""
+        return {"available": False, "spans": []}
+
+    def span_details(self, *, trace_id, span_id, env=None, namespace=None) -> dict:
+        return {}
+
+    def http_history(self, *, component, env, project=None, namespace=None, days=28) -> dict:
+        """No observer on the lite VM: the tuning review has no production history to read, so it
+        proposes nothing from numbers (postmortem verdicts still count)."""
+        return {"available": False, "series": {}}
+
+    def observe(self, *, component, env, project=None, namespace=None, minutes=60, search="", until=None) -> dict:
         """What the component is doing: its containers' state and recent logs. Metrics come from the
         VM's Prometheus with the monitoring step."""
         data = self._read()
@@ -323,6 +347,8 @@ class ComposeRuntime:
         state = self._state(data, component, ns, env, proj)
         cp = self._compose_project(self._project_of(data, ns, env, proj), env)
         logs = self._host(data, ns, env, proj).logs(cp, short(component), minutes=minutes)
+        if search:
+            logs = [line for line in logs if search in line]
         return {"available": state == "ready", "logs": logs, "metrics": {}, "state": state,
                 "release": b["release"]}
 
@@ -454,7 +480,7 @@ class ComposeRuntime:
         return self._change(fn)
 
     def bind_resource(self, *, name, env, size, actor, actor_type, project, namespace=None, pipeline=PIPELINE,
-                      retain=False) -> dict:
+                      retain=False, configs=None) -> dict:
         check_promotion(env, actor_type, pipeline)
         raise LiteUnsupported(f"{name}: lite mode can't run managed services yet; Postgres and Kafka as "
                               "containers come with the resources step. Until then, use full mode for a "

@@ -1,4 +1,4 @@
-"""Lite mode, part 3: a lite product is hosted on Valxel's shared plane while it is built."""
+"""Lite mode, part 3: a lite product runs on the shared non-production plane while it is built."""
 
 from __future__ import annotations
 
@@ -70,7 +70,11 @@ def test_a_full_product_still_gets_its_clusters():
     oc, gh = StubOpenChoreo(), StubGitHub()
     steps = environments.setup(SimpleNamespace(github=gh, openchoreo=oc), product_id="EMR", tier=2,
                                approver="sunil", infra_repo="acme/infra")
-    assert "url" in steps[0] and steps[1]["waiting"] == ["emr-nonprod", "emr-prod"]
+    by = {s["step"]: s for s in steps}
+    # On AWS (the default) the tool builds them, once product.yaml names the accounts.
+    assert "set runtime.cloud" in by["data_planes"]["waiting"][0]
+    assert by["environments"]["waiting"] == ["emr-nonprod", "emr-prod"]
+    assert by["telemetry_pr"]["skipped"]  # no registry entry, so no reviewed data class to write
 
 
 def test_runtime_entry_for_lite(monkeypatch):
