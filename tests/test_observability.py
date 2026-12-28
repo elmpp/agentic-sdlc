@@ -95,7 +95,7 @@ def test_the_architect_can_change_targets_and_pick_another_fitting_template():
                       approver="sunil")
     api = plan["components"]["acme-farm/farm-field-api"]
     assert api == {"role": "provider", "template": "http-service", "version": 2, "availability_pct": 99.95,
-                   "latency_ms": 250, "choice": "changed", "approved_by": "sunil"}
+                   "latency_ms": 250, "sli": "http", "choice": "changed", "approved_by": "sunil"}
     # Components left alone are approved as proposed.
     assert plan["components"]["acme-farm/farm-sync-worker"]["choice"] == "reuse"
     assert plan["components"]["acme-farm/farm-sandbox"]["draft_template"]["draft"] is True
@@ -345,6 +345,141 @@ def test_g6_says_which_components_staging_saw_no_traffic_for(engine):
     api = next(c for c in ev["components"] if c["repo"].endswith("/farm-field-api"))
     assert api["staging"] == "none" and api["repo"] in ev["missing_data"]
 
+
+
+def _ago(seconds: float) -> str:
+    from datetime import UTC, datetime, timedelta
+
+    return (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+
+
+def _worker_plan(deployed_at: str | None = None, **extra) -> dict:
+    deployed_at = _ago(3 * 3600) if deployed_at is None else deployed_at
+    p = {"role": "event-worker", "template": "event-worker", "version": 2, "availability_pct": 99.9,
+         "latency_ms": 5000, "choice": "proposed", **extra}
+    repo = "acme-farm/farm-readings-worker"
+    dep = {repo: {"repo": repo, "env": "staging", "deployed_at": deployed_at}} if deployed_at else {}
+    return {"product_id": "FARM", "observability_plan": {"components": {repo: p}}, "deployments": dep}
+
+
+class _Lane:
+    def __init__(self):
+        self.runtime = {"openchoreo_project": "farm", "components": {}}
+
+
+class _Store:
+    """Staging's metrics store: what an instant query answers, by the environment the query names."""
+
+    def __init__(self, by_env=None, body=None):
+        self.by_env, self.body, self.queries = by_env or {}, body, []
+
+    def query(self, q, at):
+        self.queries.append(q)
+        if self.body is not None:
+            return self.body
+        env = q.split('environment="', 1)[1].split('"', 1)[0] if 'environment="' in q else ""
+        value = self.by_env.get(env)
+        result = [] if value is None else [{"metric": {}, "value": [at, value]}]
+        return {"status": "success", "data": {"resultType": "vector", "result": result}}
+
+
+class _NoHttp:
+    """OpenChoreo's observer: a Kafka worker must never be judged by its HTTP view."""
+
+    def observe(self, **kw):
+        raise AssertionError("a messaging component was checked for HTTP traffic")
+
+
+def _g6(monkeypatch, store, plan):
+    from types import SimpleNamespace
+
+    import valxel_sdlc.product_metrics as pm
+
+    monkeypatch.setattr(pm, "store_for", lambda product_id, rt, plane, **kw: store if plane == "nonprod" else None)
+    ev = obs.evidence(SimpleNamespace(openchoreo=_NoHttp(), workspaces=None), plan, _Lane())
+    [row] = ev["components"]
+    return row["staging"], ev["missing_data"]
+
+
+@pytest.mark.parametrize("plan", [_worker_plan(sli="messaging"), _worker_plan()], ids=["sli", "plan-before-sli"])
+@pytest.mark.parametrize("value, staging", [("3", "data"), ("0", "none"), (None, "none")])
+def test_g6_judges_a_kafka_worker_by_its_listener_not_http(monkeypatch, plan, value, staging):
+    """OBS-03: an event worker's 5 s latency budget made G6 look for HTTP traffic, so every Kafka
+    worker showed "no staging data". Its listener series in staging's store decides now."""
+    store = _Store({"staging": value})
+    got, missing = _g6(monkeypatch, store, plan)
+    assert got == staging and (missing == ["acme-farm/farm-readings-worker"]) == (staging == "none")
+    sel = 'project="farm",environment="staging",component="farm-readings-worker"'
+    assert f"spring_kafka_listener_seconds_count{{{sel}}}" in store.queries[0]
+
+
+def test_dev_traffic_alone_does_not_satisfy_g6(monkeypatch):
+    """Dev, staging and change sets share the nonprod plane: only staging's series counts."""
+    assert _g6(monkeypatch, _Store({"dev": "40", "staging": None}), _worker_plan(sli="messaging"))[0] == "none"
+
+
+def test_one_record_anywhere_since_rollout_counts(monkeypatch):
+    """The counter's increase over the whole window since rollout, not rates sampled hourly: a single
+    canary consumed between two evaluation points still shows. Traffic before the rollout doesn't."""
+    store = _Store({"staging": "1"})
+    assert _g6(monkeypatch, store, _worker_plan(deployed_at=_ago(3 * 3600), sli="messaging"))[0] == "data"
+    window = int(store.queries[0].split("[", 1)[1].split("s]", 1)[0])
+    assert store.queries[0].startswith("sum(increase(") and 3 * 3600 - 60 <= window <= 3 * 3600 + 60
+
+
+@pytest.mark.parametrize("body", [
+    {"status": "success", "data": {"resultType": "vector", "result": [{"value": [0, "NaN"]}]}},
+    {"status": "success", "data": {"resultType": "vector", "result": [{"value": [0, "lots"]}]}},
+    {"status": "success", "data": {"resultType": "vector", "result": [{"value": []}]}},
+    {"status": "error", "error": "bad_data"},
+    {"status": "success", "data": {}},
+    {"status": "success", "data": ["bad"]},
+    {"status": "success", "data": "bad"},
+    ["bad"],
+    "bad",
+], ids=["nan-only", "not-a-number", "no-sample", "store-error", "no-result", "data-list", "data-string",
+        "body-list", "body-string"])
+def test_unreadable_answers_are_unknown_not_none(monkeypatch, body):
+    got, missing = _g6(monkeypatch, _Store(body=body), _worker_plan(sli="messaging"))
+    assert got == "unknown" and missing == []
+
+
+class _NotQueried(_Store):
+    def query(self, q, at):
+        raise AssertionError("G6 queried the store without a trustworthy post-rollout window")
+
+
+@pytest.mark.parametrize("deployed_at", [_ago(60), _ago(-3600), "", "not a time"],
+                         ids=["rolled-60s-ago", "future", "missing", "unreadable"])
+def test_g6_is_unknown_without_enough_post_rollout_history(monkeypatch, deployed_at):
+    """Astra (OBS-03, second review): a 300 s floor let a rollout 60 s ago query 300 s, so the old
+    revision's traffic at T-120 s could pass. Only post-rollout history counts, and too little of it,
+    or no trustworthy rollout time, is unknown, never data or none."""
+    plan = _worker_plan(deployed_at=deployed_at, sli="messaging")
+    if not deployed_at:
+        plan["deployments"] = {}
+    assert _g6(monkeypatch, _NotQueried({"staging": "1"}), plan) == ("unknown", [])
+
+
+def test_g6_says_unknown_not_none_when_staging_metrics_cant_be_read(monkeypatch):
+    from types import SimpleNamespace
+
+    import valxel_sdlc.product_metrics as pm
+
+    def no_store(*a, **kw):
+        raise pm.NoStore("FARM's runtime.cloud doesn't say where its nonprod plane is")
+
+    monkeypatch.setattr(pm, "store_for", no_store)
+    ev = obs.evidence(SimpleNamespace(openchoreo=_NoHttp(), workspaces=None), _worker_plan(sli="messaging"), _Lane())
+    assert ev["components"][0]["staging"] == "unknown" and ev["missing_data"] == []
+
+
+def test_an_approved_plan_records_each_components_sli():
+    recs = obs.recommend(obs.DEFAULT_CATALOG, {}, [{"name": "acme-farm/farm-readings-worker", "role": "event-worker"},
+                                                   {"name": "acme-farm/farm-field-api", "role": "provider"}])
+    plan = obs.choose(recs, None, approver="ana")
+    assert {r.split("/")[1]: p["sli"] for r, p in plan["components"].items()} == {
+        "farm-readings-worker": "messaging", "farm-field-api": "http"}
 
 def test_the_example_catalog_is_the_built_in_default():
     text = (EXAMPLES / "valxel-platform/sdlc-governance/platform/observability.yaml").read_text()

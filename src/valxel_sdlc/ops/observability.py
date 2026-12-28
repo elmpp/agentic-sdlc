@@ -370,6 +370,7 @@ def choose(recommendations: list[dict], choices: list[dict] | None, *, approver:
         out[repo] = {"role": rec["role"], "template": tid,
                      "version": int(draft["version"] if draft else tpl.get("version", 1)),
                      "availability_pct": avail, "latency_ms": lat if tpl.get("sli") else 0,
+                     "sli": tpl.get("sli", ""),
                      "choice": ("changed" if changed else rec["choice"]),
                      **({"draft_template": draft} if draft else {}),
                      **({"approved_by": approver} if approver else {})}
@@ -580,9 +581,88 @@ def open_pr(services, repo: str, out: dict[str, str], *, branch: str, title: str
 
 # -- G6
 
+def _plan_sli(p: dict) -> str:
+    """The SLI a planned component is measured by. Plans approved before it was recorded: its
+    template's, or HTTP when it had a latency budget (what G6 assumed then)."""
+    if "sli" in p:
+        return p["sli"] or ""
+    tpl = p.get("draft_template") or DEFAULT_CATALOG["templates"].get(p.get("template", ""), {})
+    return tpl.get("sli", "http" if p.get("latency_ms") else "")
+
+
+MIN_HISTORY_S = 120  # four 30 s scrapes: less history after the rollout than this can't show traffic
+
+
+def _since(state: FeatureState, repo: str, now_s: float) -> float | None:
+    """When the component reached staging, from its deployment record; None when that time is
+    missing, unreadable or in the future. Only traffic after it is evidence for this revision."""
+    from datetime import datetime
+
+    dep = (state.get("deployments") or {}).get(repo) or {}
+    if dep.get("env") != "staging" or not dep.get("deployed_at"):
+        return None
+    try:
+        at = datetime.fromisoformat(str(dep["deployed_at"]).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    return at if at <= now_s else None
+
+
+def _listener_traffic(services, state: FeatureState, rt: dict, repo: str, component: str) -> str:
+    """Whether the component's Kafka listener handled a record in staging since it was rolled out:
+    data, none, or unknown when the store can't be read or answers with nothing usable (never a
+    reason to say none). Dev and change sets share the plane, so the query names staging."""
+    import time
+
+    from ..environments import names
+    from ..product_metrics import _label, store_for
+
+    product_id = state.get("product_id", "")
+    now_s = time.time()
+    since = _since(state, repo, now_s)
+    if since is None or now_s - since < MIN_HISTORY_S:
+        return "unknown"  # no trustworthy rollout time, or too little history since it
+    window = int(now_s - since)  # never reaches back before the rollout: the old revision isn't evidence
+    try:
+        ws = services.workspaces.workspace_of(product_id) if getattr(services, "workspaces", None) else ""
+        store = store_for(product_id, rt, "nonprod", workspace=ws)
+        project = rt.get("openchoreo_project") or names(product_id)["project"]
+        sel = f'project="{_label(project)}",environment="staging",component="{_label(component)}"'
+        # The counter's increase over the whole window since rollout: a single record anywhere in it counts.
+        body = store.query(f"sum(increase(spring_kafka_listener_seconds_count{{{sel}}}[{window}s]))", now_s)
+    except Exception:  # noqa: BLE001 - an unreadable store leaves it unknown, never blocks G6
+        return "unknown"
+    return _listener_verdict(body)
+
+
+def _listener_verdict(body) -> str:
+    """data, none or unknown from the store's answer. none only for a successful empty answer or
+    valid zeros; a failed, malformed or entirely non-finite answer is unknown."""
+    import math
+
+    data = body.get("data") if isinstance(body, dict) and body.get("status") == "success" else None
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, list):
+        return "unknown"
+    values: list[float] = []
+    for series in result:
+        sample = series.get("value") if isinstance(series, dict) else None
+        if not isinstance(sample, list) or len(sample) < 2:
+            return "unknown"
+        try:
+            values.append(float(sample[1]))
+        except (TypeError, ValueError):
+            return "unknown"
+    finite = [v for v in values if math.isfinite(v)]
+    if values and not finite:
+        return "unknown"
+    return "data" if any(v > 0 for v in finite) else "none"
+
+
 def evidence(services, state: FeatureState, lane=None) -> dict | None:
-    """G6: each component's approved plan, and whether staging recorded HTTP traffic for it through
-    the OpenChoreo observer. None when the feature has no plan and changes nothing that runs code."""
+    """G6: each component's approved plan, and whether staging recorded traffic on its SLI: HTTP
+    through the OpenChoreo observer, a Kafka listener from the metrics store. None when the feature
+    has no plan and changes nothing that runs code."""
     plan = (state.get("observability_plan") or {}).get("components") or {}
     if not plan:
         return None
@@ -591,12 +671,15 @@ def evidence(services, state: FeatureState, lane=None) -> dict | None:
         row = {"repo": repo, "template": p["template"], "version": p["version"],
                "availability_pct": p["availability_pct"], "latency_ms": p.get("latency_ms", 0),
                "draft": bool(p.get("draft_template")), "staging": "unknown"}
-        if p.get("latency_ms"):  # a component with a request SLI: its dashboard needs HTTP traffic
+        sli = _plan_sli(p)
+        rt = (getattr(lane, "runtime", None) or {}) if lane is not None else {}
+        short = repo.split("/", 1)[-1]
+        comp = (rt.get("components") or {}).get(repo) or (rt.get("components") or {}).get(short) or short
+        if sli == "messaging":  # OBS-03: a Kafka worker serves no HTTP; its dashboard needs listener traffic
+            row["staging"] = _listener_traffic(services, state, rt, repo, comp.rsplit("/", 1)[-1])
+        elif sli == "http":  # a component with a request SLI: its dashboard needs HTTP traffic
             try:
-                rt = (getattr(lane, "runtime", None) or {}) if lane is not None else {}
-                short = repo.split("/", 1)[-1]
-                comps = rt.get("components") or {}
-                got = services.openchoreo.observe(component=comps.get(repo) or comps.get(short) or short,
+                got = services.openchoreo.observe(component=comp,
                                                   env="staging", project=rt.get("openchoreo_project"),
                                                   namespace=rt.get("namespace"), minutes=24 * 60)
                 if got.get("available"):
