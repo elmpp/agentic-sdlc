@@ -360,10 +360,22 @@ def build(ctx: SimpleNamespace) -> APIRouter:
             raise HTTPException(404, f"No workspace {workspace}")
         return conns().page(workspace)
 
+    def product_orgs(workspace: str) -> tuple[str, ...]:
+        """The GitHub orgs the workspace's products are in."""
+        svc, out = eng().services, []
+        for pid in svc.workspaces.products(workspace):
+            try:
+                out.append(svc.snapshot(pid).product.org)
+            except Exception:
+                log.warning("%s: its governance can't be read, so its org isn't offered", pid, exc_info=True)
+        return tuple(out)
+
     @api.get("/workspaces/{workspace}/connections/{tool}/install")
-    def install_tool(workspace: str, tool: str, back: str = "", user: User = Depends(current_user)) -> RedirectResponse:
+    def install_tool(request: Request, workspace: str, tool: str, back: str = "", account: str = "",
+                     user: User = Depends(current_user)) -> RedirectResponse:
         """To the vendor's consent screen: GitHub's install page for one of Valxel's Apps, or the
-        OAuth consent of Jira, Lucid, Sentry or PagerDuty."""
+        OAuth consent of Jira, Lucid, Sentry or PagerDuty. `account`: a GitHub org that already has the
+        App, whose installation is connected again after GitHub confirms the person."""
         from ...connections import GITHUB_APPS, OAUTH_TOOLS, ConnectionError_
 
         admin_of(user, workspace)
@@ -379,6 +391,16 @@ def build(ctx: SimpleNamespace) -> APIRouter:
         if tool not in GITHUB_APPS:
             raise HTTPException(404, f"{tool} can't be connected from here yet")
         c = conns()
+        if account:
+            public = os.environ.get("VALXEL_PUBLIC_URL", "").rstrip("/")  # behind a proxy, the App's callback URL
+            here = str(request.url_for("github_installed"))
+            try:
+                return RedirectResponse(c.github_reconnect(
+                    signer, workspace=workspace, tool=tool, account=account, orgs=product_orgs(workspace),
+                    actor=user.login, redirect_uri=f"{public}/api/connections/github/callback" if public else here,
+                    back=local_path(back) if back else ""), status_code=302)
+            except ConnectionError_ as exc:
+                raise HTTPException(409, str(exc)) from exc
         try:
             url = c.github.install_url(tool, c.github_state(signer, workspace=workspace, tool=tool, actor=user.login,
                                                             back=local_path(back) if back else "")) \
@@ -389,7 +411,7 @@ def build(ctx: SimpleNamespace) -> APIRouter:
             raise HTTPException(409, "GitHub installs aren't set up on this Valxel")
         return RedirectResponse(url, status_code=302)
 
-    @api.get("/connections/github/callback")
+    @api.get("/connections/github/callback", name="github_installed")
     def github_installed(request: Request, state: str = "", code: str = "", installation_id: str = "",
                          setup_action: str = "", user: User = Depends(current_user)) -> RedirectResponse:
         """Where GitHub sends the person after an install: check it's theirs, record it, and go back

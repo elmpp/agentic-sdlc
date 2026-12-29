@@ -167,9 +167,34 @@ class GitHubInstalls:
         me = self._get("/user", token)
         return {"login": me.get("login", ""), "id": int(me.get("id") or 0)}
 
-    def verify(self, tool: str, *, code: str, installation_id: int) -> dict:
+    def authorize_url(self, tool: str, state: str, redirect_uri: str) -> str:
+        """GitHub's sign-in confirmation as the App, for an org that already has it: GitHub's install page
+        has nothing to install there, and may never send the person back. It asks which account each time,
+        so a link can't carry someone through without a click."""
+        app = self.apps.get(GITHUB_APPS[tool])
+        if app is None:
+            raise ConnectionError_(f"{TOOL[tool].name} isn't set up on this Valxel")
+        return f"{self.web}/login/oauth/authorize?" + urlencode(
+            {"client_id": app.client_id, "state": state, "redirect_uri": redirect_uri, "allow_signup": "false",
+             "prompt": "select_account"})
+
+    def _repos(self, installation_id: int, token: str) -> list[dict]:
+        out: list[dict] = []
+        for page in range(1, 11):
+            got = self._get(f"/user/installations/{int(installation_id)}/repositories?per_page=100&page={page}", token)
+            items = got.get("repositories") or []
+            out += items
+            if len(items) < 100:
+                break
+        return out
+
+    def verify(self, tool: str, *, code: str, installation_id: int, must_administer: list[str] | None = None) -> dict:
         """The installation, as the person who made it sees it: account, repos and permissions.
-        Raises when they can't see it (it isn't theirs) or it belongs to another App."""
+        Raises when they can't see it (it isn't theirs) or it belongs to another App.
+
+        `must_administer`: every repo the installation reaches, when the person didn't just install it.
+        GitHub lets only an owner install an App on an org, but shows an installation to anyone with access
+        to one of its repos: they must administer all of them, as an owner does."""
         app = self.apps.get(GITHUB_APPS[tool])
         if app is None:
             raise ConnectionError_(f"{TOOL[tool].name} isn't set up on this Valxel")
@@ -191,19 +216,51 @@ class GitHubInstalls:
         if str(inst.get("app_id")) != str(app.app_id):
             raise ConnectionError_(f"That installation is of another GitHub App, not {TOOL[tool].name}'s")
         repos: list[str] = []
-        if inst.get("repository_selection") != "all":
-            for page in range(1, 11):
-                got = self._get(f"/user/installations/{int(installation_id)}/repositories?per_page=100&page={page}",
-                                user_token)
-                items = got.get("repositories") or []
-                repos += [r["full_name"] for r in items]
-                if len(items) < 100:
-                    break
+        if inst.get("repository_selection") != "all" or must_administer is not None:
+            seen = self._repos(installation_id, user_token)
+            if must_administer is not None:
+                admin = {r["full_name"].lower() for r in seen if (r.get("permissions") or {}).get("admin") is True}
+                if not must_administer or {r.lower() for r in must_administer} - admin:
+                    raise ConnectionError_("Only someone who administers every repo the App reaches there can connect "
+                                           "it: ask an owner of the GitHub org")
+            if inst.get("repository_selection") != "all":
+                repos = [r["full_name"] for r in seen]
         account = inst.get("account") or {}
         return {"installation_id": int(installation_id), "account": account.get("login", ""),
                 "account_type": account.get("type", ""), "selection": inst.get("repository_selection", ""),
                 "repos": sorted(repos), "permissions": inst.get("permissions") or {},
                 "suspended": bool(inst.get("suspended_at"))}
+
+
+class DeliveryInstallation:
+    """Where the Delivery App is installed, as GitHub tells the App itself."""
+
+    def __init__(self, tokens) -> None:
+        self.tokens = tokens  # governance.sources.GitHubAppTokenProvider
+
+    def __call__(self, account: str) -> dict:
+        """{"id", "repos"}: the installation on this account and every repo it reaches."""
+        from .governance import GovernanceError
+
+        try:
+            found = self.tokens.installation(account, self.tokens._jwt())
+            if found.get("suspended_at"):
+                raise ConnectionError_(f"The installation on {account} is suspended in GitHub; unsuspend it first")
+            token, repos, page = self.tokens.token(account), [], 0
+            while True:
+                page += 1
+                got = self.tokens._call("GET", f"/installation/repositories?per_page=100&page={page}", token)
+                repos += [r["full_name"] for r in got.get("repositories") or []]
+                if len(repos) >= int(got.get("total_count") or 0) or not got.get("repositories"):
+                    break
+        except GovernanceError as exc:
+            if "404" in str(exc):
+                raise ConnectionError_(f"The GitHub App isn't installed on {account}: install it from the connections "
+                                       "page") from exc
+            raise ConnectionError_(f"GitHub couldn't say what the App reaches on {account}; try again") from exc
+        if len(repos) < int(got.get("total_count") or 0):
+            raise ConnectionError_(f"GitHub couldn't say what the App reaches on {account}; try again")
+        return {"id": int(found["id"]), "repos": repos}
 
 
 # deploy/customer-stack.yaml's valxel:stack-version tag: 2 = trusts only the tool's role; 3 = data planes;
@@ -333,7 +390,8 @@ class Connections:
 
     def __init__(self, workspaces, *, github: GitHubInstalls | None = None, aws: AwsConnect | None = None, notify=None,
                  health: dict[str, Callable[[dict], str]] | None = None, clock: Callable[[], float] = time.time,
-                 oauth=None, gcp=None, azure=None) -> None:
+                 oauth=None, gcp=None, azure=None, installed: Callable[[str], dict] | None = None) -> None:
+        self.installed = installed  # DeliveryInstallation, when the tool can sign as the Delivery App
         self.workspaces, self.github, self.aws, self.notify, self.clock = workspaces, github, aws, notify, clock
         self.gcp = gcp  # valxel_sdlc.cloud.gcp.accounts.GcpConnect, on an installation on Google Cloud
         self.azure = azure  # valxel_sdlc.cloud.azure.accounts.AzureConnect, on an installation on Azure
@@ -427,13 +485,26 @@ class Connections:
         return out
 
     # ------------------------------------------------------------------ GitHub
-    def github_state(self, signer, *, workspace: str, tool: str, actor: str, back: str = "") -> str:
+    def github_reconnect(self, signer, *, workspace: str, tool: str, account: str, orgs: tuple[str, ...], actor: str,
+                         redirect_uri: str, back: str = "") -> str:
+        """Where to send an admin whose org already has the App: GitHub confirms who they are, and the
+        callback finds the org's installation itself. Only for an org the workspace's products are in."""
+        org = next((o for o in orgs if o and o.lower() == account.lower()), None)
+        if org is None:
+            raise ConnectionError_(f"No product of this workspace is in the GitHub org {account}")
+        if tool != "github" or self.github is None or self.installed is None:
+            raise ConnectionError_("This connection can only be made from GitHub's install page")
+        state = self.github_state(signer, workspace=workspace, tool=tool, actor=actor, back=back, account=org)
+        return self.github.authorize_url(tool, state, redirect_uri)
+
+    def github_state(self, signer, *, workspace: str, tool: str, actor: str, back: str = "", account: str = "") -> str:
         """The signed state an install carries through GitHub and back: which workspace, which
         App, who started it, where to return (a local page, e.g. the sign-up wizard), for 30 minutes."""
         if tool not in GITHUB_APPS:
             raise ConnectionError_(f"{tool} isn't a GitHub App")
         return signer.dumps({"ws": workspace, "tool": tool, "by": actor, "n": secrets.token_urlsafe(8),
-                             "exp": int(self.clock()) + 1800, **({"back": back} if back else {})})
+                             "exp": int(self.clock()) + 1800, **({"back": back} if back else {}),
+                             **({"account": account} if account else {})})
 
     def github_installed(self, signer, *, state: str, code: str, installation_id: str, actor: str) -> dict:
         """GitHub's redirect after an install: check it, then record the installation."""
@@ -445,11 +516,20 @@ class Connections:
             raise ConnectionError_("Someone else started this install; start your own from the connections page")
         if self.github is None:
             raise ConnectionError_("GitHub installs aren't set up on this Valxel")
-        try:
-            iid = int(installation_id)
-        except (TypeError, ValueError):
-            raise ConnectionError_("GitHub didn't say which installation was made; install again") from None
-        got = self.github.verify(st["tool"], code=code, installation_id=iid)
+        must_administer = None
+        if account := st.get("account"):  # a reconnect: the App says which installation, never the address bar
+            if self.installed is None:
+                raise ConnectionError_("This connection can only be made from GitHub's install page")
+            found = self.installed(account)
+            iid, must_administer = found["id"], found["repos"]
+        else:
+            try:
+                iid = int(installation_id)
+            except (TypeError, ValueError):
+                raise ConnectionError_("GitHub didn't say which installation was made; install again") from None
+        got = self.github.verify(st["tool"], code=code, installation_id=iid, must_administer=must_administer)
+        if account and got["account"].lower() != account.lower():
+            raise ConnectionError_(f"That installation is on {got['account']}, not {account}")
         if got["suspended"]:
             raise ConnectionError_(f"The installation on {got['account']} is suspended in GitHub; unsuspend it first")
         rec = self.record(st["ws"], st["tool"], got["account"], actor=actor, reach=got)

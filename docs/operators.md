@@ -392,6 +392,12 @@ How it behaves:
   says they can see, and of the right App, or it isn't recorded. Without this, anyone could attach
   another customer's installation id to their own workspace. The token is used for those two reads
   and dropped.
+- **An org that already has the App.** GitHub's install page has nothing to install there and may not
+  send the person back, for example after an org was renamed or its repos moved. An admin of the
+  workspace connects it again at
+  `/api/workspaces/<workspace>/connections/github/install?account=<org>`: GitHub confirms who they
+  are, and Valxel finds the org's installation itself. It must be an org one of the workspace's
+  products is in, and the person must administer every repo the App reaches there.
 - **Health.** Every hour, the Delivery App reads its installation. An uninstalled or suspended App
   turns the row to *Needs attention* and emails the workspace's admins once, with a Reconnect
   button on the page.

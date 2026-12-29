@@ -9,8 +9,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from valxel_sdlc.api.app import create_app
-from valxel_sdlc.connections import (ConnectionError_, Connections, GitHubAppSettings, GitHubInstalls,
-                                     connection_wait)
+from valxel_sdlc.connections import (ConnectionError_, Connections, DeliveryInstallation, GitHubAppSettings,
+                                     GitHubInstalls, connection_wait)
+from valxel_sdlc.governance import GovernanceError
 from valxel_sdlc.web.auth import AuthConfig
 
 WS = "wrkspc-shared"  # FARM and SHOP's workspace
@@ -43,6 +44,7 @@ class FakeGitHub:
         self.repos = {7001: ["acme-farm/farm-field-api", "acme-farm/farm-web"]}
         self.codes = {"code-asha": "ghu_asha"}
         self.mine = {"ghu_asha": [7001, 7002]}  # the installations each person can see
+        self.not_admin, self.hidden = set(), set()  # (person's token, repo): only read access, or none
 
     def open(self, req, timeout=None):
         url = urlparse(req.full_url)
@@ -58,7 +60,9 @@ class FakeGitHub:
         if url.path.startswith("/user/installations/") and url.path.endswith("/repositories"):
             iid = int(url.path.split("/")[3])
             assert iid in self.mine.get(token, [])
-            return Resp({"repositories": [{"full_name": r} for r in self.repos.get(iid, [])]})
+            return Resp({"repositories": [
+                {"full_name": r, "permissions": {"admin": (token, r) not in self.not_admin, "pull": True}}
+                for r in self.repos.get(iid, []) if (token, r) not in self.hidden]})
         raise AssertionError(req.full_url)
 
 
@@ -139,6 +143,169 @@ def test_the_state_must_be_this_workspaces_and_this_persons(client, engine):
     r = client.get("/api/connections/github/callback", params={"state": state, "setup_action": "request"},
                    follow_redirects=False)
     assert "note=" in r.headers["location"]  # an org owner must approve; nothing recorded
+
+
+# ---------------------------------------------------------------- an org that already has the App
+
+@pytest.fixture
+def moved(client, engine, gh):
+    """The org's installation changed (an org move): the stored one is gone, 7003 is there now."""
+    install(client)
+    conns = engine.services.connections
+    conns.health_checks["github"] = lambda c: "the GitHub App was uninstalled from acme-farm"
+    conns.check_all()
+    assert client.get(f"/api/workspaces/{WS}/connections").json()[0]["status"] == "needs_attention"
+    gh.installs[7003] = {**gh.installs.pop(7001), "id": 7003, "repository_selection": "all"}
+    gh.repos[7003] = gh.repos.pop(7001)
+    gh.mine["ghu_asha"] = [7002, 7003]
+    conns.installed = lambda account: {"id": 7003, "repos": list(gh.repos[7003])}
+    return conns
+
+
+def reconnect(client, account="acme-farm", code="code-asha", **extra):
+    r = client.get(f"/api/workspaces/{WS}/connections/github/install", params={"account": account},
+                   follow_redirects=False)
+    assert r.status_code == 302, r.text
+    url = urlparse(r.headers["location"])
+    state = parse_qs(url.query)["state"][0]
+    back = client.get("/api/connections/github/callback", params={"state": state, "code": code, **extra},
+                      follow_redirects=False)
+    return url, back
+
+
+def refused(client, back) -> str:
+    """Why it was refused; the stored connection is as it was."""
+    [c] = client.get(f"/api/workspaces/{WS}/connections").json()[0]["connections"]
+    assert c["status"] == "needs_attention" and c["reach"]["installation_id"] == 7001
+    return parse_qs(urlparse(back.headers["location"]).query)["error"][0]
+
+
+def test_an_org_that_already_has_the_app_is_connected_again(client, moved, monkeypatch):
+    monkeypatch.setenv("VALXEL_PUBLIC_URL", "https://valxel.example.com/")
+    url, back = reconnect(client)
+    q = {k: v[0] for k, v in parse_qs(url.query).items()}
+    assert (url.netloc, url.path) == ("github.com", "/login/oauth/authorize")
+    assert q["client_id"] == "Iv1.d" and q["prompt"] == "select_account"  # never without a click
+    assert q["redirect_uri"] == "https://valxel.example.com/api/connections/github/callback"
+    assert "connected=acme-farm" in back.headers["location"]
+    [c] = client.get(f"/api/workspaces/{WS}/connections").json()[0]["connections"]
+    assert c["status"] == "connected" and c["reach"]["installation_id"] == 7003 and c["reach"]["selection"] == "all"
+
+
+def test_a_reconnect_uses_the_orgs_installation_not_one_in_the_address(client, moved):
+    _, back = reconnect(client, installation_id=7002)
+    assert "connected=acme-farm" in back.headers["location"]
+    [c] = client.get(f"/api/workspaces/{WS}/connections").json()[0]["connections"]
+    assert c["reach"]["installation_id"] == 7003
+
+
+@pytest.mark.parametrize("access", ["not_admin", "hidden"])
+def test_someone_who_isnt_an_owner_of_the_org_cant_reconnect_it(client, moved, gh, access):
+    """GitHub shows an installation to anyone with access to one of its repos."""
+    getattr(gh, access).add(("ghu_asha", "acme-farm/farm-web"))
+    _, back = reconnect(client)
+    assert "ask an owner of the GitHub org" in refused(client, back)
+
+
+def test_someone_with_no_access_to_the_org_cant_reconnect_it(client, moved, gh):
+    gh.mine["ghu_asha"] = [7002]
+    _, back = reconnect(client)
+    assert "isn't one you can see" in refused(client, back)
+
+
+def test_an_installation_that_reaches_no_repos_proves_nothing(client, moved):
+    moved.installed = lambda account: {"id": 7003, "repos": []}
+    _, back = reconnect(client)
+    assert "ask an owner of the GitHub org" in refused(client, back)
+
+
+def test_an_org_none_of_the_workspaces_products_is_in_is_refused(client, moved):
+    r = client.get(f"/api/workspaces/{WS}/connections/github/install", params={"account": "someone-else"},
+                   follow_redirects=False)
+    assert r.status_code == 409 and "No product of this workspace is in the GitHub org" in r.json()["detail"]
+
+
+def test_an_installation_on_another_org_is_refused(client, moved, gh):
+    gh.installs[7003]["account"] = {"login": "someone-else", "type": "Organization"}
+    _, back = reconnect(client)
+    assert "is on someone-else, not acme-farm" in refused(client, back)
+
+
+@pytest.mark.parametrize(("code", "why"), [("", "didn't confirm who installed"), ("forged", "didn't accept")])
+def test_a_reconnect_github_didnt_confirm_is_refused(client, moved, code, why):
+    _, back = reconnect(client, code=code)
+    assert why in refused(client, back)
+
+
+def test_an_expired_or_changed_reconnect_is_refused(client, moved):
+    now = moved.clock
+    moved.clock = lambda: now() - 1801  # the link was made just over 30 minutes ago
+    _, back = reconnect(client)
+    assert "expired or was started elsewhere" in refused(client, back)
+    moved.clock = now
+    r = client.get(f"/api/workspaces/{WS}/connections/github/install", params={"account": "acme-farm"},
+                   follow_redirects=False)
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    back = client.get("/api/connections/github/callback", params={"state": "x" + state, "code": "code-asha"},
+                      follow_redirects=False)
+    assert "expired or was started elsewhere" in refused(client, back)
+
+
+def test_a_reconnect_is_the_admins_who_started_it(client, moved, engine):
+    r = client.get(f"/api/workspaces/{WS}/connections/github/install", params={"account": "acme-farm"},
+                   follow_redirects=False)
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    for login, role in (("ben", "admin"), ("vic", "member")):
+        _, token = engine.services.workspaces.invite(WS, {"github_login": login}, role=role, actor="asha")
+        engine.services.workspaces.accept(WS, token, login=login)
+    client.post("/api/auth/dev-login", json={"login": "ben"})
+    back = client.get("/api/connections/github/callback", params={"state": state, "code": "code-asha"},
+                      follow_redirects=False)
+    assert "Someone else started this install" in refused(client, back)
+    client.post("/api/auth/dev-login", json={"login": "vic"})
+    assert client.get(f"/api/workspaces/{WS}/connections/github/install", params={"account": "acme-farm"},
+                      follow_redirects=False).status_code == 403
+
+
+def test_without_the_apps_own_view_there_is_only_the_install_page(client, moved):
+    moved.installed = None
+    r = client.get(f"/api/workspaces/{WS}/connections/github/install", params={"account": "acme-farm"},
+                   follow_redirects=False)
+    assert r.status_code == 409 and "GitHub's install page" in r.json()["detail"]
+
+
+class AppTokens:
+    """The Delivery App's own calls: two pages of repos."""
+
+    def __init__(self, found=None, total=150):
+        self.found, self.total = found or {"id": 7003}, total
+
+    def _jwt(self):
+        return "jwt"
+
+    def installation(self, account, jwt):
+        if account != "acme-farm":
+            raise GovernanceError(f"GitHub App GET /users/{account}/installation failed with 404: Not Found")
+        return self.found
+
+    def token(self, account):
+        return "ghs"
+
+    def _call(self, method, path, bearer):
+        page = int(path.rsplit("=", 1)[1])
+        n = {1: 100, 2: 50}.get(page, 0)
+        return {"total_count": self.total, "repositories": [{"full_name": f"acme-farm/r{page}-{i}"} for i in range(n)]}
+
+
+def test_the_app_says_where_it_is_installed_and_every_repo_it_reaches():
+    got = DeliveryInstallation(AppTokens())("acme-farm")
+    assert got["id"] == 7003 and len(set(got["repos"])) == 150
+    with pytest.raises(ConnectionError_, match="isn't installed on nobody"):
+        DeliveryInstallation(AppTokens())("nobody")
+    with pytest.raises(ConnectionError_, match="is suspended"):
+        DeliveryInstallation(AppTokens({"id": 7003, "suspended_at": "2026-12-29"}))("acme-farm")
+    with pytest.raises(ConnectionError_, match="couldn't say what the App reaches"):  # never half a list
+        DeliveryInstallation(AppTokens(total=151))("acme-farm")
 
 
 def test_only_admins_connect_and_disconnect(client, engine):

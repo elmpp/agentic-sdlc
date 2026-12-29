@@ -612,14 +612,23 @@ def local_tokens(settings: Settings, permissions=None):
 def make_connections(svc):
     """The workspaces' connections: GitHub installs (when the Apps' slugs and OAuth clients are set),
     the Delivery App's health check (when it can sign), and admins' emails through the notifier."""
-    from .connections import AwsConnect, Connections, GitHubAppSettings, GitHubInstalls, aws_health, delivery_health
+    from .connections import (
+        AwsConnect,
+        Connections,
+        DeliveryInstallation,
+        GitHubAppSettings,
+        GitHubInstalls,
+        aws_health,
+        delivery_health,
+    )
     from .signing import github_app_configured, github_app_tokens
 
     apps = {app: GitHubAppSettings.from_env(app) for app in ("delivery", "provisioner")}
     github = GitHubInstalls(apps, api=svc.settings.github_api) if any(apps.values()) else None
-    health = {}
+    health, installed = {}, None
     if svc.settings.mode == "live" and github_app_configured():
-        health["github"] = delivery_health(github_app_tokens(api=svc.settings.github_api))
+        tokens = github_app_tokens(api=svc.settings.github_api)
+        health["github"], installed = delivery_health(tokens), DeliveryInstallation(tokens)
     n = svc.notifier
     notify = (lambda to, subject, text: n._send_email(to, subject, text)) if n is not None and n.email_ready() else None
     from .oauth_connections import OAuthTools, clients_from_env, vault_for
@@ -642,7 +651,7 @@ def make_connections(svc):
         azure = AzureConnect.from_env()
     conns = Connections(svc.workspaces, github=github,
                         aws=AwsConnect.from_env() if provider() == "aws" else None,
-                        notify=notify, health=health, oauth=oauth, gcp=gcp, azure=azure)
+                        notify=notify, health=health, oauth=oauth, gcp=gcp, azure=azure, installed=installed)
     if azure is not None:
         from .cloud.azure.accounts import set_reach
         from .connections import azure_health
