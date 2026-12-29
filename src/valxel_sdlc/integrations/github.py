@@ -17,6 +17,7 @@ import hashlib
 import itertools
 import json
 import threading
+import time
 from typing import Protocol
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -26,6 +27,9 @@ DELIVERY_PERMISSIONS = {"contents": "write", "pull_requests": "write", "statuses
                         "checks": "read", "metadata": "read", "security_events": "read",
                         "secret_scanning_alerts": "read", "vulnerability_alerts": "read"}
 
+
+# How long create_repo waits for GitHub to copy a template's files, in seconds, and how often it looks.
+TEMPLATE_COPY_WAIT, TEMPLATE_COPY_POLL = 60.0, 1.0
 
 # Creating repos and applying their settings, used only by the provision step.
 PROVISIONING_PERMISSIONS = {"administration": "write", "contents": "write", "pull_requests": "write",
@@ -1106,15 +1110,27 @@ class GitHubRest:
     def create_repo(self, *, repo, template, private, description) -> str:
         org, name = repo.split("/", 1)
         if self._abs("GET", org, f"/repos/{repo}", ok404=True):
+            if template:  # an earlier attempt may have only just made it
+                self._await_template_copy(repo, template)
             return "exists"
         if template:
             self._abs("POST", org, f"/repos/{template}/generate", {
                 "owner": org, "name": name, "description": description, "private": private,
                 "include_all_branches": False})
+            self._await_template_copy(repo, template)
         else:
             self._abs("POST", org, f"/orgs/{quote(org)}/repos", {
                 "name": name, "description": description, "private": private, "auto_init": True})
         return "created"
+
+    def _await_template_copy(self, repo: str, template: str) -> None:
+        """GitHub answers before it has copied the template's files: until then the repo has no branch, so
+        the steps that edit those files find nothing to do and the settings are refused."""
+        deadline = time.monotonic() + TEMPLATE_COPY_WAIT
+        while not self._call("GET", repo, "/branches?per_page=1"):
+            if time.monotonic() >= deadline:
+                raise GitHubError(f"{repo} is still empty: GitHub hasn't copied {template} into it yet; retry")
+            time.sleep(TEMPLATE_COPY_POLL)
 
     def update_repo(self, *, repo, merge, default_branch, description=None, features=None, is_template=None) -> None:
         self._call("PATCH", repo, "", repo_settings_body(merge, default_branch, description, features, is_template))

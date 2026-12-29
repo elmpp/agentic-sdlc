@@ -17,6 +17,7 @@ from valxel_sdlc.config import load_settings
 from valxel_sdlc.engine import FeatureEngine
 from valxel_sdlc.evaluators import run_checks
 from valxel_sdlc.governance import GovernanceError
+from valxel_sdlc.integrations import github as github_mod
 from valxel_sdlc.integrations.github import GitHubRest
 from valxel_sdlc.integrations.mcp_client import McpHttp
 from valxel_sdlc.integrations.openchoreo import OpenChoreoMcp
@@ -199,6 +200,7 @@ class Resp(BytesIO):
 class FakeAdminApi:
     def __init__(self):
         self.calls, self.repos, self.rulesets = [], set(), []
+        self.empty_for = 0  # how many looks at a new repo find no branch yet
 
     def open(self, req, timeout=None):
         m, path = req.get_method(), req.full_url.split("https://api.github.com", 1)[1]
@@ -211,6 +213,9 @@ class FakeAdminApi:
         if m == "POST" and path.endswith("/generate"):
             self.repos.add(f"{body['owner']}/{body['name']}")
             return Resp(b"{}")
+        if m == "GET" and path.endswith("/branches?per_page=1"):
+            self.empty_for -= 1  # GitHub copies a template's files after it has answered
+            return Resp(b"[]" if self.empty_for >= 0 else b'[{"name": "main"}]')
         if m == "GET" and "/contents/LICENSE" in path:
             return Resp(b'{"sha": "abc", "content": ""}')
         if m == "GET" and path.endswith("/rulesets"):
@@ -262,6 +267,35 @@ def test_github_admin_calls():
     assert body["bypass_actors"] == [{"actor_id": 12345, "actor_type": "Integration", "bypass_mode": "pull_request"}]
     sec = next(b for m, p, b in api.calls if m == "PATCH" and p == "/repos/o/cln-x-service" and "security_and_analysis" in b)
     assert sec["security_and_analysis"]["secret_scanning_push_protection"] == {"status": "enabled"}
+
+
+@pytest.mark.parametrize("already_there", [False, True])
+def test_a_repo_from_a_template_is_ready_only_once_its_files_are_copied(monkeypatch, already_there):
+    slept = []
+    monkeypatch.setattr(github_mod.time, "sleep", slept.append)
+    api = FakeAdminApi()
+    api.empty_for = 3
+    if already_there:  # a retry soon after the attempt that made it
+        api.repos.add("o/cln-x-service")
+    made = GitHubRest(Tokens(), opener=api).create_repo(repo="o/cln-x-service", template="t/template-service",
+                                                        private=True, description="d")
+    assert made == ("exists" if already_there else "created")
+    assert len(slept) == 3 and api.empty_for == -1  # looked until the branch was there, then stopped
+
+
+def test_a_template_copy_that_never_arrives_fails_the_create(monkeypatch):
+    monkeypatch.setattr(github_mod, "TEMPLATE_COPY_WAIT", 0.0)
+    api = FakeAdminApi()
+    api.empty_for = 99
+    with pytest.raises(github_mod.GitHubError, match="o/cln-x-service is still empty"):
+        GitHubRest(Tokens(), opener=api).create_repo(repo="o/cln-x-service", template="t/template-service",
+                                                     private=True, description="d")
+
+
+def test_a_repo_without_a_template_isnt_waited_for():
+    api = FakeAdminApi()
+    GitHubRest(Tokens(), opener=api).create_repo(repo="o/gov", template=None, private=False, description="d")
+    assert not [p for _, p, _ in api.calls if "/branches" in p]
 
 
 def test_openchoreo_component_registration():
