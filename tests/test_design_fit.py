@@ -83,3 +83,17 @@ def test_a_mismatch_sends_the_design_back_and_the_fit_is_checked_again(engine):
     assert kinds[:2] == ["mismatch", "back_to_design"] and kinds[-1] == "agree"
     assert "UX" in s["artifacts"] and s["feedback"]["design"].startswith("The design and the architecture don't fit")
     assert v["status"] == "done"
+
+
+def test_the_fit_critic_has_room_for_every_mismatch(services, monkeypatch):
+    """At 1500 output tokens a long reply is cut off, and an unreadable reply counts as no mismatch."""
+    seen = []
+    real = services.gateway.complete
+
+    def complete(tags, layers, **kw):
+        seen.append((tags.role, kw["max_tokens"]))
+        return real(tags, layers, **kw)
+
+    monkeypatch.setattr(services.gateway, "complete", complete)
+    fit.critic(services, {}, {"product_id": "FARM", "feature_id": "FARM-FEAT-1"}, UX, HLD_UI)
+    assert seen == [("critic", 8192)]

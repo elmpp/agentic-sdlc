@@ -13,9 +13,10 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
+from ..agent_calls import WRITER_MAX_TOKENS
 from ..agents import structured, untrusted
 from ..agents.context import load_skill, persona
-from ..evaluators.critic import judge, stub_verdict
+from ..evaluators.critic import CRITIC_MAX_TOKENS, judge, stub_verdict
 from ..gateway import CallTags, PromptLayers
 from ..resources import load_catalog, read_catalog, summary
 from ..runtime import AgentTask
@@ -143,7 +144,7 @@ def write(services, vision: Vision, doc: str, ctx: dict, *, parents: dict[str, s
     stub = templates.TEMPLATES[doc](vision, ctx)
     res = services.runtime_for(role).run(AgentTask(role=role, phase=f"inception_{doc}",
                                                    tags=_tags(vision, doc, role, data_class), layers=layers,
-                                                   stub_text=stub, max_tokens=6000, skills=SKILLS[doc]))
+                                                   stub_text=stub, max_tokens=WRITER_MAX_TOKENS, skills=SKILLS[doc]))
     return res.text, float(res.cost_usd or 0.0)
 
 
@@ -158,7 +159,8 @@ def critique(services, vision: Vision, doc: str, text: str, *, constitution: str
     layers = _layers(services, "critic", (), constitution, "", "", ask)
     res = services.runtime_for("critic").run(AgentTask(
         role="critic", phase=f"inception_{doc}", tags=_tags(vision, doc, "critic", data_class), layers=layers,
-        stub_text=stub_verdict(text, items=items), max_tokens=1500, schema=structured.schema(structured.CriticReply)))
+        stub_text=stub_verdict(text, items=items), max_tokens=CRITIC_MAX_TOKENS,
+        schema=structured.schema(structured.CriticReply)))
     reply, error = structured.parse(res.text, structured.CriticReply)
     if reply is None:
         return False, [], [f"The critic's reply didn't fit the checklist ({error})"], float(res.cost_usd or 0.0)

@@ -234,6 +234,7 @@ class IndependentReview:
         return Outcome("failure" if bad else "success", desc, "\n".join(lines), review, hits, cov)
 
     def _ask(self, product_id, snap, repo, number, pr, files, hits):
+        from .agent_calls import WRITER_MAX_TOKENS
         from .agents.context import build_layers, skills_dir_of
         from .gateway.gateway import CallTags
         from .gateway.providers import ProviderUnavailable
@@ -251,8 +252,8 @@ class IndependentReview:
         for i, who in enumerate(candidates):
             try:
                 res = self.services.runtime_for(who).run(AgentTask(
-                    role=who, phase="review", tags=tags, layers=layers, stub_text=stub, max_tokens=6000,
-                    schema=structured.schema(Review)))
+                    role=who, phase="review", tags=tags, layers=layers, stub_text=stub,
+                    max_tokens=WRITER_MAX_TOKENS, schema=structured.schema(Review)))
             except ProviderUnavailable:
                 if i == len(candidates) - 1:
                     raise

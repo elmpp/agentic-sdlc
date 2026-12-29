@@ -402,3 +402,10 @@ def test_a_merge_of_a_revision_with_no_verdict_of_its_own_is_unreviewed(services
     number = open_pr(services, {"src/a.py": "x"}, branch="t4")
     run(services, number)
     assert ir.closed(services, REPO, number, merged=True, head_sha="sha-never-reviewed") == "unreviewed"
+
+
+def test_the_reviewer_has_room_for_its_whole_review(services, monkeypatch):
+    """A review cut off at its reply limit doesn't parse, so the pull request fails with no verdict."""
+    seen = answer(services, monkeypatch, {"verdict": "approve", "summary": "s", "findings": []})
+    run(services, open_pr(services, {"src/fields.py": "x = 1"}, branch="b-limit"))
+    assert [task.max_tokens for task in seen] == [16384]

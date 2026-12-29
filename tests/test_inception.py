@@ -182,3 +182,28 @@ def test_the_command_line(tmp_path, monkeypatch):
     assert [d["doc"] for d in report] == ["architecture", "roadmap"]
     assert report[0]["monthly_usd"]["production"] == 15.0 and report[0]["capacity"]["tier"] == 3
     assert cli.main(["inception", "--vision", "vision.md", "--out", "out"]) == 2  # no org
+
+
+def _reply_limits(services, monkeypatch, vision) -> dict[str, set[int]]:
+    """The reply limit each role's calls ask the gateway for, while the brief is written and judged."""
+    seen: dict[str, set[int]] = {}
+    real = services.gateway.complete
+
+    def complete(tags, layers, **kw):
+        seen.setdefault(tags.role, set()).add(kw["max_tokens"])
+        return real(tags, layers, **kw)
+
+    monkeypatch.setattr(services.gateway, "complete", complete)
+    run(services, vision)
+    return seen
+
+
+def test_the_inception_critic_has_room_for_its_whole_verdict(services, monkeypatch, vision):
+    """At 1500 output tokens real verdicts were cut off, so no inception review gave one."""
+    assert _reply_limits(services, monkeypatch, vision)["critic"] == {8192}
+
+
+def test_the_inception_writer_has_room_for_a_whole_document(services, monkeypatch, vision):
+    limits = _reply_limits(services, monkeypatch, vision)
+    limits.pop("critic")
+    assert limits and set().union(*limits.values()) == {16384}

@@ -61,6 +61,7 @@ def machine(ux: str, hld: str, product_repos: list[dict], ui: bool, designable: 
 def critic(services, state: dict, ctx: dict, ux: str, hld: str) -> tuple[list[dict], float]:
     """A reader with both documents: what one needs that the other doesn't give."""
     from .agents import structured, untrusted
+    from .evaluators.critic import CRITIC_MAX_TOKENS
     from .graph.phase import call_agent
 
     if not ux or not hld:
@@ -73,7 +74,8 @@ def critic(services, state: dict, ctx: dict, ux: str, hld: str) -> tuple[list[di
             "('design' or 'architecture').\n\n" + structured.instruction(FitReply)
             + "\n\n" + untrusted.wrap("ux-spec", ux) + "\n\n" + untrusted.wrap("hld", hld))
     res = call_agent(services, role="critic", phase="architecture", ctx=ctx, skills=(), tail=tail,
-                     stub_text=FitReply().model_dump_json(), max_tokens=1500, schema=structured.schema(FitReply))
+                     stub_text=FitReply().model_dump_json(), max_tokens=CRITIC_MAX_TOKENS,
+                     schema=structured.schema(FitReply))
     reply, _ = structured.parse(res.text, FitReply)
     return ([f.model_dump() for f in reply.findings] if reply else []), float(res.cost_usd or 0.0)
 
