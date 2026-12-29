@@ -109,6 +109,71 @@ def test_without_an_approved_g4_nothing_is_provisioned(engine):
     assert "no approved G4" in check(eng, req)
 
 
+def take_over_g4(eng, **handed_back):
+    """Start a feature, approve up to G4, take G4 over and hand it back."""
+    fid = eng.start(product_id="CLN", title="Patient registration", created_by="ann")["feature_id"]
+    while True:
+        gate = next(p for p in eng.pending(fid) if p["type"] == "gate")
+        if gate["gate"] == "g4":
+            break
+        eng.decide(fid, gate["interrupt_id"], {"decision": "approve", "approver": "lead"})
+    eng.decide(fid, gate["interrupt_id"], {"decision": "takeover", "approver": "arch"})
+    [hb] = [p for p in eng.pending(fid) if p["type"] == "handback"]
+    eng.decide(fid, hb["interrupt_id"], {"decision": "handback", "approver": "arch", **handed_back})
+    return fid
+
+
+def g4_decisions(eng, fid):
+    return [d["decision"] for d in eng._state(fid)["gate_decisions"] if d["gate"] == "g4"]
+
+
+def test_a_g4_taken_over_and_handed_back_is_approved(engine):
+    eng, svc = engine, engine.services
+    fid = take_over_g4(eng)
+    approve_gates(eng, fid)
+    assert g4_decisions(eng, fid) == ["takeover", "handback"]  # no "approve" among them
+    ran = worker(eng)()
+    assert ran["status"] == "done" and NEW in svc.github.repos
+
+
+def test_a_rewritten_design_the_second_approver_stopped_isnt_approved(engine):
+    eng = engine
+    fid = take_over_g4(eng, artifact_content="# Architecture\n\nArch's own version.")
+    [again] = [p for p in eng.pending(fid) if p.get("rewritten_by")]
+    req = {"kind": "repo", "payload": {"product_id": "CLN", "feature_id": fid, "repo": NEW, "plan": {},
+                                       "governance_repo": "acme-clinic/cln-governance"}}
+    assert "no approved G4" in check(eng, req)  # still waiting for the second approver
+    eng.decide(fid, again["interrupt_id"], {"decision": "abort", "approver": "lead"})
+    assert g4_decisions(eng, fid) == ["takeover", "handback", "abort"]
+    assert "no approved G4" in check(eng, req)
+
+
+@pytest.mark.parametrize("decision", ["approve", "handback"])
+def test_a_reopened_g4_isnt_approved(engine, monkeypatch, decision):
+    eng = engine
+    if decision == "handback":
+        fid = take_over_g4(eng)
+    else:
+        fid = eng.start(product_id="CLN", title="Patient registration")["feature_id"]
+    approve_gates(eng, fid)
+    [req] = eng.services.provision_queue._rows.values()
+    assert check(eng, req) == ""
+    state = eng._state(fid)  # sending a feature back keeps its decisions and withdraws the approval
+    monkeypatch.setattr(eng, "_state", lambda _: {**state, "approvals": {**state["approvals"], "g4": False}})
+    assert "no approved G4" in check(eng, req)
+
+
+def test_a_g4_nobody_decided_isnt_approved(engine, monkeypatch):
+    eng = engine
+    fid = eng.start(product_id="CLN", title="Patient registration")["feature_id"]
+    approve_gates(eng, fid)
+    [req] = eng.services.provision_queue._rows.values()
+    state = eng._state(fid)
+    assert state["approvals"]["g4"] is True
+    monkeypatch.setattr(eng, "_state", lambda _: {**state, "gate_decisions": []})  # as a hotfix starts
+    assert "no approved G4" in check(eng, req)
+
+
 def test_a_governance_repo_needs_its_inceptions_approved_product_gate():
     brief = "irrelevant"
     approved = {"gate_decisions": [{"gate": "product", "decision": "approve"}], "brief": brief}

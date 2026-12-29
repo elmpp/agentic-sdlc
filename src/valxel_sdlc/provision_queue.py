@@ -238,7 +238,12 @@ class QueuedProvisioner:
 # ------------------------------------------------------------------ the worker
 
 def _g4_approved(state: dict) -> bool:
-    return any(d.get("gate") == "g4" and d.get("decision") == "approve" for d in state.get("gate_decisions") or [])
+    """G4 was approved and still stands. Handing back after a takeover counts as the approval; the
+    decision alone doesn't, since a rewritten design can still be stopped, or G4 reopened. `approvals` alone
+    doesn't either: a hotfix sets it with nobody deciding."""
+    decided = any(d.get("gate") == "g4" and d.get("decision") in ("approve", "handback")
+                  for d in state.get("gate_decisions") or [])
+    return decided and (state.get("approvals") or {}).get("g4") is True
 
 
 def check(engine, req: dict) -> str:
