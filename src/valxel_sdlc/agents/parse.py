@@ -25,7 +25,7 @@ _DEFER = re.compile(r"^- ((?:AC|NFR)-\d+)\s*->\s*deferred\s*:\s*(.*?)\s*$", re.M
 _KIND = r"(?:\s+as\s+[a-z][a-z0-9-]*)?"  # a new kind of component's name: '(new: event-worker as model-scorer)'
 _REPO = re.compile(r"^- ([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+) \((?:new:\s*)?(" + ROLE_PATTERN + r")" + _KIND
                    + r"\)\s*$", re.M)
-_TRACE = re.compile(r"^- ((?:AC|NFR)-\d+) -> (TASK-\d+)(?: / (\S+))?\s*$", re.M)
+_TRACE = re.compile(r"^- ((?:AC|NFR)-\d+) -> (TASK-\d+(?: *, *TASK-\d+)*)(?: / (\S+))?\s*$", re.M)
 _JSON_BLOCK = re.compile(r"```json\n(.*?)\n```", re.S)
 
 
@@ -251,7 +251,9 @@ def parse_emitters(hld: str) -> dict[str, str]:
 
 
 def parse_trace(plan: str) -> list[tuple[str, str, str]]:
-    return _TRACE.findall(section(plan, "Traceability"))
+    """(requirement, task, label) for each task a line names: 'AC-3 -> TASK-3, TASK-5' gives two."""
+    return [(req, task, label) for req, tasks, label in _TRACE.findall(section(plan, "Traceability"))
+            for task in re.findall(r"TASK-\d+", tasks)]
 
 
 def parse_tasks(plan: str) -> list[dict]:

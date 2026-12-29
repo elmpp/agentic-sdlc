@@ -263,8 +263,9 @@ customProperties:
  a web or mobile task (consumer, mobile) lists the UX spec's screens it builds under "screens", and
  together they build every screen)
 ## Traceability
-- AC-1 -> TASK-1              (one line for every acceptance criterion and NFR in the PRD)
-- NFR-1 -> TASK-1
+- AC-1 -> TASK-1              (one line for every acceptance criterion and NFR in the PRD, naming only
+                               task ids, with commas between several)
+- NFR-1 -> TASK-1, TASK-2
 - AC-2 -> deferred: <why, and when it will be done>   (only a requirement deliberately left out)
 ## Test cases                  (at least one for every requirement not deferred; cover the error paths too)
 - TC-1 (AC-1, happy): home page returns the heading -> TASK-1 tests/http/routes.test.ts::home_page_returns_200

@@ -42,7 +42,7 @@ def test_the_plan_tasks_block_is_valid_json_the_parser_reads():
 
 
 def test_the_traceability_and_deferred_examples_parse():
-    assert parse_trace(_doc("plan"))
+    assert ("NFR-1", "TASK-2", "") in parse_trace(_doc("plan"))  # one line, two tasks
     assert parse_deferred(_doc("plan"))
 
 

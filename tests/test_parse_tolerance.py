@@ -67,6 +67,17 @@ def test_a_messy_document_reads_the_same_as_a_plain_one(parse):
     assert parse(PLAIN) and parse(MESSY) == parse(PLAIN)
 
 
+def test_a_trace_line_may_name_several_tasks():
+    plan = "## Traceability\n- AC-3 -> TASK-3, TASK-5\n- AC-13 -> TASK-2,TASK-3 , TASK-5\n- AC-1 -> TASK-1\n"
+    assert parse_trace(plan) == [("AC-3", "TASK-3", ""), ("AC-3", "TASK-5", ""), ("AC-13", "TASK-2", ""),
+                                 ("AC-13", "TASK-3", ""), ("AC-13", "TASK-5", ""), ("AC-1", "TASK-1", "")]
+
+
+@pytest.mark.parametrize("line", ["AC-3 -> TASK-3 and more", "AC-3 -> TASK-3,", "AC-3 -> the tasks", "AC-3 ->"])
+def test_a_trace_line_that_names_no_clear_task_still_doesnt_count(line):
+    assert parse_trace(f"## Traceability\n- {line}\n") == []
+
+
 def test_nested_items_and_other_lines_are_left_alone():
     body = "Intro line with * a star\n- top\n    * nested deeper\n```\n* code\n```"
     assert tidy(body).splitlines() == ["Intro line with * a star", "- top", "    * nested deeper", "```", "* code", "```"]
