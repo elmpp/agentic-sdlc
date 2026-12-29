@@ -16,7 +16,7 @@ from valxel_sdlc.config import load_settings
 from valxel_sdlc.engine import FeatureEngine
 from valxel_sdlc.inception import Vision
 from valxel_sdlc.inception import run as inception_run
-from valxel_sdlc.runtime.base import AgentTask
+from valxel_sdlc.runtime.base import AgentResult, AgentTask
 from valxel_sdlc.runtime.claude_code import session_options
 from valxel_sdlc.services import build_services
 
@@ -143,7 +143,7 @@ def test_attachments_stay_out_of_a_search_for_phi(services, monkeypatch):
 
         def run(self, task):
             seen.append(task)
-            return SimpleNamespace(text=NOTE, cost_usd=0.0)
+            return AgentResult(text=NOTE, tokens=1, cost_usd=0.0)
 
     monkeypatch.setattr(rs, "can_search", lambda s, r: True)
     monkeypatch.setattr(services, "runtime_for", lambda role, variant="": Runtime())

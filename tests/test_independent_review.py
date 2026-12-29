@@ -408,4 +408,4 @@ def test_the_reviewer_has_room_for_its_whole_review(services, monkeypatch):
     """A review cut off at its reply limit doesn't parse, so the pull request fails with no verdict."""
     seen = answer(services, monkeypatch, {"verdict": "approve", "summary": "s", "findings": []})
     run(services, open_pr(services, {"src/fields.py": "x = 1"}, branch="b-limit"))
-    assert [task.max_tokens for task in seen] == [16384]
+    assert [task.max_tokens for task in seen] == [32768]

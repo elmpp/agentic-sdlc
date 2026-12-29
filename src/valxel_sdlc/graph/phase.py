@@ -548,7 +548,9 @@ def build_phase_subgraph(phase: str, services):
         ctx = {**s["ctx"], "prior_findings": s.get("findings") or []}
         defective = attempt <= int(ctx["simulate_faults"].get(phase, 0))
         # A retry revises: the previous draft goes in, and only the sections that change come back.
-        previous = (s.get("draft") or {}).get("content", "") if attempt > 1 else ""
+        # One that was cut off is written again instead: half a section is nothing to build on.
+        last = s.get("draft") or {}
+        previous = last.get("content", "") if attempt > 1 and not last.get("cut_off") else ""
         left = s["budget_remaining_usd"] - float((s.get("usage") or {}).get("cost_usd", 0.0))
         co = None
         if phase == "architecture":  # the architect reads the code, read-only (valxel_sdlc.workspace)
@@ -588,7 +590,7 @@ def build_phase_subgraph(phase: str, services):
             from . import release_doc
 
             content = release_doc.with_facts(services, ctx, content)
-        out = {"attempt": attempt, "draft": {"kind": spec.kind, "content": content},
+        out = {"attempt": attempt, "draft": {"kind": spec.kind, "content": content, "cut_off": res.cut_off},
                "usage": {"tokens": res.tokens, "cost_usd": res.cost_usd}}
         if phase == "architecture":
             out["ctx"] = {**s["ctx"], "code_read": {k: v for k, v in (co or {}).items() if k != "root"}}
@@ -600,7 +602,7 @@ def build_phase_subgraph(phase: str, services):
 
     def _evaluate(s: PhaseState) -> dict:
         content, ctx = s["draft"]["content"], s["ctx"]
-        findings = run_checks(phase, content, ctx)  # deterministic checks first
+        findings = s["draft"].get("cut_off") or run_checks(phase, content, ctx)  # deterministic checks first
         usage, score, verdict = {}, 0.0, {}
         if not findings:
             # The checklist decides; the critic's 0-1 score is kept with what it would have decided.

@@ -23,6 +23,10 @@ from .prompt import BREAKPOINTS, LAYER_NAMES, PromptLayers, estimate_tokens
 
 TTL_SECONDS = {"5m": 300, "1h": 3600}
 
+# The Anthropic SDK refuses a call that isn't streamed when its reply could take over ten minutes: more
+# output tokens than this. Larger ones are streamed, and read to the end before anything uses them.
+MAX_UNSTREAMED_TOKENS = 21_333
+
 
 @dataclass
 class ModelRequest:
@@ -60,6 +64,8 @@ class ModelResponse:
     # The model the provider says answered (its own name for it), "" when it didn't say. A change
     # here under the same config is a provider moving a model (valxel_sdlc.what_changed).
     served_model: str = ""
+    # The reply stopped because it ran out of output tokens, not because the model was done.
+    cut_off: bool = False
 
 
 class BudgetExhausted(RuntimeError):
@@ -167,6 +173,21 @@ def _openai_content(req: ModelRequest):
     return parts + [{"type": "text", "text": req.layers.tail}] if parts else req.layers.tail
 
 
+def _anthropic_unavailable(exc: Exception) -> bool:
+    """The SDK's rate-limit, overload, connection and 5xx errors carry a status or say so by name. Once a
+    reply is streaming, an error arrives inside a 200 (its type is in the body), and a dropped connection
+    comes from the HTTP library as it is."""
+    if getattr(exc, "status_code", None) in (429, 500, 502, 503, 504, 529):
+        return True
+    if {c.__name__ for c in type(exc).__mro__} & {
+            "RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "TransportError"}:
+        return True
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, dict) and error.get("type") in (
+        "rate_limit_error", "overloaded_error", "api_error", "timeout_error")
+
+
 class AnthropicProvider:
     """Claude API. Requires `pip install .[live]`, and the LLM gateway (VALXEL_LLM_GATEWAY_URL and
     VALXEL_LLM_GATEWAY_API_KEY) or ANTHROPIC_API_KEY.
@@ -210,21 +231,23 @@ class AnthropicProvider:
             {"type": "text", "text": lay["L3"] + "\n\n" + lay["L4"], "cache_control": cache},
             {"type": "text", "text": lay["L5"] or "(no feature context yet)", "cache_control": cache},
         ]
+        call = {
+            "model": req.model.split("/", 1)[-1],
+            "max_tokens": req.max_tokens,
+            "system": system,
+            "messages": [{"role": "user", "content": _anthropic_content(req)}],
+            **({"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": req.web_searches}]}
+               if req.web_searches else {}),
+            **self._headers(req),
+        }
         try:
-            resp = self._client.messages.create(
-                model=req.model.split("/", 1)[-1],
-                max_tokens=req.max_tokens,
-                system=system,
-                messages=[{"role": "user", "content": _anthropic_content(req)}],
-                **({"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": req.web_searches}]}
-                   if req.web_searches else {}),
-                **self._headers(req),
-            )
+            if req.max_tokens > MAX_UNSTREAMED_TOKENS:
+                with self._client.messages.stream(**call) as stream:
+                    resp = stream.get_final_message()
+            else:
+                resp = self._client.messages.create(**call)
         except Exception as exc:
-            # The SDK's rate-limit, overload, connection and 5xx errors all carry a status or say so.
-            status = getattr(exc, "status_code", None)
-            if status in (429, 500, 502, 503, 504, 529) or type(exc).__name__ in (
-                    "RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError"):
+            if _anthropic_unavailable(exc):
                 raise ProviderUnavailable(f"anthropic: {exc}") from exc
             raise
         text = "".join(getattr(b, "text", "") for b in resp.content)
@@ -238,6 +261,7 @@ class AnthropicProvider:
             web_searches=int(getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0),
             request_id=getattr(resp, "id", "") or "",
             served_model=str(getattr(resp, "model", "") or ""),
+            cut_off=getattr(resp, "stop_reason", None) in ("max_tokens", "model_context_window_exceeded"),
         )
 
 
@@ -280,4 +304,5 @@ class OpenAICompatibleProvider:
             output_tokens=int(u.get("completion_tokens") or 0),
             request_id=str(data.get("id") or ""),
             served_model=str(data.get("model") or ""),  # the resolved snapshot, for an alias
+            cut_off=any(c.get("finish_reason") == "length" for c in data.get("choices") or []),
         )

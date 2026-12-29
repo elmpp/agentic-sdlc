@@ -60,6 +60,7 @@ class InitiativeState(TypedDict, total=False):
     content: Annotated[str, last]
     draft: Annotated[dict, last]
     findings: Annotated[list[str], last]
+    cut_off: Annotated[list[str], last]  # the finding when the draft's reply ran out of room
     attempt: Annotated[int, last]
     feedback: Annotated[str, last]
     status: Annotated[str, last]  # drafting | awaiting_approval | approved | dropped
@@ -148,13 +149,14 @@ def build_initiative_graph(services, checkpointer=None):
                         thread_id=state["initiative_id"], phase="initiative",
                         skills=("product-management:roadmap-update", "product-management:write-spec"),
                         tail=tail, stub_text=stub_draft(ctx))
-        return {"content": res.text, "draft": parse_draft(res.text), "attempt": state.get("attempt", 0) + 1,
+        return {"content": res.text, "draft": parse_draft(res.text), "cut_off": res.cut_off,
+                "attempt": state.get("attempt", 0) + 1,
                 "status": "drafting", "cost_usd": res.cost_usd, "tokens_used": res.tokens,
                 "events": [event("initiative", "drafted", f"attempt {state.get('attempt', 0) + 1}")]}
 
     def check(state: InitiativeState) -> Command:
         ctx = initiative_context(services, state)
-        findings = check_draft(state["draft"], ctx)
+        findings = state.get("cut_off") or check_draft(state["draft"], ctx)
         max_loops = services.snapshot(state["product_id"]).product.max_loops
         if findings and state.get("attempt", 0) < max_loops:
             return Command(goto="draft", update={"findings": findings,

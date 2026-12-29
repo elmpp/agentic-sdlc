@@ -864,19 +864,18 @@ def build_incident_graph(services, checkpointer=None):
                "feedback": state.get("feedback", ""), "taken": record["taken"]}
         cost, tokens = 0.0, 0
 
-        def write(i: dict) -> str:
+        def write(i: dict) -> tuple[str, list[str]]:
             nonlocal cost, tokens
             res = run_agent(services, role="ops", product_id=state["product_id"], thread_id=state["incident_id"],
                             phase="postmortem", skills=POSTMORTEM_SKILLS, tail=postmortem_prompt(i),
                             stub_text=stub_postmortem(ctx))
             cost, tokens = cost + res.cost_usd, tokens + res.tokens
-            return res.text
+            return res.text, res.cut_off or run_checks("postmortem", res.text, record)
 
         # Like a document phase: checks first, one rewrite against them, then the critic (ADR 0018).
-        text = write(inp)
-        if findings := run_checks("postmortem", text, record):
-            text = write({**inp, "findings": findings})
-            findings = run_checks("postmortem", text, record)
+        text, findings = write(inp)
+        if findings:
+            text, findings = write({**inp, "findings": findings})
         review: dict = {"findings": findings}
         if not findings:
             try:

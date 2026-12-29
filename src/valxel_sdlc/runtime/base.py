@@ -62,6 +62,16 @@ class AgentResult:
     model: str = ""
     runtime: str = ""
     resumed: bool = False  # it continued an earlier session
+    cut_off_at: int = 0  # the output tokens it had used when it ran out of room (0: it finished)
+
+    @property
+    def cut_off(self) -> list[str]:
+        """The finding when the reply ran out of room: what there is of it isn't the whole document, so it
+        goes back to its writer (or to people) instead of being checked as if it were."""
+        if not self.cut_off_at:
+            return []
+        return [f"The reply was cut off at its limit of {self.cut_off_at:,} output tokens, so the document is "
+                "incomplete and wasn't reviewed: write all of it, more briefly"]
 
 
 class AgentRuntime(Protocol):

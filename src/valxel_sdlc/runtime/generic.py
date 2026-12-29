@@ -24,6 +24,7 @@ class GatewayRuntime:
             context_fill=res.record.context_fill,
             model=res.record.model,
             runtime=self.name,
+            cut_off_at=res.response.output_tokens if res.response.cut_off else 0,
         )
         if self.name != "generic":  # standing in for an agent session (stub mode): act like one
             self._session(task, out)

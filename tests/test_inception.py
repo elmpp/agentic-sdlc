@@ -206,4 +206,4 @@ def test_the_inception_critic_has_room_for_its_whole_verdict(services, monkeypat
 def test_the_inception_writer_has_room_for_a_whole_document(services, monkeypatch, vision):
     limits = _reply_limits(services, monkeypatch, vision)
     limits.pop("critic")
-    assert limits and set().union(*limits.values()) == {16384}
+    assert limits and set().union(*limits.values()) == {32768}

@@ -121,7 +121,7 @@ def _tags(vision: Vision, doc: str, role: str, data_class: str) -> CallTags:
 
 
 def write(services, vision: Vision, doc: str, ctx: dict, *, parents: dict[str, str], constitution: str,
-          product_context: str, data_class: str, feedback: list[str], previous: str) -> tuple[str, float]:
+          product_context: str, data_class: str, feedback: list[str], previous: str) -> tuple[str, float, list[str]]:
     role = ROLE[doc]
     tail = [f"Write the product {doc} for {vision.name}.",
             "The person's request:\n" + untrusted.wrap("vision", vision.as_request())]
@@ -145,7 +145,7 @@ def write(services, vision: Vision, doc: str, ctx: dict, *, parents: dict[str, s
     res = services.runtime_for(role).run(AgentTask(role=role, phase=f"inception_{doc}",
                                                    tags=_tags(vision, doc, role, data_class), layers=layers,
                                                    stub_text=stub, max_tokens=WRITER_MAX_TOKENS, skills=SKILLS[doc]))
-    return res.text, float(res.cost_usd or 0.0)
+    return res.text, float(res.cost_usd or 0.0), res.cut_off
 
 
 def critique(services, vision: Vision, doc: str, text: str, *, constitution: str, data_class: str) -> tuple[bool, list[dict], list[str], float]:
@@ -212,10 +212,11 @@ def draft(services, vision: Vision, doc: str, *, brief: str = "", architecture: 
     text, cost, judged = previous, 0.0, []
     findings = [f"From the people at the gate: {feedback}"] if feedback else []
     for attempt in range(1, loops + 1):
-        text, spent = write(services, vision, doc, ctx, parents=parents, constitution=constitution,
-                            product_context=product_context, data_class=data_class, feedback=findings, previous=text)
+        text, spent, cut_off = write(services, vision, doc, ctx, parents=parents, constitution=constitution,
+                                     product_context=product_context, data_class=data_class, feedback=findings,
+                                     previous=text)
         cost += spent
-        findings = checks.run(doc, text, ctx)
+        findings = cut_off or checks.run(doc, text, ctx)
         if findings:
             continue
         passed, judged, notes, spent = critique(services, vision, doc, text, constitution=constitution,

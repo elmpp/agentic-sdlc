@@ -25,8 +25,9 @@ NO_LESSON_ROLES = ("knowledge", "router", "intake")
 
 # A phase document (an opportunity brief, a PRD with goals, criteria, NFRs and instrumentation) is long:
 # at 4096 output tokens real models stopped mid-document (vx-eval TNOTE-FEAT-1: both spec drafts ended at
-# exactly 4096, so "PRD has no goals / acceptance criteria" twice -> escalation). The budget still caps spend.
-WRITER_MAX_TOKENS = 16384
+# exactly 4096, so "PRD has no goals / acceptance criteria" twice -> escalation). The model's thinking counts
+# too: at 16384 a plan stopped in the middle of its test cases (vx-eval TEMPC-FEAT-1). The budget still caps spend.
+WRITER_MAX_TOKENS = 32768
 
 
 def call_agent(services, *, role: str, phase: str, ctx: dict, skills: tuple[str, ...], tail: str,

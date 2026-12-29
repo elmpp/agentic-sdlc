@@ -257,7 +257,7 @@ def run(services, *, role: str, subject: str, request: str, depth: str, data_cla
             stub_text=stub_note(subject, request, depth), max_tokens=8000 if depth == "thorough" else 5000,
             web_searches=SEARCHES[depth] if web else 0))
         text, cost = res.text, cost + float(res.cost_usd or 0.0)
-        findings = check(text, depth=depth, web=web)
+        findings = res.cut_off or check(text, depth=depth, web=web)
         if not findings:
             return Research(text, "passed", attempt, depth, web, [], round(cost, 4), withheld)
     return Research(text, "escalated", loops, depth, web, findings, round(cost, 4), withheld)
